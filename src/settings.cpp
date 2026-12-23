@@ -1,7 +1,9 @@
 #include "settings.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 
 namespace pogue {
@@ -12,7 +14,7 @@ struct Setting
 {
   const char* name;
   const char* fallback;
-  std::vector<const char*> values; // empty: a number from `least` to `most`
+  std::vector<const char*> values; // empty: a number from `least` to `most`, or addresses if both are 0
   int least, most;
   const char* about;
 };
@@ -31,7 +33,9 @@ const Setting SETTINGS[] = {
   {"smooth_edges", "off", SWITCH, 0, 0, "Softens the edges of 3D (FXAA)"},
   {"surround", "off", SWITCH, 0, 0, "5.1 sound"},
   {"rumble", "on", SWITCH, 0, 0, "The controller shakes"},
-  {"system_link", "on", SWITCH, 0, 0, "Games that could link consoles find others on the local network"},
+  {"system_link", "on", SWITCH, 0, 0, "Games that could link consoles find others on the networks this computer is on, VPNs too"},
+  {"lan_peers", "", {}, 0, 0,
+   "Where else to look for them: addresses or names, separated by commas, each with :PORT if it isn't 3075"},
   {"show_fps", "off", SWITCH, 0, 0, "Frames a second in a corner of the picture"},
   {"volume", "last", {}, 0, 100, "0 to 100; without it, as it was last time"},
 };
@@ -61,6 +65,11 @@ std::string Set(const std::string& text)
       if (std::none_of(setting->values.begin(), setting->values.end(), [&](const char* v) { return value == v; }))
         return name + " can't be " + value;
     }
+    else if (!setting->most)
+    {
+      if (value.size() > 1000 || std::any_of(value.begin(), value.end(), [](unsigned char c) { return !std::isalnum(c) && !std::strchr(".-_:, ", c); }))
+        return name + " can't be " + value;
+    }
     else if (value.empty() || value.size() > 3 || value.find_first_not_of("0123456789") != value.npos ||
              std::atoi(value.c_str()) < setting->least || std::atoi(value.c_str()) > setting->most)
       return name + " can't be " + value;
@@ -85,7 +94,8 @@ int PrintSettings()
   for (const Setting& setting : SETTINGS)
   {
     json.Open('{').Key("name").Text(setting.name).Key("default").Text(setting.fallback);
-    if (setting.values.empty()) json.Key("least").Number(setting.least).Key("most").Number(setting.most);
+    if (setting.values.empty() && !setting.most) json.Key("list").Text("HOST[:PORT],...");
+    else if (setting.values.empty()) json.Key("least").Number(setting.least).Key("most").Number(setting.most);
     else
     {
       json.Key("values").Open('[');
@@ -140,6 +150,7 @@ std::vector<std::string> CoreOptions(int scale, bool fast_disc)
     std::string("pal60=") + (On("sixty_hz") ? "1" : "0"),
     std::string("devtime=") + (On("fast_loading") || fast_disc ? "0" : "2"),
     std::string("net=") + (On("system_link") ? "lan" : "off"),
+    "lanpeers=" + Get("lan_peers"),
     std::string("audio=") + (On("surround") ? "5.1" : "stereo"),
   };
   for (const auto& [name, value] : s_set)

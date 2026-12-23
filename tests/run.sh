@@ -4,6 +4,7 @@
 cd "$(dirname "$0")/.." || exit 1
 work=$PWD/build/${WORK:-tests} program=${XBOX_POGUE:-$PWD/dist/xbox-pogue}
 rm -rf "$work"; mkdir -p "$work/discs"
+export LAN_TEST_TAILSCALE=/nonexistent # not this computer's
 python3 tests/images.py "$work/discs"
 command -v chdman > /dev/null && chdman createdvd -i "$work/discs/Test Game.iso" -o "$work/discs/packed.chd" > /dev/null 2>&1
 before=$(cd "$work/discs" && find . | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum)
@@ -197,6 +198,7 @@ play several "$work/discs" 1 <<< "1 quit"; code several several-games
 play setting "$game" 1 --set resolution=99 <<< "1 quit"; code setting bad-setting
 play setting2 "$game" 1 --set nothing=1 <<< "1 quit"; code setting2 bad-setting
 play setting3 "$game" 1 --set core.nonsense=1 <<< "1 quit"; code setting3 bad-setting
+play setting4 "$game" 1 --set 'lan_peers=here;there' <<< "1 quit"; code setting4 bad-setting
 play player "$game" 1 --player keyboard=9 <<< "1 quit"; code player bad-player
 play state "$game" 1 --state 99 <<< "1 quit"; code state bad-state
 play state2 "$game" 1 --state 5 <<< "1 quit"; code state2 bad-state
@@ -248,10 +250,12 @@ grep -q "UDP port" "$work/starts/data/log.txt" && bad "a game that says nothing 
 part 5; } > "$work/5.log" 2>&1 &
 
 # Consoles on worse networks: one on more networks than it has addresses to remember, one with none, two that were given the same
-# identity, one that is sent what isn't for it, and two with a slow cable between them that loses some of what it carries
+# identity, one that a stranger speaks to from elsewhere and one that is sent nonsense, and two with a slow cable between them that
+# loses some of what it carries. Then two with a VPN between them, through which nothing can be broadcast, and only that to go by
 { passed=0 failed=0
 export work program; export -f play is ok bad
-short() { play "$1" "$work/discs/links.iso" 0 <<< "${2:-300} shot @1.png
+short() { # NAME [TURNS [OPTION...]]
+    play "$1" "$work/discs/links.iso" 0 "${@:3}" <<< "${2:-300} shot @1.png
 +60 quit"; }
 cable() { # COMMANDS here, then with $other as the other computer
     unshare --map-current-user --keep-caps -mn bash -c '
@@ -273,18 +277,45 @@ for each in twin-1 twin-2; do mkdir -p "$work/$each/data/hdd"; done
   cable 'short twin-1 & there short twin-2; wait %2'
   first=$(mac twin-0) one=$(mac twin-1) two=$(mac twin-2)
   cable 'short twin-1 & there short twin-2; wait %2'; echo "$first $one $two $(mac twin-1) $(mac twin-2)" > "$work/twins"; } &
-cable 'ip route add 10.77.0.0/24 via 10.9.0.2; there ip addr add 10.77.0.9/32 dev lo
-    there "python3 -I tests/stranger.py 10.77.0.9 60 > $work/stranger" & short told 700; wait %2' &
+for each in good bad; do
+    cable 'ip route add 10.77.0.0/24 via 10.9.0.2; there ip addr add 10.77.0.9/32 dev lo
+    there "python3 -I tests/stranger.py '$each' 10.77.0.9 60 > $work/stranger-'$each'" & short told-'$each' 700; wait %2' &
+done
 cable 'tc qdisc add dev here root netem delay 20ms 5ms loss 5%; there tc qdisc add dev there root netem delay 20ms 5ms loss 5%
     short slow-1 700 & there short slow-2 700; wait %2' &
 wait
+if command -v wg > /dev/null; then
+    cable 'one=$(wg genkey) two=$(wg genkey)
+    tunnel() { ip link add vpn mtu 1280 type wireguard; wg set vpn listen-port 5000 private-key <(echo $1) peer $(wg pubkey <<< $2) allowed-ips 10.66.0.0/24 endpoint $4:5000; ip addr add $3/24 dev vpn; ip link set vpn up; }
+    export -f tunnel; export LAN_TEST_INTERFACES=vpn
+    tunnel $one $two 10.66.0.1 10.9.0.2; there tunnel $two $one 10.66.0.200 10.9.0.1
+    short wireguard-1 700 & there short wireguard-2 700; wait %2' &
+fi
+# as OpenVPN's: the other end's address is the interface's
+carry='tunnel() { ip tuntap add $5 mode tun; ip link set $5 mtu 1280 up; python3 -I tests/tunnel.py carry $5 $3 $4 & ip addr add $1 $2 dev $5; }; export -f tunnel'
+cable "$carry"'; export LAN_TEST_INTERFACES=vpn
+    tunnel 10.67.0.1 "peer 10.67.0.2" 10.9.0.1 10.9.0.2 vpn; there "tunnel 10.67.0.2 \"peer 10.67.0.1\" 10.9.0.2 10.9.0.1 vpn; short tun-2 700; kill %1 2> /dev/null" & short tun-1 700; wait %3; kill %2 2> /dev/null' &
+# as Tailscale's: only its program knows who is there
+cable "$carry"'; export LAN_TEST_INTERFACES=tailscale0 LAN_TEST_TAILSCALE
+    for each in 1 2; do python3 -I tests/tunnel.py status $work/status-$each 100.64.0.$((3 - each)) 100.64.0.77 & done
+    tunnel 100.64.0.1/32 "" 10.9.0.1 10.9.0.2 tailscale0; ip route add 100.64.0.0/10 dev tailscale0
+    there "LAN_TEST_TAILSCALE=$work/status-2; tunnel 100.64.0.2/32 \"\" 10.9.0.2 10.9.0.1 tailscale0; ip route add 100.64.0.0/10 dev tailscale0; short tailscale-2 700; kill %1 2> /dev/null" & last=$!
+    LAN_TEST_TAILSCALE=$work/status-1; short tailscale-1 700; wait $last; kill $(jobs -p) 2> /dev/null' &
+# no network in common, and only one is told of the other
+apart='ip addr del 10.9.0.1/24 dev here; ip addr add 10.9.0.1/32 dev here; ip route add 10.9.1.2 dev here
+    there "ip addr del 10.9.0.2/24 dev there; ip addr add 10.9.1.2/32 dev there; ip route add 10.9.0.1 dev there"'
+cable "$apart"'; short named-1 700 --set lan_peers=nobody.invalid,10.9.1.2 & there short named-2 700; wait %2' &
+cable "$apart"'; short unnamed-1 700 & there short unnamed-2 700; wait %2' &
+wait
 log networks "10.20.12.255"
 grep -q "has this one's MAC" "$work/networks/data/log.txt" && bad "a console on many networks took itself for another" || ok
-log no-network "UDP port"; grep -q "broadcasts to\|send:" "$work/no-network/data/log.txt" && bad "a console on no network sent something" || ok
+log no-network "broadcasts to no network"; grep -q "send:" "$work/no-network/data/log.txt" && bad "a console on no network sent something" || ok
 read -r first one two later1 later2 < "$work/twins"
 [ -n "$first" ] && [ "$one" = "$first" ] && [ "$two" = "$first" ] && [ -n "$later1" ] && [ "$later1" != "$later2" ] && ok || bad "consoles with one identity: $(cat "$work/twins")"
-is "a stranger" "$(cat "$work/stranger")" "told 10.9.0.1"
-for each in told:red slow-1:blue slow-2:blue; do
+for each in good bad; do is "a stranger" "$(cat "$work/stranger-$each")" "told 10.9.0.1"; done
+vpns=; command -v wg > /dev/null && vpns="wireguard-1:blue wireguard-2:blue"
+for each in told-good:blue told-bad:red slow-1:blue slow-2:blue $vpns tun-1:blue tun-2:blue tailscale-1:blue tailscale-2:blue \
+    named-1:blue named-2:blue unnamed-1:red unnamed-2:red; do
     read -r red _ blue <<< "$(colour "$work/${each%:*}/1.png")"
     is="no picture"; [ "${red:-0}" -gt 240 ] && is=red; [ "${blue:-0}" -gt 240 ] && is=blue
     is "${each%:*}" "$is" "${each#*:}"

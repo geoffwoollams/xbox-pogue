@@ -51,12 +51,13 @@ Patches by xbased's authors for 14 games come with it, most of them for 60 or 12
 `patches/` in the data folder: `mods/<TITLE ID>/` for `.JMP` and `.ips` files and folders with a `mod.txt`,
 `cheats/<TITLE ID>/` for `.etm` and `.xbtf` files. Nothing is on until `--patch` names it, and only what fits the game's version is listed.
 
-## Playing on a local network
+## Playing together over a network
 
-Games that could link consoles (System Link) find other computers on the same network by themselves: start the game on each,
-and choose System Link in its menu. The game goes on while the menu is open in a match, as the others don't wait. A firewall
-has to let UDP port 3075 in. Several copies on one computer find each other too, each with a data folder of its own; they use
-the ports after it, up to 3082. `--set system_link=off` turns it off.
+Games that could link consoles (System Link) find other computers by themselves, on the same network or over a VPN such as
+Tailscale: start the game on each, and choose System Link in its menu. `--set lan_peers=HOST,...` names computers that aren't
+found, by address or name; one of the two is enough. The game goes on while the menu is open in a match, as the others don't
+wait. A firewall has to let UDP port 3075 in. Several copies on one computer find each other too, each with a data folder of its
+own; they use the ports after it, up to 3082. `--set system_link=off` turns it off.
 
 ## Keyboard
 

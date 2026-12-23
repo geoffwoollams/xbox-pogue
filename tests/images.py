@@ -65,7 +65,7 @@ LINK = 0x82000000  # where the program that talks to others has its frames, at 0
 
 
 def links(push, call):
-    """Code that readies the network chip, and code for each frame: it says something to everyone until it hears another
+    """Code that readies the network chip, and code for each frame: it says something, in the largest frame there is, to everyone until it hears another
     console, and then to that one. The colour at LINK + 0x40 is red, and blue once something was said to this console alone"""
     chip, place = 0xFEF00000, LINK & 0x0FFFFFFF
     sent, heard, said, got = LINK, LINK + 0x10, LINK + 0x100, LINK + 0x800  # two descriptors, two frames
@@ -85,7 +85,7 @@ def links(push, call):
     answer = copy(said, got + 6) + copy2(said + 4, got + 10)
     answer += b"\xf6\x05" + word(got) + b"\x01\x75" + bytes([len(blue)]) + blue + ready  # test byte [got], 1; jnz over blue
     each = b"\xf7\x05" + word(heard + 4) + word(0x80000000) + b"\x75" + bytes([len(answer)]) + answer  # test [heard + 4], ..; jnz
-    each += put(sent, place + 0x100) + put(sent + 4, 0x8001 << 16 | 59) + put(chip + 0x144, 1)
+    each += put(sent, place + 0x100) + put(sent + 4, 0x8001 << 16 | 1513) + put(chip + 0x144, 1)
     return start, each
 
 

@@ -85,7 +85,7 @@ foreach(f ${processor} core/vm.c compat/linux/linux.c cpu/spin.c core/log.c core
     core/mods.c core/cheats.c core/xcheat.c app/win_mods.c app/mod_fit.c app/mod_jmp.c
     # its devices
     dev/nv2a.c dev/ports.c dev/usb.c dev/usb_hub.c dev/xid.c dev/communicator.c dev/xmu.c dev/ohci.c dev/aci.c dev/nvnet.c
-    # playing with others on the local network
+    # playing with others over a network
     net/net.c net/lan.c
     # its kernel
     kernel/kernel.c kernel/pool.c kernel/ob.c kernel/ps.c kernel/ke.c kernel/mm.c kernel/paging.c kernel/ex.c kernel/rtl.c
@@ -116,9 +116,9 @@ foreach(f nv2a_vsh_disassembler nv2a_vsh_cpu nv2a_vsh_emulator nv2a_vsh_emulator
 endforeach()
 # (xbe.c with the C library alone, as xbased has it)
 set_property(SOURCE ${XBASED}/hw/xbox/hle/core/xbe.c PROPERTY COMPILE_DEFINITIONS HLE_HOST_TEST)
-target_sources(xbased PRIVATE standins.c)
+target_sources(xbased PRIVATE standins.c peers.c)
 target_include_directories(xbased BEFORE PRIVATE ${native}/compat/linux/include)
-target_include_directories(xbased PUBLIC ${XBASED} ${DEPS}/root ${native}/compat/glib ${DEPS}/glslang PRIVATE ${DEPS}/xxhash)
+target_include_directories(xbased PUBLIC ${XBASED} ${DEPS}/root ${native}/compat/glib ${DEPS}/glslang PRIVATE ${DEPS}/xxhash ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(xbased PUBLIC XBASED_DIAG=0 PRIVATE NC_HAVE_CHD)
 target_compile_options(xbased PRIVATE "SHELL:-include nc_linux_compat.h" -Wno-unused-parameter -Wno-sign-compare)
 target_link_libraries(xbased PUBLIC Zydis volk spirv_reflect glslang SPIRV glslang-default-resource-limits SDL3::SDL3

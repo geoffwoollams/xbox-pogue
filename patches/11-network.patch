@@ -1,47 +1,101 @@
 diff --git a/native/net/lan.c b/native/net/lan.c
-index bdf0107496..02789d0625 100644
+index bdf0107496..addf3695e8 100644
 --- a/native/net/lan.c
 +++ b/native/net/lan.c
-@@ -33,6 +33,7 @@
+@@ -5,16 +5,18 @@
+  *
+  * Broadcast and multicast frames (system link's discovery) go to the
+  * broadcast address of each of this device's networks (lanbcast= names one
+- * instead), to every peer named in the options and to the consoles heard
+- * from outside the local network (a VPN's: one console naming the other is
+- * enough); a frame to a MAC seen before goes straight to the address it came
+- * from, one not seen yet is flooded as a broadcast is. Each network's own
+- * address, not 255.255.255.255: that one leaves by a single interface, from
+- * whichever of its addresses the system picks, and a console on the network
+- * of another can't answer it (a PC sharing its connection has two on one
+- * adapter: the other console's replies went to the shared one's address).
+- * The named peers get a hello every HELLO_S (a frame of our own type, never
+- * delivered) so that they hear of us while the game sends nothing. Frames the
++ * instead), to the addresses of lanpeers= and to each console known that a
++ * broadcast doesn't reach (through a tunnel, or on a port of its own); a
++ * frame to a MAC seen before goes straight to where it is, one not seen yet
++ * is flooded as a broadcast is. Each network's own address, not
++ * 255.255.255.255: that one leaves by a single interface, from whichever of
++ * its addresses the system picks.
++ *
++ * xbox-pogue: consoles are looked for wherever peers.h finds an address: a
++ * hello (a frame of our own type, never delivered) goes there, and who hears
++ * one answers it, so it is enough that one of two finds the other. Any
++ * address is heard. A console heard on several ways (Wi-Fi and a VPN) is
++ * kept at one: this device before a network before a tunnel. Frames the
+  * console sent itself (its broadcasts come back) are dropped.
+  *
+  * Every console uses the same port, one xbased a device: another one running
+@@ -29,13 +31,14 @@
+  */
+ #include "native/net/net.h"
+ #include "native/core/nc.h"
++#include "peers.h"
+ 
  #include <arpa/inet.h>
  #include <errno.h>
- #include <ifaddrs.h>
-+#include <net/if.h>
+-#include <ifaddrs.h>
  #include <netinet/in.h>
  #include <poll.h>
  #include <string.h>
-@@ -44,7 +45,7 @@
++#include <sys/random.h>
+ #include <sys/socket.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -44,40 +47,54 @@
  #define MAC_TTL_S 300
  #define HELLO_S 10
  #define HELLO_TYPE 0x88B5               /* IEEE 802 local experimental */
 -#define NETS 8                          /* the networks broadcast to */
-+#define NETS 64                         /* the networks broadcast to, and this device's addresses */
- #define NETS_S 30                       /* how often they're looked up again */
+-#define NETS_S 30                       /* how often they're looked up again */
++#define HELLO_ANSWER 1                  /* its byte 26: isn't answered. 27 to 34: a number of this run's own */
++#define AWAY_S 3                        /* a console silent for that long may be elsewhere now */
  #define SIBLINGS 8                      /* xbased on one device: the port and the 7 after it */
  
-@@ -58,10 +59,13 @@ typedef struct Station {
+ typedef struct Station {
+     uint8_t mac[6];
+     struct sockaddr_in at;
+     time_t seen;
+-    bool apart;                         /* flooded to: outside the local network, or another device's
+-                                         * xbased on a port of its own (it doesn't hear broadcasts) */
++    time_t cast;                        /* when it was heard from by broadcast: ours reach it too */
++    time_t answered;                    /* its hello */
++    int way;                            /* 0: on this device, 1: on a network broadcast to, 2: elsewhere */
+ } Station;
  
  static struct {
      int fd;
 +    bool tried;                         /* the socket was opened, or could not be (lan_open) */
      uint16_t port;                      /* the one bound, network order (the option's, or a sibling's) */
 -    struct sockaddr_in bcast;           /* lanbcast='s, else 255.255.255.255 */
+-    struct sockaddr_in net[NETS];       /* each network's broadcast address */
+-    unsigned nets;
+-    uint32_t mine[NETS];                /* this device's addresses (with the networks') */
+-    unsigned nmine;
+-    time_t nets_at;                     /* when they were looked up */
 +    struct sockaddr_in bcast;           /* lanbcast='s */
-     struct sockaddr_in net[NETS];       /* each network's broadcast address */
-     unsigned nets;
-+    uint32_t near_at[NETS], near_mask[NETS]; /* the networks this device is on: who is heard (near) */
-+    unsigned nnear;
-     uint32_t mine[NETS];                /* this device's addresses (with the networks') */
-     unsigned nmine;
-     time_t nets_at;                     /* when they were looked up */
-@@ -72,12 +76,25 @@ static struct {
+     uint8_t own[6];                     /* the console's MAC (its frames' source) */
+     bool own_known;
+     Station st[MACS];
+-    time_t hello;                       /* the last hello sent */
++    uint8_t run[8];                     /* this run's number (hello) */
++    time_t hello;                       /* the last to those known */
      uint64_t flooded, unicast, dropped_own;
      unsigned send_logged;               /* sends that failed, logged (the first few) */
      uint32_t twin_told;                 /* twin(): the address logged */
 +    unsigned met;                       /* consoles logged as new */
  } g_lan = { .fd = -1 };
  
- static void networks(bool now);
+-static void networks(bool now);
++static void tell(const char *line)
++{
++    nc_log("xbased-native-net", "lan: %s", line);
++}
  
  static bool lan_init(void)
  {
@@ -60,101 +114,276 @@ index bdf0107496..02789d0625 100644
      const NcNetConfig *c = nc_net_config();
      g_lan.fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
      if (g_lan.fd < 0) {
-@@ -129,18 +146,18 @@ static bool lan_init(void)
+@@ -88,6 +105,10 @@ static bool lan_init(void)
+     nc_net_udp_quiet(g_lan.fd);         /* a sibling's port closed: nothing to read (Windows) */
+     const int one = 1;
+     setsockopt(g_lan.fd, SOL_SOCKET, SO_BROADCAST, (const void *)&one, sizeof(one));
++    /* a tunnel carries less than a frame: it may be cut in pieces on the way */
++    const int cut = IP_PMTUDISC_DONT;
++    setsockopt(g_lan.fd, IPPROTO_IP, IP_MTU_DISCOVER, (const void *)&cut, sizeof(cut));
++    setsockopt(g_lan.fd, IPPROTO_IP, IP_PKTINFO, (const void *)&one, sizeof(one));
+     const int buf = 1 << 20;
+     setsockopt(g_lan.fd, SOL_SOCKET, SO_RCVBUF, (const void *)&buf, sizeof(buf));
+     /* the port alone (no SO_REUSEADDR): taken, another xbased on this device has it */
+@@ -112,80 +133,19 @@ static bool lan_init(void)
+     }
+     g_lan.bcast = (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(c->lan_port),
+                                         .sin_addr.s_addr = c->lan_bcast ? c->lan_bcast : INADDR_BROADCAST };
+-    char b[INET_ADDRSTRLEN];
+-    inet_ntop(AF_INET, &g_lan.bcast.sin_addr, b, sizeof(b));
+-    if (c->lan_bcast) {
+-        nc_log("xbased-native-net", "lan: UDP port %u, broadcast to %s (/%d), %u peers named", ntohs(g_lan.port), b,
+-               __builtin_popcount(ntohl(c->lan_mask)), c->npeers);
+-    } else {
+-        nc_log("xbased-native-net", "lan: UDP port %u, broadcast to each network's address, %u peers named",
+-               ntohs(g_lan.port), c->npeers);
++    nc_log("xbased-native-net", "lan: UDP port %u", ntohs(g_lan.port));
++    if (getrandom(g_lan.run, sizeof(g_lan.run), GRND_NONBLOCK) != sizeof(g_lan.run)) {
++        const time_t t = time(NULL) ^ ((time_t)getpid() << 32);
++        memcpy(g_lan.run, &t, sizeof(g_lan.run));
+     }
++    const PeersSetup setup = { .list = c->lan_peers, .port = c->lan_port, .ports = SIBLINGS, .log = tell };
++    peers_start(&setup);
+     if (ntohs(g_lan.port) != c->lan_port) {
+         nc_log("xbased-native-net", "lan: another xbased on this device has port %u", c->lan_port);
+     }
+     return true;
+ }
  
- /* The broadcast address of each IPv4 network this device is on (loopback and
-  * point-to-point ones left out), looked up again every NETS_S for a network
+-/* The broadcast address of each IPv4 network this device is on (loopback and
+- * point-to-point ones left out), looked up again every NETS_S for a network
 - * joined or left (now: at once); 255.255.255.255 when there's none. This
 - * device's addresses with them. */
-+ * joined or left (now: at once). This device's addresses with them. */
- static void networks(bool now)
- {
-     const time_t t = time(NULL);
+-static void networks(bool now)
+-{
+-    const time_t t = time(NULL);
 -    if (g_lan.nets && t - g_lan.nets_at < NETS_S && !now) {
-+    if (g_lan.nets_at && t - g_lan.nets_at < (g_lan.nets ? NETS_S : 2) && !now) {
-         return;
-     }
-     g_lan.nets_at = t;
-     struct sockaddr_in net[NETS];
-     unsigned n = 0;
-     g_lan.nmine = 0;
-+    g_lan.nnear = 0;
-     struct ifaddrs *list;
-     if (getifaddrs(&list) == 0) {
-         for (const struct ifaddrs *i = list; i && n < NETS; i = i->ifa_next) {
-@@ -150,14 +167,21 @@ static void networks(bool now)
-             if (g_lan.nmine < NETS) {
-                 g_lan.mine[g_lan.nmine++] = ((const struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr;
-             }
+-        return;
+-    }
+-    g_lan.nets_at = t;
+-    struct sockaddr_in net[NETS];
+-    unsigned n = 0;
+-    g_lan.nmine = 0;
+-    struct ifaddrs *list;
+-    if (getifaddrs(&list) == 0) {
+-        for (const struct ifaddrs *i = list; i && n < NETS; i = i->ifa_next) {
+-            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) {
+-                continue;
+-            }
+-            if (g_lan.nmine < NETS) {
+-                g_lan.mine[g_lan.nmine++] = ((const struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr;
+-            }
 -            if (!i->ifa_netmask) {
 -                continue;
-+            if (!i->ifa_netmask || !(i->ifa_flags & IFF_RUNNING)) {
-+                continue;                   /* xbox-pogue: or nothing is plugged in */
-             }
-             const uint32_t a = ntohl(((const struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
-             const uint32_t m = ntohl(((const struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr);
-             if ((a >> 24) == 127 || !m || ~m < 3) {
-                 continue;                   /* loopback, no network, /31 or /32 */
-             }
-+            if (!(i->ifa_flags & IFF_BROADCAST)) {
-+                continue;                   /* xbox-pogue: a VPN's tunnel isn't the local network */
-+            }
-+            if (g_lan.nnear < NETS) {
-+                g_lan.near_at[g_lan.nnear] = a & m;
-+                g_lan.near_mask[g_lan.nnear++] = m;
-+            }
-             const uint32_t b = htonl(a | ~m);
-             bool seen = false;
-             for (unsigned k = 0; k < n && !seen; k++) {
-@@ -170,9 +194,8 @@ static void networks(bool now)
-         }
-         freeifaddrs(list);
-     }
+-            }
+-            const uint32_t a = ntohl(((const struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+-            const uint32_t m = ntohl(((const struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr);
+-            if ((a >> 24) == 127 || !m || ~m < 3) {
+-                continue;                   /* loopback, no network, /31 or /32 */
+-            }
+-            const uint32_t b = htonl(a | ~m);
+-            bool seen = false;
+-            for (unsigned k = 0; k < n && !seen; k++) {
+-                seen = net[k].sin_addr.s_addr == b;
+-            }
+-            if (!seen) {
+-                net[n++] = (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = g_lan.bcast.sin_port,
+-                                                 .sin_addr.s_addr = b };
+-            }
+-        }
+-        freeifaddrs(list);
+-    }
 -    if (!n) {
 -        net[n++] = g_lan.bcast;
 -    }
-+    /* xbox-pogue: with no network it is sent nowhere: 255.255.255.255 would go
-+     * where the default route does, a VPN perhaps */
-     if (n != g_lan.nets || memcmp(net, g_lan.net, n * sizeof(net[0]))) {
-         char all[NETS * (INET_ADDRSTRLEN + 2)] = "";
-         for (unsigned k = 0; k < n; k++) {
-@@ -180,7 +203,7 @@ static void networks(bool now)
-             inet_ntop(AF_INET, &net[k].sin_addr, a, sizeof(a));
-             snprintf(all + strlen(all), sizeof(all) - strlen(all), "%s%s", k ? ", " : "", a);
-         }
+-    if (n != g_lan.nets || memcmp(net, g_lan.net, n * sizeof(net[0]))) {
+-        char all[NETS * (INET_ADDRSTRLEN + 2)] = "";
+-        for (unsigned k = 0; k < n; k++) {
+-            char a[INET_ADDRSTRLEN];
+-            inet_ntop(AF_INET, &net[k].sin_addr, a, sizeof(a));
+-            snprintf(all + strlen(all), sizeof(all) - strlen(all), "%s%s", k ? ", " : "", a);
+-        }
 -        nc_log("xbased-native-net", "lan: broadcasts to %s", all);
-+        nc_log("xbased-native-net", "lan: broadcasts to %s", n ? all : "no network");
+-    }
+-    memcpy(g_lan.net, net, n * sizeof(net[0]));
+-    g_lan.nets = n;
+-}
+-
+ static void send_to(const struct sockaddr_in *to, const uint8_t *frame, size_t len)
+ {
+     if (sendto(g_lan.fd, (const void *)frame, len, 0, (const struct sockaddr *)to, sizeof(*to)) < 0 &&
+@@ -196,66 +156,39 @@ static void send_to(const struct sockaddr_in *to, const uint8_t *frame, size_t l
      }
-     memcpy(g_lan.net, net, n * sizeof(net[0]));
-     g_lan.nets = n;
-@@ -229,6 +252,26 @@ static bool named(const struct sockaddr_in *a)
-     return false;
  }
  
-+/* xbox-pogue: whether a frame from there is taken: from this device, a network
-+ * it is on, or a peer named. The port is open to whoever can reach it. */
-+static bool near(const struct sockaddr_in *a, bool local)
+-/* Whether a is this device: the loopback, or one of its addresses (sure:
+- * looked up again when it isn't one of them, a network just joined). */
+-static bool here(const struct sockaddr_in *a, bool sure)
++static void send_frame(void *frame, const struct sockaddr_in *to)
+ {
+-    if ((ntohl(a->sin_addr.s_addr) >> 24) == 127) {
+-        return true;
+-    }
+-    networks(false);
+-    for (int pass = 0; pass < 2; pass++) {
+-        for (unsigned i = 0; i < g_lan.nmine; i++) {
+-            if (g_lan.mine[i] == a->sin_addr.s_addr) {
+-                return true;
+-            }
+-        }
+-        if (!sure) {
+-            return false;
+-        }
+-        networks(true);
+-    }
+-    return false;
++    const struct iovec *f = frame;
++    send_to(to, f->iov_base, f->iov_len);
+ }
+ 
+-static bool named(const struct sockaddr_in *a)
++static void send_hello(void *frame, const struct sockaddr_in *to)
+ {
+-    const NcNetConfig *c = nc_net_config();
+-    for (unsigned i = 0; i < c->npeers; i++) {
+-        if (c->peer_ip[i] == a->sin_addr.s_addr && htons(c->peer_port[i]) == a->sin_port) {
+-            return true;
+-        }
+-    }
+-    return false;
++    /* (an address nobody has, a tunnel that doesn't know it: no news) */
++    const struct iovec *f = frame;
++    (void)!sendto(g_lan.fd, f->iov_base, f->iov_len, 0, (const struct sockaddr *)to, sizeof(*to));
+ }
+ 
+-static void to_peers(const uint8_t *frame, size_t len)
++static bool same(const struct sockaddr_in *a, const struct sockaddr_in *b)
+ {
+-    const NcNetConfig *c = nc_net_config();
+-    for (unsigned i = 0; i < c->npeers; i++) {
+-        const struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(c->peer_port[i]),
+-                                        .sin_addr.s_addr = c->peer_ip[i] };
+-        send_to(&to, frame, len);
+-    }
++    return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
+ }
+ 
+-/* to every network's broadcast address, at port (network order) */
+-static void to_networks(const uint8_t *frame, size_t len, uint16_t port)
++static void compare(void *at, const struct sockaddr_in *to)
+ {
+-    if (nc_net_config()->lan_bcast) {
+-        struct sockaddr_in to = g_lan.bcast;
+-        to.sin_port = port;
+-        send_to(&to, frame, len);
+-    } else {
+-        networks(false);
+-        for (unsigned i = 0; i < g_lan.nets; i++) {
+-            struct sockaddr_in to = g_lan.net[i];
+-            to.sin_port = port;
+-            send_to(&to, frame, len);
+-        }
++    struct sockaddr_in *a = at;
++    if (same(a, to)) {
++        a->sin_family = AF_UNSPEC;      /* it is one of them */
+     }
+ }
+ 
++static bool named(const struct sockaddr_in *a)
 +{
-+    if (local || named(a)) {
-+        return true;
-+    }
-+    const NcNetConfig *c = nc_net_config();
-+    if (c->lan_mask && (a->sin_addr.s_addr & c->lan_mask) == (c->lan_bcast & c->lan_mask)) {
-+        return true;
-+    }
-+    const uint32_t ip = ntohl(a->sin_addr.s_addr);
-+    for (unsigned i = 0; i < g_lan.nnear; i++) {
-+        if ((ip & g_lan.near_mask[i]) == g_lan.near_at[i]) {
-+            return true;
-+        }
-+    }
-+    return false;
++    struct sockaddr_in at = *a;
++    peers_named(compare, &at);
++    return at.sin_family == AF_UNSPEC;
 +}
 +
- static void to_peers(const uint8_t *frame, size_t len)
+ /* the other xbased on this device, on the loopback (a network or none; the
+  * Xbox runs one) */
+ static void to_siblings(const uint8_t *frame, size_t len)
+@@ -275,39 +208,69 @@ static void to_siblings(const uint8_t *frame, size_t len)
+ #endif
+ }
+ 
++/* whether what is broadcast has to be sent to a console as well */
++static bool apart(const Station *s, time_t now)
++{
++    return s->way && (s->at.sin_port != g_lan.bcast.sin_port || now - s->cast >= 3 * HELLO_S);
++}
++
+ static void flood(const uint8_t *frame, size_t len)
  {
-     const NcNetConfig *c = nc_net_config();
-@@ -347,7 +390,7 @@ static bool own(const uint8_t *frame)
+-    to_networks(frame, len, g_lan.bcast.sin_port);
++    struct iovec f = { .iov_base = (void *)frame, .iov_len = len };
++    if (nc_net_config()->lan_bcast) {
++        send_to(&g_lan.bcast, frame, len);
++    } else {
++        peers_broadcast(send_frame, &f);
++    }
+     to_siblings(frame, len);
+-    to_peers(frame, len);
++    peers_named(send_frame, &f);
+     const time_t now = time(NULL);
+     for (unsigned i = 0; i < MACS; i++) {
+         const Station *s = &g_lan.st[i];
+-        if (s->apart && s->seen && now - s->seen < MAC_TTL_S && !named(&s->at)) {
++        if (s->seen && now - s->seen < MAC_TTL_S && apart(s, now) && !named(&s->at)) {
+             send_to(&s->at, frame, len);
+         }
+     }
+     g_lan.flooded++;
+ }
+ 
+-/* to the named peers; on a port of its own, to the networks too, at every
+- * port of SIBLINGS (the consoles there learn where it is, those on a port of
+- * their own on another device too) */
+-static void hello(void)
++static size_t make_hello(uint8_t f[60], uint8_t flags)
+ {
+-    uint8_t f[60] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
++    memset(f, 0, 60);
++    memset(f, 0xff, 6);
+     memcpy(f + 6, g_lan.own, 6);
+     f[12] = HELLO_TYPE >> 8;
+     f[13] = HELLO_TYPE & 0xff;
+     memcpy(f + 14, "xbased hello", 12);
+-    to_peers(f, sizeof(f));
+-    const uint16_t first = nc_net_config()->lan_port;
+-    if (ntohs(g_lan.port) != first) {
+-        for (unsigned k = 0; k < SIBLINGS; k++) {
+-            to_networks(f, sizeof(f), htons((uint16_t)(first + k)));
++    f[26] = flags;
++    memcpy(f + 27, g_lan.run, sizeof(g_lan.run));
++    return 60;
++}
++
++/* To where consoles may be, and to those known (a router on the way forgets
++ * who says nothing). */
++static void hellos(void)
++{
++    uint8_t f[60];
++    struct iovec v = { .iov_base = f, .iov_len = make_hello(f, 0) };
++    const time_t now = time(NULL);
++    bool found = false;
++    for (unsigned i = 0; i < MACS && !found; i++) {
++        found = g_lan.st[i].seen && now - g_lan.st[i].seen < 3 * HELLO_S;
++    }
++    peers_greet(found, send_hello, &v);
++    if (now - g_lan.hello < HELLO_S) {
++        return;
++    }
++    g_lan.hello = now;
++    to_siblings(f, sizeof(f));
++    make_hello(f, HELLO_ANSWER);
++    for (unsigned i = 0; i < MACS; i++) {
++        const Station *s = &g_lan.st[i];
++        if (s->seen && now - s->seen < MAC_TTL_S && s->way) {
++            send_hello(&v, &s->at);
+         }
+     }
+-    g_lan.hello = time(NULL);
+ }
+ 
+ static bool is_hello(const uint8_t *frame, size_t len)
+@@ -347,7 +310,7 @@ static bool own(const uint8_t *frame)
  
  static void lan_input(const uint8_t *frame, size_t len)
  {
@@ -163,17 +392,90 @@ index bdf0107496..02789d0625 100644
          return;
      }
      own(frame);
-@@ -397,6 +440,9 @@ static void learn(const uint8_t *mac, const struct sockaddr_in *from, bool local
-     s->at = *from;
-     s->seen = now;
-     s->apart = apart;
-+    if (g_lan.met++ >= 2 * MACS) {
-+        return;                         /* xbox-pogue: someone makes addresses up: the log has enough of them */
+@@ -360,53 +323,66 @@ static void lan_input(const uint8_t *frame, size_t len)
+     }
+ }
+ 
+-static void learn(const uint8_t *mac, const struct sockaddr_in *from, bool local)
++/* A frame from mac came from there: by broadcast (cast) or for this console
++ * alone, a hello or the game's. */
++static Station *learn(const uint8_t *mac, const struct sockaddr_in *from, bool local, bool cast, bool hello)
+ {
+     if (mac[0] & 1) {
+-        return;                         /* not a station's address */
++        return NULL;                    /* not a station's address */
+     }
+-    const NcNetConfig *c = nc_net_config();
+-    const bool remote = c->lan_mask && (from->sin_addr.s_addr & c->lan_mask) != (c->lan_bcast & c->lan_mask);
+-    const bool own_port = !local && ntohs(from->sin_port) != c->lan_port;
+-    const bool apart = !local && (remote || own_port);
+     const time_t now = time(NULL);
+-    Station *free_slot = NULL, *oldest = &g_lan.st[0];
+-    for (unsigned i = 0; i < MACS; i++) {
+-        Station *s = &g_lan.st[i];
+-        if (s->seen && !memcmp(s->mac, mac, 6)) {
+-            if (s->at.sin_addr.s_addr != from->sin_addr.s_addr || s->at.sin_port != from->sin_port) {
+-                char a[INET_ADDRSTRLEN];
+-                inet_ntop(AF_INET, &from->sin_addr, a, sizeof(a));
++    const int way = local ? 0 : peers_in_broadcast(from->sin_addr.s_addr) ? 1 : 2;
++    char a[INET_ADDRSTRLEN];
++    inet_ntop(AF_INET, &from->sin_addr, a, sizeof(a));
++    Station *s = NULL, *oldest = &g_lan.st[0];
++    for (unsigned i = 0; i < MACS && !s; i++) {
++        Station *t = &g_lan.st[i];
++        if (t->seen && !memcmp(t->mac, mac, 6)) {
++            s = t;
++        } else if (t->seen < oldest->seen) {
++            oldest = t;
++        }
 +    }
-     char a[INET_ADDRSTRLEN];
-     inet_ntop(AF_INET, &from->sin_addr, a, sizeof(a));
-     nc_log("xbased-native-net", "lan: console %02x:%02x:%02x:%02x:%02x:%02x at %s:%u%s", mac[0], mac[1], mac[2], mac[3],
-@@ -406,6 +452,9 @@ static void learn(const uint8_t *mac, const struct sockaddr_in *from, bool local
++    if (s) {
++        if (!same(&s->at, from)) {
++            const bool moved = s->at.sin_addr.s_addr == from->sin_addr.s_addr || !hello;
++            if (way >= s->way && now - s->seen <= (moved ? AWAY_S : 2 * HELLO_S)) {
++                return s;               /* another way to it: the one there is stays */
++            }
++            if (g_lan.met++ < 2 * MACS) {
+                 nc_log("xbased-native-net", "lan: %02x:%02x:%02x:%02x:%02x:%02x now at %s:%u", mac[0], mac[1], mac[2],
+                        mac[3], mac[4], mac[5], a, ntohs(from->sin_port));
+             }
+-            s->at = *from;
+-            s->seen = now;
+-            s->apart = apart;
+-            return;
++            s->cast = 0;
+         }
+-        if (!s->seen && !free_slot) {
+-            free_slot = s;
+-        }
+-        if (s->seen < oldest->seen) {
+-            oldest = s;
++    } else {
++        s = oldest;
++        memset(s, 0, sizeof(*s));
++        memcpy(s->mac, mac, 6);
++        if (g_lan.met++ < 2 * MACS) {   /* (someone makes addresses up: the log has enough of them) */
++            nc_log("xbased-native-net", "lan: console %02x:%02x:%02x:%02x:%02x:%02x at %s:%u%s", mac[0], mac[1], mac[2],
++                   mac[3], mac[4], mac[5], a, ntohs(from->sin_port),
++                   local ? " (on this device)" : way == 2 ? " (not on a network of this device's)" : "");
+         }
+     }
+-    Station *s = free_slot ? free_slot : oldest;
+-    memcpy(s->mac, mac, 6);
+     s->at = *from;
++    s->way = way;
+     s->seen = now;
+-    s->apart = apart;
+-    char a[INET_ADDRSTRLEN];
+-    inet_ntop(AF_INET, &from->sin_addr, a, sizeof(a));
+-    nc_log("xbased-native-net", "lan: console %02x:%02x:%02x:%02x:%02x:%02x at %s:%u%s", mac[0], mac[1], mac[2], mac[3],
+-           mac[4], mac[5], a, ntohs(from->sin_port),
+-           local ? " (on this device)" : remote ? " (outside the local network)" : own_port ? " (on a port of its own)" : "");
++    if (cast) {
++        s->cast = now;
++    }
++    return s;
+ }
  
  static int lan_fill(struct pollfd *fds, int max, int *timeout_ms)
  {
@@ -181,34 +483,173 @@ index bdf0107496..02789d0625 100644
 +        return 0;
 +    }
      fds[0] = (struct pollfd){ .fd = g_lan.fd, .events = POLLIN };
++    if (*timeout_ms > 50) {
++        *timeout_ms = 50;                   /* hellos go a few at a time */
++    }
      return 1;
  }
-@@ -428,6 +477,9 @@ static void twin(const struct sockaddr_in *from)
+ 
+@@ -428,18 +404,23 @@ static void twin(const struct sockaddr_in *from)
  
  static void lan_poll(struct pollfd *fds, int n)
  {
+-    if ((nc_net_config()->npeers || ntohs(g_lan.port) != nc_net_config()->lan_port) &&
+-        time(NULL) - g_lan.hello >= HELLO_S && own(NULL)) {
+-        hello();
 +    if (n < 1) {
 +        return;
 +    }
-     if ((nc_net_config()->npeers || ntohs(g_lan.port) != nc_net_config()->lan_port) &&
-         time(NULL) - g_lan.hello >= HELLO_S && own(NULL)) {
-         hello();
-@@ -452,13 +504,17 @@ static void lan_poll(struct pollfd *fds, int n)
++    if (own(NULL)) {
++        hellos();
+     }
+     if (!(fds[0].revents & POLLIN)) {
+         return;
+     }
+     uint8_t buf[NC_NET_FRAME_MAX + 64];
+     for (unsigned i = 0; i < 256; i++) {
+-        struct sockaddr_in from;
+-        socklen_t fl = sizeof(from);
+-        const ssize_t r = recvfrom(g_lan.fd, (void *)buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
++        struct sockaddr_in from = { 0 };
++        struct iovec v = { .iov_base = buf, .iov_len = sizeof(buf) };
++        _Alignas(struct cmsghdr) char more[CMSG_SPACE(sizeof(struct in_pktinfo))];
++        struct msghdr m = { .msg_name = &from, .msg_namelen = sizeof(from), .msg_iov = &v, .msg_iovlen = 1,
++                            .msg_control = more, .msg_controllen = sizeof(more) };
++        const ssize_t r = recvmsg(g_lan.fd, &m, 0);
+         if (r < 0) {
+             if (nc_net_errno() == ECONNRESET) {
+                 continue;                   /* (a sibling's port closed: Windows tells) */
+@@ -450,22 +431,35 @@ static void lan_poll(struct pollfd *fds, int n)
+             continue;                       /* not one of our frames */
+         }
          const bool loop = (ntohl(from.sin_addr.s_addr) >> 24) == 127;
-         const bool mine = g_lan.own_known && !memcmp(buf + 6, g_lan.own, 6);
-         const bool local = loop || here(&from, mine);
-+        if (!near(&from, local)) {
-+            continue;
-+        }
-         if (local && !loop && from.sin_port != g_lan.port) {
-             g_lan.dropped_own++;            /* a sibling's broadcast, back: its copy came on the loopback */
+-        const bool mine = g_lan.own_known && !memcmp(buf + 6, g_lan.own, 6);
+-        const bool local = loop || here(&from, mine);
+-        if (local && !loop && from.sin_port != g_lan.port) {
+-            g_lan.dropped_own++;            /* a sibling's broadcast, back: its copy came on the loopback */
++        const bool local = loop || peers_here(from.sin_addr.s_addr);
++        if (local && !loop) {
++            g_lan.dropped_own++;            /* a broadcast from this device, back: a sibling's came on the loopback */
              continue;
          }
-         if (mine) {
-             g_lan.dropped_own++;            /* our own broadcast, back */
+-        if (mine) {
+-            g_lan.dropped_own++;            /* our own broadcast, back */
 -            if (!local || from.sin_port != g_lan.port) {
-+            /* (xbox-pogue: with more addresses than are kept, it may be this device after all) */
-+            if ((!local && g_lan.nmine < NETS) || (local && from.sin_port != g_lan.port)) {
++        const bool hello = is_hello(buf, (size_t)r);
++        if (g_lan.own_known && !memcmp(buf + 6, g_lan.own, 6)) {
++            g_lan.dropped_own++;            /* this console's, back by some way, but for a hello of another run */
++            if (hello && r >= 35 && memcmp(buf + 27, g_lan.run, sizeof(g_lan.run))) {
                  twin(&from);
              }
              continue;
+         }
+-        learn(buf + 6, &from, local);
+-        if (!is_hello(buf, (size_t)r)) {
++        bool cast = false;
++        for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
++            if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_PKTINFO) {
++                struct in_pktinfo to;
++                memcpy(&to, CMSG_DATA(h), sizeof(to));
++                cast = to.ipi_addr.s_addr != to.ipi_spec_dst.s_addr;
++            }
++        }
++        Station *s = learn(buf + 6, &from, local, cast, hello);
++        if (!hello) {
+             nc_net_deliver(buf, (size_t)r);
++        } else if (s && !(buf[26] & HELLO_ANSWER) && time(NULL) != s->answered && own(NULL)) {
++            uint8_t f[60];
++            struct iovec answer = { .iov_base = f, .iov_len = make_hello(f, HELLO_ANSWER) };
++            s->answered = time(NULL);
++            send_hello(&answer, &from);
+         }
+     }
+ }
+@@ -475,6 +469,7 @@ static void lan_end(void)
+     if (g_lan.fd >= 0) {
+         nc_net_close(g_lan.fd);
+     }
++    peers_stop();
+     memset(&g_lan, 0, sizeof(g_lan));
+     g_lan.fd = -1;
+ }
+diff --git a/native/net/net.c b/native/net/net.c
+index c15cb313ba..ac36a12802 100644
+--- a/native/net/net.c
++++ b/native/net/net.c
+@@ -97,27 +97,6 @@ static bool parse_ip(const char *s, uint32_t *ip)
+     return true;
+ }
+ 
+-static void parse_peers(const char *v)
+-{
+-    char buf[256];
+-    snprintf(buf, sizeof(buf), "%s", v);
+-    g_net.cfg.npeers = 0;
+-    for (char *save = NULL, *t = strtok_r(buf, ",", &save); t && g_net.cfg.npeers < 8;
+-         t = strtok_r(NULL, ",", &save)) {
+-        char *colon = strchr(t, ':');
+-        unsigned port = g_net.cfg.lan_port;
+-        if (colon) {
+-            *colon = 0;
+-            port = (unsigned)atoi(colon + 1);
+-        }
+-        uint32_t ip;
+-        if (parse_ip(t, &ip) && port && port < 65536) {
+-            g_net.cfg.peer_ip[g_net.cfg.npeers] = ip;
+-            g_net.cfg.peer_port[g_net.cfg.npeers++] = (uint16_t)port;
+-        }
+-    }
+-}
+-
+ bool nc_net_option(const char *arg)
+ {
+     if (!strncmp(arg, "net=", 4)) {
+@@ -151,7 +130,7 @@ bool nc_net_option(const char *arg)
+         }
+         parse_ip(buf, &g_net.cfg.lan_bcast);
+     } else if (!strncmp(arg, "lanpeers=", 9)) {
+-        parse_peers(arg + 9);
++        snprintf(g_net.cfg.lan_peers, sizeof(g_net.cfg.lan_peers), "%s", arg + 9);
+     } else if (!strncmp(arg, "kai=", 4)) {
+         char buf[64];
+         snprintf(buf, sizeof(buf), "%s", arg + 4);
+diff --git a/native/net/net.h b/native/net/net.h
+index 5e9e4af853..9bdea92c94 100644
+--- a/native/net/net.h
++++ b/native/net/net.h
+@@ -7,10 +7,10 @@
+  *   off  no network: the link is down (titles see no cable)
+  *   nat  a user-mode TCP/IP stack and NAT (libslirp): DHCP, the Internet;
+  *        Xbox Live through Insignia, its DNS server given by DHCP
+- *   lan  Ethernet frames in UDP datagrams among the consoles on the local
+- *        network (system link): broadcast to the subnet, unicast once a MAC
+- *        is known; xemu's UDP tunnel carries the same datagrams, and peers
+- *        named directly reach consoles on a VPN (ZeroTier, Tailscale)
++ *   lan  Ethernet frames in UDP datagrams among the consoles on this
++ *        device's networks, VPNs too (system link): broadcast to each,
++ *        unicast once a MAC is known; xemu's UDP tunnel carries the same
++ *        datagrams
+  *   kai  system link over the Internet through XLink Kai: frames to and from
+  *        a Kai engine on the local network (a PC, a Raspberry Pi), the
+  *        emulator protocol Dolphin speaks to it
+@@ -65,8 +65,7 @@ typedef enum NcNetMode { NC_NET_OFF, NC_NET_NAT, NC_NET_LAN, NC_NET_KAI } NcNetM
+  *   lanport=N               lan: the UDP port (all consoles the same)
+  *   lanbcast=A.B.C.D[/BITS] lan: the local network's broadcast address
+  *                           (and its prefix: who is outside it)
+- *   lanpeers=IP[:PORT],...  lan: consoles also reached directly (another
+- *                           subnet, a tunnel's far end)
++ *   lanpeers=HOST[:PORT],...  lan: consoles also looked for there
+  *   kai=HOST[:PORT]         kai: the XLink Kai engine (port 34523)
+  *   pcap=PATH               debug: every frame sent and received, to a
+  *                           capture file (Wireshark's)
+@@ -148,9 +147,7 @@ typedef struct NcNetConfig {
+     uint16_t lan_port;
+     uint32_t lan_bcast;                 /* network order, 0: 255.255.255.255 */
+     uint32_t lan_mask;                  /* network order, 0: not known */
+-    unsigned npeers;
+-    uint32_t peer_ip[8];                /* network order */
+-    uint16_t peer_port[8];
++    char lan_peers[1024];               /* as given, "" none */
+     char kai_host[64];                  /* as given, "" none */
+     uint32_t kai_ip;                    /* network order, 0: kai_host is a name */
+     uint16_t kai_port;

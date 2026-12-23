@@ -26,7 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 
-/* ---- the ways to play over the internet (net/net.c names them; the settings only ask for the local network) */
+/* ---- the ways to play over the internet (net/net.c names them; the settings only ask for lan.c) */
 
 static bool no_network(void) { return false; }
 const NcNetBackend nc_net_nat = {.name = "nat", .init = no_network}, nc_net_kai = {.name = "kai", .init = no_network};
