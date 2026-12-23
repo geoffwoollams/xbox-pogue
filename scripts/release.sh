@@ -1,0 +1,39 @@
+#!/bin/bash
+# Build what an xbox-pogue release publishes into dist/<tag>/, and write downloads_xbox.txt for it.
+# usage: scripts/release.sh <tag>    on a clean checkout, tagged <tag>. ARM64_ROOT as for tests/aarch64.sh
+# Then publish dist/<tag>/* as the GitHub release <tag> and commit downloads_xbox.txt.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tag=$1 out=dist/$1
+[ "$(git describe --tags --always --dirty)" = "$tag" ] || { echo "not a clean checkout of $tag" >&2; exit 1; }
+scripts/prepare.sh
+scripts/build.sh
+tests/run.sh
+tests/aarch64.sh
+work=$(mktemp -d)
+trap 'rm -rf "${work:?}"' EXIT
+mkdir -p "$out" "$work/xbox-pogue" "$work/source"
+pack() { # <folder> <archive>
+    tar -C "$1" --owner=0 --group=0 --mtime=@0 --sort=name -cJf "$2" .
+}
+cp -r dist/xbox-pogue dist/mods LICENSE NOTICE "$work/xbox-pogue/"
+scripts/licences.sh "$tag" > "$work/xbox-pogue/THIRD-PARTY"
+pack "$work/xbox-pogue" "$out/xbox-pogue-x86_64.tar.xz"
+cp dist/xbox-pogue-aarch64 "$work/xbox-pogue/xbox-pogue"
+scripts/licences.sh "$tag" aarch64 > "$work/xbox-pogue/THIRD-PARTY"
+pack "$work/xbox-pogue" "$out/xbox-pogue-aarch64.tar.xz"
+# The source as it was built, all of it: the repository has everything but the container's packages
+git archive --prefix="xbox-pogue-$tag/" "$tag" | tar -C "$work/source" -xf -
+echo "$tag" > "$work/source/xbox-pogue-$tag/VERSION"
+pack "$work/source" "$out/xbox-pogue-$tag-source.tar.xz"
+{
+    sed -n '1,/^# ---- entries/p' downloads_xbox.txt
+    echo
+    for each in runtime:x86_64 runtime/arm64:aarch64; do
+        file=xbox-pogue-${each#*:}.tar.xz
+        echo "${each%:*} $tag $(sha256sum "$out/$file" | cut -d' ' -f1) 0 https://github.com/geoffwoollams/xbox-pogue/releases/download/$tag/$file"
+    done
+} > "$work/list"
+cp "$work/list" downloads_xbox.txt
+(cd "$out" && sha256sum -- *.tar.xz > SHA256SUMS && sha256sum -c --quiet SHA256SUMS)
+ls -l "$out"

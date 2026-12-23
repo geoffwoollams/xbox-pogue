@@ -1,0 +1,38 @@
+diff --git a/native/core/vm.c b/native/core/vm.c
+index ef1034dbab..f509266d83 100644
+--- a/native/core/vm.c
++++ b/native/core/vm.c
+@@ -558,12 +558,6 @@ static void guest_protect(NcVm *vm, uint32_t va, size_t len, int prot)
+ 
+ const char *nc_vm_why;
+ 
+-void nc_vm_reserve_early(void)
+-{
+-#ifdef _WIN32
+-    nc_vmos_reserve_early();
+-#endif
+-}
+ 
+ #ifndef _WIN32
+ #ifndef MAP_FIXED_NOREPLACE
+@@ -667,6 +661,20 @@ static bool reserve_guest(NcVm *vm)
+ }
+ #endif
+ 
++void nc_vm_reserve_early(void)
++{
++#ifdef _WIN32
++    nc_vmos_reserve_early();
++#else
++    /* xbox-pogue: a graphics driver takes low addresses too (NVIDIA's, on Wayland) */
++    NcVm vm;
++    memset(&vm, 0, sizeof(vm));
++    if (!g_resv) {
++        reserve_guest(&vm);
++    }
++#endif
++}
++
+ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
+ {
+     memset(vm, 0, sizeof(*vm));

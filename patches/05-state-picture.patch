@@ -1,0 +1,185 @@
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index eedcbf055b..2d3e6efa09 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -265,6 +265,7 @@ static struct {
+     uint64_t clears, swaps;             /* swaps: FLIP_INCREMENT_WRITE's */
+     int64_t swap_ns;                    /* ... the last one's time (atomic: hle_pbd_scan_due) */
+     int64_t start_ns;                   /* the decoder's start (a run's, a savestate's) */
++    bool cpu_drawn;                     /* the title has no GPU device (hle_pbd_cpu_display) */
+     uint64_t swap_value;                /* the last frame shown's submission (frame_behind) */
+     uint32_t swap_ids;                  /* every swap's id (those and PCRTC_START's) */
+     uint64_t swaps_seen;                /* swaps at the last PCRTC_START */
+@@ -2535,6 +2536,7 @@ static void swap(void)
+     c->swap_id = ++g_pd.swap_ids;
+     shown_part(fo, ax, ay, &c->src_w, &c->src_h);
+     g_pd.swaps++;
++    g_pd.cpu_drawn = false;
+     g_pd.epoch++;
+     g_pd.kick_ns = hle_now_ns();
+     __atomic_store_n(&g_pd.swap_ns, g_pd.kick_ns, __ATOMIC_RELAXED);
+@@ -2909,6 +2911,7 @@ void hle_pbd_cpu_display(uint32_t pa)
+      * coherence instead, the frame buffer's memory was never newer than its
+      * image to the scanout (rt_cpu_upload), and Insignia's Setup Assistant
+      * showed its first frame for good */
++    g_pd.cpu_drawn = true;
+     coh_shown(o);
+     uint32_t len;
+     if (coh_managed(o, &len)) {
+@@ -2921,6 +2924,11 @@ void hle_pbd_cpu_display(uint32_t pa)
+             "shown as written", pa, w, h, xfmt);
+ }
+ 
++bool hle_pbd_cpu_drawn(void)
++{
++    return g_pd.cpu_drawn;
++}
++
+ void hle_pbd_gamma(const uint8_t rgb[3][256])
+ {
+     if (!g_pd.on) {
+@@ -6643,7 +6651,7 @@ static void draw_arrays(void)
+     uint32_t lo = UINT32_MAX, hi = 0;
+     const bool joined = g_pd.join_n > 0;    /* strips joined, JOIN_SEP between them */
+     for (uint32_t i = 0; i < n; i++) {
+-        if (g_pd.idx[i] != JOIN_SEP) {
++        if (!joined || g_pd.idx[i] != JOIN_SEP) {     /* (a title's own -1 is no separator) */
+             lo = MIN(lo, g_pd.idx[i]);
+             hi = MAX(hi, g_pd.idx[i]);
+         }
+diff --git a/hw/xbox/hle/pb/pbdraw.h b/hw/xbox/hle/pb/pbdraw.h
+index 350b310d43..c29a3e9dcc 100644
+--- a/hw/xbox/hle/pb/pbdraw.h
++++ b/hw/xbox/hle/pb/pbdraw.h
+@@ -154,6 +154,7 @@ void hle_pbd_scanout(void);
+  * shows it again as the CPU writes it. A title with a device keeps its own
+  * flips. */
+ void hle_pbd_cpu_display(uint32_t pa);
++bool hle_pbd_cpu_drawn(void);              /* ... and one does (its savestate says so) */
+ /* Decode thread: the TV encoder's output blanked or back (the title's
+  * AV_OPTION_BLANK_SCREEN): the frame on screen presented again, black while
+  * blanked, as every frame presented meanwhile. */
+diff --git a/hw/xbox/hle/pb/pbmode.c b/hw/xbox/hle/pb/pbmode.c
+index 4c71612a6d..f633c63a20 100644
+--- a/hw/xbox/hle/pb/pbmode.c
++++ b/hw/xbox/hle/pb/pbmode.c
+@@ -198,6 +198,11 @@ void hle_pb_display_fb(uint32_t pa)
+     hle_pb_kick();
+ }
+ 
++uint32_t hle_pb_display_fb_get(void)
++{
++    return __atomic_load_n(&g_pb.fb_pa, __ATOMIC_RELAXED);
++}
++
+ void hle_pb_display_blank(bool on)
+ {
+     if (!g_pb.on) {
+diff --git a/hw/xbox/hle/pb/pbmode.h b/hw/xbox/hle/pb/pbmode.h
+index 98814ea2da..b3e5963573 100644
+--- a/hw/xbox/hle/pb/pbmode.h
++++ b/hw/xbox/hle/pb/pbmode.h
+@@ -65,6 +65,7 @@ uint32_t hle_pb_display_mode_get(uint32_t *pitch, uint32_t *xfmt, unsigned *hz,
+  * the display scans out; one a title draws with the CPU, having no GPU
+  * device, is shown (hle_pbd_cpu_display). */
+ void hle_pb_display_fb(uint32_t pa);
++uint32_t hle_pb_display_fb_get(void);
+ /* AvSendTVEncoderOption's AV_OPTION_BLANK_SCREEN (any thread): the output
+  * black while on, whatever the display scans out (hle_pbd_blank). */
+ void hle_pb_display_blank(bool on);
+diff --git a/hw/xbox/hle/pb/pbstate.c b/hw/xbox/hle/pb/pbstate.c
+index 5514d3939f..a08785517f 100644
+--- a/hw/xbox/hle/pb/pbstate.c
++++ b/hw/xbox/hle/pb/pbstate.c
+@@ -4,6 +4,7 @@
+  */
+ #include "hw/xbox/hle/base.h"
+ #include "hw/xbox/hle/hle.h"
++#include "hw/xbox/hle/pb/pbdraw.h"
+ #include "hw/xbox/hle/pb/pbmode.h"
+ #include "hw/xbox/hle/pb/pbstate.h"
+ 
+@@ -67,3 +68,38 @@ bool nc_pbd_state_load(NcRd *r, unsigned v)
+             pb.flip_wait ? " (flip stall)" : "", pb.trap_wait ? " (trap)" : "", (unsigned long long)pd.swaps);
+     return true;
+ }
++
++/* xbox-pogue: a title with no GPU device sets its video mode and frame buffer
++ * once (AvSetDisplayMode) and then only writes to it. A load starts the core
++ * again: the mode and the frame buffer are given to it again, or the picture
++ * stays as it was before the load for good. */
++bool nc_cpfb_state_wanted(void)
++{
++    return hle_pb_active() && hle_pbd_cpu_drawn();
++}
++
++bool nc_cpfb_state_save(NcBuf *b)
++{
++    uint32_t pitch, xfmt, w;
++    unsigned hz;
++    hle_pb_display_mode_get(&pitch, &xfmt, &hz, &w);
++    nc_buf_u32(b, hle_pb_display_fb_get());
++    nc_buf_u32(b, pitch);
++    nc_buf_u32(b, xfmt);
++    nc_buf_u32(b, hz);
++    nc_buf_u32(b, w);
++    return true;
++}
++
++bool nc_cpfb_state_load(NcRd *r, unsigned v)
++{
++    const uint32_t fb = nc_rd_u32(r), pitch = nc_rd_u32(r), xfmt = nc_rd_u32(r), hz = nc_rd_u32(r), w = nc_rd_u32(r);
++    if (r->fail) {
++        return false;
++    }
++    if (hle_pb_active() && fb) {
++        hle_pb_display_mode(pitch, xfmt, hz, w);
++        hle_pb_display_fb(fb);
++    }
++    return true;
++}
+diff --git a/native/state/save.c b/native/state/save.c
+index 432f510ca3..9fa9959c7e 100644
+--- a/native/state/save.c
++++ b/native/state/save.c
+@@ -36,7 +36,7 @@
+ 
+ static NcCore *g_core;
+ static char g_core_version[32] = "dev";
+-static char g_path[512];        /* the state being saved or loaded */
++static char g_path[4096];        /* the state being saved or loaded */
+ 
+ const char *nc_state_path(void)
+ {
+@@ -79,6 +79,9 @@ static const NcStateSection k_sections[] = {
+     {NC_TAG('N', 'V', '2', 'A'), "NV2A", NC_STATE_V_NV2A, NC_STATE_MIN_NV2A, nc_nv2a_state_save, nc_nv2a_state_load},
+     {NC_TAG('M', 'I', 'S', 'C'), "MISC", NC_STATE_V_MISC, NC_STATE_MIN_MISC, nc_misc_state_save, nc_misc_state_load},
+     {NC_TAG('P', 'B', 'D', ' '), "PBD", NC_STATE_V_PBD, NC_STATE_MIN_PBD, nc_pbd_state_save, nc_pbd_state_load},
++    /* xbox-pogue: the frame buffer of a title that draws it with the CPU (no
++     * GPU device): no swap shows it again after a load. None in the others */
++    {NC_TAG('C', 'P', 'F', 'B'), "CPFB", 1, 1, nc_cpfb_state_save, nc_cpfb_state_load, true, NULL, nc_cpfb_state_wanted},
+     {NC_TAG('A', 'P', 'U', ' '), "APU", NC_STATE_V_APU, NC_STATE_MIN_APU, nc_apu_state_save, nc_apu_state_load},
+     {NC_TAG('A', 'C', 'I', ' '), "ACI", NC_STATE_V_ACI, NC_STATE_MIN_ACI, nc_aci_state_save, nc_aci_state_load},
+     {NC_TAG('U', 'S', 'B', ' '), "USB", NC_STATE_V_USB, NC_STATE_MIN_USB, nc_usb_state_save, nc_usb_state_load},
+@@ -195,7 +198,7 @@ static void init_req(void)
+ /* the state taken (capture), its file written after the game goes on
+  * (nc_state_save_finish) */
+ static NcStateImage *g_img;
+-static char g_img_path[512];
++static char g_img_path[4100];
+ 
+ static const char *capture(NcKernel *k, const NcFrame *f, bool idle)
+ {
+diff --git a/native/state/sections.h b/native/state/sections.h
+index c9f2086139..7a651395e4 100644
+--- a/native/state/sections.h
++++ b/native/state/sections.h
+@@ -33,6 +33,8 @@ NC_SECTION_FNS(cache) /* native/state/cache.c: the title's cache drives */
+ NC_SECTION_FNS(file)  /* native/kernel/io.c */
+ NC_SECTION_FNS(nv2a)  /* native/dev/nv2a.c */
+ NC_SECTION_FNS(pbd)   /* hw/xbox/hle/pb/pbstate.c */
++NC_SECTION_FNS(cpfb)  /* ...: a frame buffer the CPU draws */
++bool nc_cpfb_state_wanted(void);
+ NC_SECTION_FNS(apu)   /* native/dev/apu/state.c */
+ NC_SECTION_FNS(aci)   /* native/dev/aci.c */
+ NC_SECTION_FNS(usb)   /* native/dev/ohci.c (with the hub and the controllers) */

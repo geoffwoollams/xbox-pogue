@@ -1,0 +1,133 @@
+diff --git a/native/net/lan.c b/native/net/lan.c
+index bdf0107496..25c0ce638e 100644
+--- a/native/net/lan.c
++++ b/native/net/lan.c
+@@ -33,6 +33,7 @@
+ #include <arpa/inet.h>
+ #include <errno.h>
+ #include <ifaddrs.h>
++#include <net/if.h>
+ #include <netinet/in.h>
+ #include <poll.h>
+ #include <string.h>
+@@ -58,10 +59,13 @@ typedef struct Station {
+ 
+ static struct {
+     int fd;
++    bool tried;                         /* the socket was opened, or could not be (lan_open) */
+     uint16_t port;                      /* the one bound, network order (the option's, or a sibling's) */
+     struct sockaddr_in bcast;           /* lanbcast='s, else 255.255.255.255 */
+     struct sockaddr_in net[NETS];       /* each network's broadcast address */
+     unsigned nets;
++    uint32_t near_at[NETS], near_mask[NETS]; /* the networks this device is on: who is heard (near) */
++    unsigned nnear;
+     uint32_t mine[NETS];                /* this device's addresses (with the networks') */
+     unsigned nmine;
+     time_t nets_at;                     /* when they were looked up */
+@@ -78,6 +82,18 @@ static void networks(bool now);
+ 
+ static bool lan_init(void)
+ {
++    return true;
++}
++
++/* xbox-pogue: the socket, once the game sends its first frame. A console on
++ * a network always speaks first (it asks for an address), so a game that
++ * makes no use of the network opens no port. */
++static bool lan_open(void)
++{
++    if (g_lan.tried) {
++        return g_lan.fd >= 0;
++    }
++    g_lan.tried = true;
+     const NcNetConfig *c = nc_net_config();
+     g_lan.fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+     if (g_lan.fd < 0) {
+@@ -141,6 +157,7 @@ static void networks(bool now)
+     struct sockaddr_in net[NETS];
+     unsigned n = 0;
+     g_lan.nmine = 0;
++    g_lan.nnear = 0;
+     struct ifaddrs *list;
+     if (getifaddrs(&list) == 0) {
+         for (const struct ifaddrs *i = list; i && n < NETS; i = i->ifa_next) {
+@@ -158,6 +175,13 @@ static void networks(bool now)
+             if ((a >> 24) == 127 || !m || ~m < 3) {
+                 continue;                   /* loopback, no network, /31 or /32 */
+             }
++            if (!(i->ifa_flags & IFF_BROADCAST)) {
++                continue;                   /* xbox-pogue: a VPN's tunnel isn't the local network */
++            }
++            if (g_lan.nnear < NETS) {
++                g_lan.near_at[g_lan.nnear] = a & m;
++                g_lan.near_mask[g_lan.nnear++] = m;
++            }
+             const uint32_t b = htonl(a | ~m);
+             bool seen = false;
+             for (unsigned k = 0; k < n && !seen; k++) {
+@@ -229,6 +253,26 @@ static bool named(const struct sockaddr_in *a)
+     return false;
+ }
+ 
++/* xbox-pogue: whether a frame from there is taken: from this device, a network
++ * it is on, or a peer named. The port is open to whoever can reach it. */
++static bool near(const struct sockaddr_in *a, bool local)
++{
++    if (local || named(a)) {
++        return true;
++    }
++    const NcNetConfig *c = nc_net_config();
++    if (c->lan_mask && (a->sin_addr.s_addr & c->lan_mask) == (c->lan_bcast & c->lan_mask)) {
++        return true;
++    }
++    const uint32_t ip = ntohl(a->sin_addr.s_addr);
++    for (unsigned i = 0; i < g_lan.nnear; i++) {
++        if ((ip & g_lan.near_mask[i]) == g_lan.near_at[i]) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static void to_peers(const uint8_t *frame, size_t len)
+ {
+     const NcNetConfig *c = nc_net_config();
+@@ -347,7 +391,7 @@ static bool own(const uint8_t *frame)
+ 
+ static void lan_input(const uint8_t *frame, size_t len)
+ {
+-    if (len < 14) {
++    if (len < 14 || !lan_open()) {
+         return;
+     }
+     own(frame);
+@@ -406,6 +450,9 @@ static void learn(const uint8_t *mac, const struct sockaddr_in *from, bool local
+ 
+ static int lan_fill(struct pollfd *fds, int max, int *timeout_ms)
+ {
++    if (g_lan.fd < 0) {
++        return 0;
++    }
+     fds[0] = (struct pollfd){ .fd = g_lan.fd, .events = POLLIN };
+     return 1;
+ }
+@@ -428,6 +475,9 @@ static void twin(const struct sockaddr_in *from)
+ 
+ static void lan_poll(struct pollfd *fds, int n)
+ {
++    if (n < 1) {
++        return;
++    }
+     if ((nc_net_config()->npeers || ntohs(g_lan.port) != nc_net_config()->lan_port) &&
+         time(NULL) - g_lan.hello >= HELLO_S && own(NULL)) {
+         hello();
+@@ -452,6 +502,9 @@ static void lan_poll(struct pollfd *fds, int n)
+         const bool loop = (ntohl(from.sin_addr.s_addr) >> 24) == 127;
+         const bool mine = g_lan.own_known && !memcmp(buf + 6, g_lan.own, 6);
+         const bool local = loop || here(&from, mine);
++        if (!near(&from, local)) {
++            continue;
++        }
+         if (local && !loop && from.sin_port != g_lan.port) {
+             g_lan.dropped_own++;            /* a sibling's broadcast, back: its copy came on the loopback */
+             continue;

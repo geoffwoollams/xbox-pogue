@@ -1,0 +1,233 @@
+diff --git a/native/compat/linux/include/nc_winapi.h b/native/compat/linux/include/nc_winapi.h
+index d7d3015906..97f8e0e983 100644
+--- a/native/compat/linux/include/nc_winapi.h
++++ b/native/compat/linux/include/nc_winapi.h
+@@ -79,6 +79,8 @@ typedef struct EXCEPTION_POINTERS {
+ } EXCEPTION_POINTERS, *PEXCEPTION_POINTERS;
+ 
+ #define EXCEPTION_ACCESS_VIOLATION 0xC0000005u
++#define EXCEPTION_INT_DIVIDE_BY_ZERO 0xC0000094u
++#define EXCEPTION_INT_OVERFLOW 0xC0000095u
+ #define EXCEPTION_CONTINUE_EXECUTION (-1)
+ #define EXCEPTION_CONTINUE_SEARCH 0
+ 
+diff --git a/native/compat/linux/seh.c b/native/compat/linux/seh.c
+index 63f8a7bd68..88a8b76ce4 100644
+--- a/native/compat/linux/seh.c
++++ b/native/compat/linux/seh.c
+@@ -23,7 +23,7 @@
+ static PVECTORED_EXCEPTION_HANDLER g_h[MAX_HANDLERS];
+ static int g_n;
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+-static struct sigaction g_old_segv, g_old_bus;
++static struct sigaction g_old_segv, g_old_fpe, g_old_bus;
+ static int g_installed;
+ 
+ static void to_context(const ucontext_t *uc, CONTEXT *c)
+@@ -111,14 +111,20 @@ static void on_signal(int sig, siginfo_t *si, void *ucp)
+     /* page fault error code bit 1: a write */
+     er.ExceptionInformation[0] = (uc->uc_mcontext.gregs[REG_ERR] & 2) ? 1 : 0;
+     er.ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
++    if (sig == SIGFPE) {
++        /* xbox-pogue: a DIV's or IDIV's divide error (by zero, or a quotient
++         * that doesn't fit: Linux tells no difference) */
++        er.ExceptionCode = EXCEPTION_INT_DIVIDE_BY_ZERO;
++        er.NumberParameters = 0;
++    }
+     EXCEPTION_POINTERS ep = {&er, &c};
+-    for (int i = 0; i < g_n; i++) {
++    for (int i = 0; i < g_n && (sig != SIGFPE || si->si_code == FPE_INTDIV); i++) {
+         if (g_h[i] && g_h[i](&ep) == EXCEPTION_CONTINUE_EXECUTION) {
+             from_context(&c, uc);
+             return;
+         }
+     }
+-    chain(sig == SIGBUS ? &g_old_bus : &g_old_segv, sig, si, ucp);
++    chain(sig == SIGFPE ? &g_old_fpe : sig == SIGBUS ? &g_old_bus : &g_old_segv, sig, si, ucp);
+ }
+ 
+ PVOID AddVectoredExceptionHandler(ULONG first, PVECTORED_EXCEPTION_HANDLER h)
+@@ -141,6 +147,7 @@ PVOID AddVectoredExceptionHandler(ULONG first, PVECTORED_EXCEPTION_HANDLER h)
+         sigemptyset(&sa.sa_mask);
+         sigaction(SIGSEGV, &sa, &g_old_segv);
+         sigaction(SIGBUS, &sa, &g_old_bus);
++        sigaction(SIGFPE, &sa, &g_old_fpe);
+         g_installed = 1;
+     }
+     pthread_mutex_unlock(&g_mu);
+diff --git a/native/core/core.c b/native/core/core.c
+index 8aa55246fc..df556f2851 100644
+--- a/native/core/core.c
++++ b/native/core/core.c
+@@ -32,7 +32,7 @@ static NcThread *g_boot;
+ static bool g_relaunch;
+ static bool g_dashboard;        /* boot the dashboard (nc_core_set_dashboard) */
+ static char g_hdd_xbe[512];     /* or this hard disk program, the tray empty too (nc_core_set_hdd_xbe) */
+-static char g_loadstate[512];   /* boot into this savestate (nc_core_set_loadstate) */
++static char g_loadstate[4096];   /* boot into this savestate (nc_core_set_loadstate) */
+ static char g_boot_xbe[NC_LAUNCH_PAGE]; /* the disc's program to boot (nc_core_set_xbe; "": default.xbe) */
+ static bool g_loaded;
+ 
+@@ -75,6 +75,12 @@ void nc_core_set_loadstate(const char *path)
+ }
+ static bool core_hook_query(void *opaque, uint32_t eip);
+ 
++/* xbox-pogue: whether the guest has anything at va (nc_cpu's guest_readable) */
++static bool core_mapped(void *opaque, uint32_t va)
++{
++    return nc_vm_phys(((NcKernel *)opaque)->vm, va) != UINT32_MAX;
++}
++
+ /* Spin-waits wait for interrupts on the host (kernel/ke.c nc_ke_spin);
+  * debug.xbased.spinwait=0 leaves them spinning (A/B). */
+ static bool spin_waits_on(void)
+@@ -401,6 +407,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
+         .opaque = &c->kernel,
+         .hook_query = core_hook_query,
+         .code_page = core_code_page,
++        .mapped = core_mapped,
+         .idt_base = c->kernel.idt_va,
+         .idt_limit = 0x7FF,
+         .gdt_base = c->kernel.gdt_va,
+diff --git a/native/core/fault_win.c b/native/core/fault_win.c
+index 46f9d780bb..702a436aa8 100644
+--- a/native/core/fault_win.c
++++ b/native/core/fault_win.c
+@@ -28,7 +28,6 @@ static LONG CALLBACK on_exception(PEXCEPTION_POINTERS ep)
+     NcCore *const core = __atomic_load_n(&g_fault_core, __ATOMIC_ACQUIRE);
+     siginfo_t info;
+     memset(&info, 0, sizeof(info));
+-#ifdef _WIN32
+     if (core && (er->ExceptionCode == EXCEPTION_INT_DIVIDE_BY_ZERO || er->ExceptionCode == EXCEPTION_INT_OVERFLOW)) {
+         /* a guest DIV/IDIV's #DE in translated code */
+         info.si_signo = SIGFPE;
+@@ -44,7 +43,6 @@ static LONG CALLBACK on_exception(PEXCEPTION_POINTERS ep)
+                                                                      : EXCEPTION_CONTINUE_SEARCH;
+ #endif
+     }
+-#endif
+     if (!core || er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2) {
+         return EXCEPTION_CONTINUE_SEARCH;
+     }
+diff --git a/native/core/xdvdfs.c b/native/core/xdvdfs.c
+index 3c23763766..63fd18f4df 100644
+--- a/native/core/xdvdfs.c
++++ b/native/core/xdvdfs.c
+@@ -143,6 +143,7 @@ bool nc_disc_open(NcDisc *d, int fd)
+     nc_nbd_detach(fd);
+     nc_gdox_detach(fd);
+     nc_fold_detach(fd);
++    d->fd = -1;
+     return false;
+ }
+ 
+diff --git a/native/cpu/cpu.h b/native/cpu/cpu.h
+index 63d092332f..5568752bf3 100644
+--- a/native/cpu/cpu.h
++++ b/native/cpu/cpu.h
+@@ -123,6 +123,8 @@ typedef struct NcCpuConfig {
+     /* A guest page that got its first translated block (optional): the core
+      * may watch it for stores, and invalidate it when one comes (core.c). */
+     void (*code_page)(void *opaque, uint32_t page_va);
++    /* Whether the guest has memory mapped at va (optional). */
++    bool (*mapped)(void *opaque, uint32_t va);
+     uint32_t idt_base; /* what SIDT reports */
+     uint16_t idt_limit;
+     uint32_t gdt_base; /* what SGDT reports */
+diff --git a/native/cpu/cpu_x86.cpp b/native/cpu/cpu_x86.cpp
+index 79be03ef3d..6477c6b10e 100644
+--- a/native/cpu/cpu_x86.cpp
++++ b/native/cpu/cpu_x86.cpp
+@@ -39,6 +39,11 @@
+ #include "nc_winapi.h"  /* compat/linux: the Windows APIs used here, over POSIX */
+ #endif
+ 
++#ifdef __linux__
++#include <errno.h>
++#include <sys/uio.h>
++#include <unistd.h>
++#endif
+ #include <Zydis/Zydis.h>
+ #include <xmmintrin.h>
+ 
+@@ -579,6 +584,26 @@ static void l1_clear(NcCpu *cpu)
+  * forgets it as it starts), since the guest may unmap it afterwards. */
+ static thread_local uint64_t g_ok_page = UINT64_MAX;
+ 
++/* xbox-pogue: Linux's VirtualQuery finds the guest's whole space committed,
++ * reserved without access as what isn't mapped is: reading a byte of the page
++ * tells (EFAULT), but for the pages the HLE closed, which are the guest's.
++ * The translator read what a jump to nowhere led to itself, and died of it
++ * rather than the guest faulting. */
++static bool (*g_mapped)(void *opaque, uint32_t va);
++static void *g_mapped_opaque;
++
++static bool page_there(uint64_t p)
++{
++#ifdef __linux__
++    char byte;
++    struct iovec to = {&byte, 1}, from = {(void *)(uintptr_t)p, 1};
++    if (g_mapped && process_vm_readv(getpid(), &to, 1, &from, 1, 0) < 0 && errno == EFAULT) {
++        return g_mapped(g_mapped_opaque, (uint32_t)p);
++    }
++#endif
++    return true;
++}
++
+ static bool guest_readable(uint32_t va, uint32_t n)
+ {
+     /* 64-bit: the last bytes under 4 GiB don't wrap to a range never checked */
+@@ -587,7 +612,7 @@ static bool guest_readable(uint32_t va, uint32_t n)
+             continue;
+         }
+         MEMORY_BASIC_INFORMATION mbi;
+-        if (p > 0xFFFFFFFFull || !VirtualQuery((void *)(uintptr_t)p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) {
++        if (p > 0xFFFFFFFFull || !VirtualQuery((void *)(uintptr_t)p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || !page_there(p)) {
+             return false;
+         }
+         g_ok_page = p;
+@@ -2527,6 +2552,8 @@ static void release_region(NcCpu *cpu)
+ 
+ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
+ {
++    g_mapped = cfg->mapped;
++    g_mapped_opaque = cfg->opaque;
+     if (cfg->membase != nullptr) {
+         nc_log("xbased-native", "cpu: guest memory must be at host address 0 (it is at %p)", (void *)cfg->membase);
+         return nullptr;
+diff --git a/native/hle/dirty.c b/native/hle/dirty.c
+index fcae819f84..20d133af36 100644
+--- a/native/hle/dirty.c
++++ b/native/hle/dirty.c
+@@ -253,6 +253,15 @@ static void dev_watch(uint32_t start, uint32_t length, void *ra0, void *ra1)
+            (unsigned long)((uintptr_t)ra1 - base));
+ }
+ 
++/* xbox-pogue: code the host writes over (a file read into it, a page moved):
++ * its translations go as at a guest's store, and the next ones watch it again */
++static void code_written(uint32_t pa, uint32_t len)
++{
++    for (uint64_t a = pa & ~(NC_PAGE - 1); a < (uint64_t)pa + len && a < g_vm->ram_size; a += NC_PAGE) {
++        nc_core_code_written((uint32_t)a);
++    }
++}
++
+ void hle_host_mem_set_dirty(uint32_t pa, uint32_t len)
+ {
+     if (dev_watch_on()) {
+@@ -263,6 +272,7 @@ void hle_host_mem_set_dirty(uint32_t pa, uint32_t len)
+     }
+     hle_mem_host_wrote(pa, len);        /* counted as its pages' writes */
+     unguard_written(pa, len);
++    code_written(pa, len);
+     protect_runs(pa, len, false);
+     nc_irq_ram_written(pa, len);        /* (a spin-wait reading it ends its wait) */
+ }
+@@ -421,6 +431,7 @@ void hle_va_store(uint32_t va, uint32_t len)
+          * bitmaps from its map cache into an old frame buffer's memory; the
+          * reads failed and its scope reticle sampled the frame buffer's
+          * leftover bytes. */
++        nc_core_code_written(pa);
+         stale_open(pa, true);
+         if (g_vm->wp[pa / NC_PAGE] == NC_WP_CLEAN) {
+             first_write(pa, len);

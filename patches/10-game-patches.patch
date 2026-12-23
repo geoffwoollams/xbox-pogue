@@ -1,0 +1,66 @@
+diff --git a/native/app/win_mods.c b/native/app/win_mods.c
+index dc97aec7c0..f761e07d9e 100644
+--- a/native/app/win_mods.c
++++ b/native/app/win_mods.c
+@@ -599,7 +599,31 @@ static bool jmp_widescreen(const char *id)
+         low[i] = (char)tolower((unsigned char)id[i]);
+     }
+     low[i] = 0;
+-    return strstr(low, "{widescreen}") != NULL;
++    return strstr(low, "{widescreen}") != NULL || strstr(low, "widescreen 16-9") != NULL;
++}
++
++/* xbox-pogue: every pattern the database has for the title is in the disc's
++ * executable (with only some of them, a game may be half changed) */
++bool nc_win_mods_widescreen_fits(const char *exe_dir, int disc_fd)
++{
++    static WsPatch all, one;
++    FitXbe x;
++    if (!fit_read_xbe(disc_fd, &x) || !widescreen_db(exe_dir, x.title_id, &all)) {
++        return false;
++    }
++    FILE *out = fopen("/dev/null", "w");
++    bool fits = out != NULL;
++    for (int i = 0; fits && i < all.n; i++) {
++        one.n = 1;
++        one.len[0] = all.len[i];
++        memcpy(one.find[0], all.find[i], WS_MAX);
++        memcpy(one.repl[0], all.repl[i], WS_MAX);
++        fits = widescreen_patches(out, disc_fd, &one, "", false) > 0;
++    }
++    if (out) {
++        fclose(out);
++    }
++    return fits;
+ }
+ 
+ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopts)
+@@ -644,7 +668,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
+     qsort(mods, (size_t)n, sizeof(Mod), mod_cmp);
+ 
+     char manifest[MAX_PATH + 32];
+-    snprintf(manifest, sizeof(manifest), "%smods_run.txt", cfg_data_dir()); /* writable (an AppImage's folder isn't) */
++    snprintf(manifest, sizeof(manifest), "%smods_run.txt", exe_dir);   /* xbox-pogue: the one of the two that is writable */
+     FILE *out = fopen(manifest, "w");
+     if (!out) {
+         return false;
+@@ -696,6 +720,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
+                 continue;
+             }
+             const int recs = ips_patches(out, disc_fd, path, mods[i].id, mods[i].on);
++            g_ws_patch |= mods[i].on && recs > 0 && jmp_widescreen(mods[i].id);     /* (xbox-pogue: these too) */
+             nc_log("xbased-mods", "%s patch %s.ips (%d records): %s", key, mods[i].id, recs,
+                    mods[i].on ? "on" : "off (mod=<its name> turns it on)");
+             continue;
+diff --git a/native/app/win_mods.h b/native/app/win_mods.h
+index ff30d07da6..8c7c02bc18 100644
+--- a/native/app/win_mods.h
++++ b/native/app/win_mods.h
+@@ -13,6 +13,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
+ /* A widescreen patch among them, on (the database's, or a .jmp's {Widescreen}):
+  * the picture it draws is 16:9, whatever the title tells D3D (#532) */
+ bool nc_win_mods_widescreen(void);
++bool nc_win_mods_widescreen_fits(const char *exe_dir, int disc_fd);
+ /* The database patches a newer package took away (exe_dir\mods\removed.txt)
+  * deleted where they're still the database's copy; once a run. */
+ void nc_win_mods_cleanup(const char *exe_dir);

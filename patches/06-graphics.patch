@@ -1,0 +1,883 @@
+diff --git a/hw/xbox/hle/vk/back.c b/hw/xbox/hle/vk/back.c
+index a9936fcf3f..09585e41a7 100644
+--- a/hw/xbox/hle/vk/back.c
++++ b/hw/xbox/hle/vk/back.c
+@@ -1791,7 +1791,8 @@ static void cmd_clear(const HleCmdClear *c)
+         at[na].clearValue.depthStencil.stencil = c->stencil;
+         na++;
+     }
+-    uint32_t w = rt ? rt->w : ds->w, h = rt ? rt->h : ds->h;
++    uint32_t w = rt && ds ? MIN(rt->w, ds->w) : rt ? rt->w : ds->w;
++    uint32_t h = rt && ds ? MIN(rt->h, ds->h) : rt ? rt->h : ds->h;
+     int32_t sc = (int32_t)(rt ? rt->scale : ds->scale);
+     VkClearRect rects[HLE_CMD_MAX_RECTS];
+     uint32_t nr = 0;
+diff --git a/hw/xbox/hle/vk/back_int.h b/hw/xbox/hle/vk/back_int.h
+index 54ef2d7639..ff32429e93 100644
+--- a/hw/xbox/hle/vk/back_int.h
++++ b/hw/xbox/hle/vk/back_int.h
+@@ -207,6 +207,9 @@ void hle_draw_ff_diag(void);
+ void hle_draw_tex_reap(uint64_t completed);
+ bool hle_draw_tex_due(void);    /* retired textures the last reap left (a few at a time) */
+ void hle_draw_tex_stamp(uint64_t value);
++/* xbox-pogue: memory for an image, on the graphics card; with none left,
++ * after letting go of what the GPU is done with, or beside it. */
++VkResult hle_image_memory(const VkMemoryRequirements *req, VkDeviceMemory *mem);
+ bool hle_draw_tex_needs_prep(const HleCmdDraw *c, uint32_t rt_id);
+ /* Combiner stages of draw c that sample the colour target rt_id it renders
+  * into (the NV2A reads the framebuffer): read as an input attachment. */
+diff --git a/hw/xbox/hle/vk/draw.c b/hw/xbox/hle/vk/draw.c
+index 83985cc139..2535e057d5 100644
+--- a/hw/xbox/hle/vk/draw.c
++++ b/hw/xbox/hle/vk/draw.c
+@@ -444,10 +444,7 @@ static bool make_image(HleVkTex *t, const TexFmt *tf, VkImageUsageFlags usage)
+     }
+     VkMemoryRequirements req;
+     T.vkGetImageMemoryRequirements(g_hvk.dev, t->img, &req);
+-    int mt = hle_vk_memtype(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+-    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+-                                 .allocationSize = req.size, .memoryTypeIndex = (uint32_t)mt };
+-    if (mt < 0 || T.vkAllocateMemory(g_hvk.dev, &mai, NULL, &t->mem) != VK_SUCCESS) {
++    if (hle_image_memory(&req, &t->mem) != VK_SUCCESS) {
+         T.vkDestroyImage(g_hvk.dev, t->img, NULL);
+         t->img = VK_NULL_HANDLE;
+         return false;
+@@ -1106,6 +1103,36 @@ static void retire_full(HleRetireTab *t, void *ctx)
+     hle_retire_reap(&g_pipe_retire, hle_tl_completed(), pipe_gone, NULL);
+ }
+ 
++VkResult hle_image_memory(const VkMemoryRequirements *req, VkDeviceMemory *mem)
++{
++    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++    *mem = VK_NULL_HANDLE;
++    HLE_RUN_STATIC(unsigned, s_logged, 0)
++    for (unsigned step = 0; step < 4; step++) {
++        if (step == 1) {
++            hle_retire_reap(&g_retire, hle_tl_completed(), retired_gone, NULL);
++        } else if (step == 2) {
++            retire_full(&g_retire, NULL);
++        }
++        const int mt = step < 3 ? hle_vk_memtype(req->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)
++                                : hle_vk_memtype(req->memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++        if (mt >= 0) {
++            const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++                                               .allocationSize = req->size, .memoryTypeIndex = (uint32_t)mt };
++            r = T.vkAllocateMemory(g_hvk.dev, &mai, NULL, mem);
++        }
++        if (r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST) {
++            break;
++        }
++        *mem = VK_NULL_HANDLE;
++        if (s_logged++ < 8) {
++            hle_log("xbased-hle-back", "no graphics memory for an image of %llu KiB (%d), step %u (first 8 logged)",
++                    (unsigned long long)req->size / 1024, (int)r, step);
++        }
++    }
++    return r;
++}
++
+ /* An image (0: none) and a slot let go. The table full, everything submitted
+  * is waited for; the ones retired since the last submission stay through
+  * that, and when they alone fill the table it grows: a title that lets go of
+@@ -1890,14 +1917,11 @@ static int gc_entry(const HleVkSurf *ts, uint32_t swz)
+     } else {
+         g->img = VK_NULL_HANDLE;
+     }
+-    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+-                                 .allocationSize = mt >= 0 ? req.size : 0,
+-                                 .memoryTypeIndex = (uint32_t)mt };
+     VkImageViewCreateInfo vci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g->img,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ts->fmt,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+-    bool ok = mt >= 0 && T.vkAllocateMemory(g_hvk.dev, &mai, NULL, &g->mem) == VK_SUCCESS &&
++    bool ok = mt >= 0 && hle_image_memory(&req, &g->mem) == VK_SUCCESS &&
+               T.vkBindImageMemory(g_hvk.dev, g->img, g->mem, 0) == VK_SUCCESS &&
+               T.vkCreateImageView(g_hvk.dev, &vci, NULL, &g->view) == VK_SUCCESS;
+     g->sview = g->view;
+@@ -2012,7 +2036,9 @@ static struct {
+     VkImageView view;
+     VkImageLayout layout;
+     uint32_t slot;
++    uint64_t used;                      /* g_snap_tick when last asked for */
+ } g_snap[SNAP_MAX];
++static uint64_t g_snap_tick;
+ static unsigned g_nsnap;
+ static int g_snap_cur = -1;             /* the copy of target g_snap_rt the next draw samples */
+ static uint32_t g_snap_rt;
+@@ -2053,15 +2079,33 @@ static int snap_get(const HleVkSurf *rt, uint32_t swz)
+ {
+     for (unsigned i = 0; i < g_nsnap; i++) {
+         if (g_snap[i].fmt == rt->fmt && g_snap[i].w == rt->w && g_snap[i].h == rt->h &&
+-            g_snap[i].swz == swz) {
++            g_snap[i].swz == swz && g_snap[i].img) {
++            g_snap[i].used = ++g_snap_tick;
+             return (int)i;
+         }
+     }
+-    uint32_t slot = g_nsnap < SNAP_MAX ? take_slot() : 0;
++    /* xbox-pogue: the four full, the one used longest ago makes room (a fifth
++     * format or size got none for the rest of the run, and sampled white) */
++    unsigned at = g_nsnap;
++    for (unsigned i = 0; i < g_nsnap; i++) {
++        if (!g_snap[i].img) {
++            at = i;                     /* one whose making failed */
++            break;
++        }
++    }
++    if (at == SNAP_MAX) {
++        at = 0;
++        for (unsigned i = 1; i < SNAP_MAX; i++) {
++            at = g_snap[i].used < g_snap[at].used ? i : at;
++        }
++        retire(g_snap[at].img, g_snap[at].view, VK_NULL_HANDLE, g_snap[at].mem, g_snap[at].slot);
++        memset(&g_snap[at], 0, sizeof(g_snap[at]));
++    }
++    uint32_t slot = take_slot();
+     if (!slot) {
+         return -1;
+     }
+-    typeof(g_snap[0]) *s = &g_snap[g_nsnap];
++    typeof(g_snap[0]) *s = &g_snap[at];
+     *s = (typeof(g_snap[0])){ .fmt = rt->fmt, .w = rt->w, .h = rt->h, .swz = swz,
+                               .layout = VK_IMAGE_LAYOUT_UNDEFINED, .slot = slot };
+     VkImageCreateInfo ici = {
+@@ -2076,15 +2120,12 @@ static int snap_get(const HleVkSurf *rt, uint32_t swz)
+         T.vkGetImageMemoryRequirements(g_hvk.dev, s->img, &req);
+         mt = hle_vk_memtype(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+     }
+-    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+-                                 .allocationSize = mt >= 0 ? req.size : 0,
+-                                 .memoryTypeIndex = (uint32_t)mt };
+     VkImageViewCreateInfo vci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = s->img,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = rt->fmt,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+     vci.components = swz_components(swz);
+-    if (mt < 0 || T.vkAllocateMemory(g_hvk.dev, &mai, NULL, &s->mem) != VK_SUCCESS ||
++    if (mt < 0 || hle_image_memory(&req, &s->mem) != VK_SUCCESS ||
+         T.vkBindImageMemory(g_hvk.dev, s->img, s->mem, 0) != VK_SUCCESS ||
+         T.vkCreateImageView(g_hvk.dev, &vci, NULL, &s->view) != VK_SUCCESS) {
+         hle_log("xbased-hle-back", "target copy %ux%u fmt %d: no image", rt->w, rt->h,
+@@ -2096,12 +2137,15 @@ static int snap_get(const HleVkSurf *rt, uint32_t swz)
+             T.vkDestroyImage(g_hvk.dev, s->img, NULL);
+         }
+         g_free_slot[g_nfree_slot++] = slot;
++        memset(s, 0, sizeof(*s));
+         return -1;
+     }
+     write_image(slot, s->view);
+-    hle_log("xbased-hle-back", "target copy %u: %ux%u fmt %d (slot %u)", g_nsnap, rt->w, rt->h,
++    s->used = ++g_snap_tick;
++    hle_log("xbased-hle-back", "target copy %u: %ux%u fmt %d (slot %u)", at, rt->w, rt->h,
+             (int)rt->fmt, slot);
+-    return (int)g_nsnap++;
++    g_nsnap = MAX(g_nsnap, at + 1);
++    return (int)at;
+ }
+ 
+ void hle_draw_snap(VkCommandBuffer cb, HleVkSurf *rt, const HleCmdDraw *c)
+@@ -2979,6 +3023,7 @@ typedef struct AheadJob {
+     uint32_t nslots;
+     uint8_t kind;
+     uint8_t ff;                         /* AH_UBER: the fixed function's vertex stage */
++    uint32_t title;                     /* (whose record it goes in) */
+     uint64_t h;
+ } AheadJob;
+ 
+@@ -2990,6 +3035,7 @@ typedef struct AheadDone {
+     uint64_t h, vsh;
+     VkPipeline p;
+     uint8_t kind;
++    uint32_t title;
+     PipeKey key;
+     uint32_t *tok;                      /* (taken from the job) */
+     uint32_t nslots;
+@@ -3012,7 +3058,7 @@ static struct {
+      * queue above empty, by half the threads at most */
+     AheadJob bq[AHEAD_QUEUE];
+     unsigned bqh, bqn, bg_run, bg_max;
+-    unsigned running;                   /* jobs being built (the run's end waits for them) */
++    unsigned running;                   /* jobs being built (a run's end leaves them to the next) */
+ } g_ah;
+ 
+ /* (pipeasync.c, the workers) no new job while a frame waits for builds */
+@@ -3084,6 +3130,7 @@ static void *ahead_main(void *opaque)
+             d->vsh = j->key.vsh;
+             d->p = p;
+             d->kind = j->kind;
++            d->title = j->title;
+             if ((j->kind == AH_KEEP || j->kind == AH_FULL) && p) {
+                 d->key = j->key;
+                 d->tok = j->tok;
+@@ -3188,10 +3235,12 @@ static bool ahead_take(uint64_t h, VkPipeline *p)
+         for (unsigned i = 0; i < AHEAD_THREADS && !got; i++) {
+             busy |= g_ah.busy[i] == h;
+         }
+-        if (got || !busy) {
++        if (got || !busy || hle_pipe_stopping()) {
+             break;
+         }
+-        hle_cond_wait(&g_ah.cv_done, &g_ah.mu);
++        hle_pipe_hold(1);
++        hle_cond_timedwait(&g_ah.cv_done, &g_ah.mu, 50);    /* (a run's end isn't signalled) */
++        hle_pipe_hold(-1);
+     }
+     if (!got) {
+         for (unsigned i = 0; i < g_ah.qn; i++) {
+@@ -3247,6 +3296,7 @@ static bool ahead_push_bg(const PipeKey *k, bool ff, uint64_t h)
+         j->key = *k;
+         j->tok = NULL;
+         j->nslots = 0;
++        j->title = hle_pipe_title_id();
+         j->kind = AH_UBER;
+         j->ff = ff;
+         j->h = h;
+@@ -3287,6 +3337,7 @@ static bool ahead_push_ff(const PipeKey *k, const uint32_t *tok, uint32_t ns, ui
+         j->key = *k;
+         j->tok = tok ? g_memdup2(tok, 16 * ns) : NULL;
+         j->nslots = ns;
++        j->title = hle_pipe_title_id();
+         j->kind = kind;
+         j->ff = ff;
+         j->h = h;
+@@ -4190,7 +4241,9 @@ static void ahead_collect(void)
+             if (d->p && pipe_lookup(d->h) < 0 && g_dr.npipes < HLE_MAX_PIPES) {
+                 pipe_add(d->h, d->p, PIPE_READY);
+                 g_dr.compiles++;
+-                hle_pipe_record(d->h, &d->key, d->vsh, d->tok, d->nslots);
++                if (d->title == hle_pipe_title_id()) {
++                    hle_pipe_record(d->h, &d->key, d->vsh, d->tok, d->nslots);
++                }
+             } else if (d->p) {
+                 T.vkDestroyPipeline(g_hvk.dev, d->p, NULL);
+             }
+@@ -4207,7 +4260,9 @@ static void ahead_collect(void)
+                     e->uslot = 0;
+                     e->upipe = VK_NULL_HANDLE;
+                     g_pipe_last_ok = false;
+-                    hle_pipe_record(d->h, &d->key, d->vsh, d->tok, d->nslots);
++                    if (d->title == hle_pipe_title_id()) {
++                        hle_pipe_record(d->h, &d->key, d->vsh, d->tok, d->nslots);
++                    }
+                 } else {
+                     e->state = PIPE_UBER;   /* (its own failed: theirs it stays) */
+                     g_dr.pipe_fail++;
+@@ -4216,10 +4271,12 @@ static void ahead_collect(void)
+                 T.vkDestroyPipeline(g_hvk.dev, d->p, NULL);
+             }
+         } else {
+-            for (unsigned i = (unsigned)(d->h ^ (d->h >> 29)) & (UB_PIPES - 1), n = 0; n < UB_PIPES;
++            bool wanted = false;        /* (not one that only the run before had) */
++            for (unsigned i = (unsigned)(d->h ^ (d->h >> 29)) & (UB_PIPES - 1), n = 0; n < UB_PIPES && !wanted;
+                  i = (i + 1) & (UB_PIPES - 1), n++) {
+                 UbPipe *u = &g_ub.pipes[i];
+                 if (u->key == d->h) {
++                    wanted = true;
+                     if (u->state == UB_READY && u->p) {
+                         if (d->p) {
+                             T.vkDestroyPipeline(g_hvk.dev, d->p, NULL);
+@@ -4243,6 +4300,9 @@ static void ahead_collect(void)
+                     break;
+                 }
+             }
++            if (!wanted && d->p) {
++                T.vkDestroyPipeline(g_hvk.dev, d->p, NULL);
++            }
+         }
+         g_free(d->tok);
+         g_free(d);
+@@ -4313,6 +4373,10 @@ static VkPipeline pipeline_new(const PipeKey *k, uint64_t h, const HleVkSurf *ta
+         }
+     }
+     if (r == HLE_PB_COMPILE) {
++        if (hle_pipe_stopping()) {
++            *pending = true;            /* (the run ends: no build begun for it) */
++            return VK_NULL_HANDLE;
++        }
+         /* the interpreters draw it while the look-ahead's threads build it */
+         const int u = uber_standin(k, h, tok, nslots, false);
+         if (u >= 0) {
+@@ -4330,6 +4394,8 @@ static VkPipeline pipeline_new(const PipeKey *k, uint64_t h, const HleVkSurf *ta
+         __atomic_fetch_add(&g_rt_build, 1, __ATOMIC_RELAXED);
+         if (ahead_take(h, &p)) {
+             r = p ? HLE_PB_OK : HLE_PB_FAILED;  /* (the look-ahead's, whole) */
++        } else if (hle_pipe_stopping()) {
++            r = HLE_PB_FAILED;
+         } else {
+             r = pipeline_build(k, tok, nslots, false, &p);
+         }
+@@ -8368,10 +8434,14 @@ void hle_draw_title(void)
+     hle_pcache_title();
+ }
+ 
+-/* The look-ahead's queues emptied and its builds waited for, what they made
+- * destroyed (its threads stay: kept for the process, they wait) */
+-static void ahead_run_end(void)
++/* The look-ahead's queues emptied. The builds under way aren't waited for (a
++ * slow driver's took minutes, and a state being loaded looked like a crash):
++ * they are of nothing but their own copies and the process's, and what they
++ * make goes to the next run (ahead_collect), as does what is made already.
++ * False while there are any. */
++static bool ahead_run_end(void)
+ {
++    bool idle = true;
+     if (g_ah.started) {
+         hle_mutex_lock(&g_ah.mu);
+         for (unsigned i = 0; i < g_ah.qn; i++) {
+@@ -8379,28 +8449,16 @@ static void ahead_run_end(void)
+             g_free(j->tok);
+             j->tok = NULL;
+         }
++        __atomic_fetch_sub(&g_ah_work, g_ah.qn, __ATOMIC_RELAXED);  /* (the others count themselves off) */
+         g_ah.qn = g_ah.qh = 0;
+         g_ah.bqn = g_ah.bqh = 0;
+-        while (g_ah.running) {
+-            hle_cond_wait(&g_ah.cv_done, &g_ah.mu);
+-        }
+-        while (g_ah.done) {
+-            AheadDone *d = g_ah.done;
+-            g_ah.done = d->next;
+-            if (d->p) {
+-                T.vkDestroyPipeline(g_hvk.dev, d->p, NULL);
+-            }
+-            g_free(d->tok);
+-            g_free(d);
+-        }
+-        __atomic_store_n(&g_ah.ndone, 0, __ATOMIC_RELEASE);
+-        memset(g_ah.busy, 0, sizeof(g_ah.busy));
++        idle = !g_ah.running;
+         hle_mutex_unlock(&g_ah.mu);
+     }
+     memset(g_ah.seen, 0, sizeof(g_ah.seen));
+     g_ah.nseen = 0;
+-    __atomic_store_n(&g_ah_work, 0, __ATOMIC_RELAXED);
+     __atomic_store_n(&g_rt_build, 0, __ATOMIC_RELAXED);
++    return idle;
+ }
+ 
+ /* The run's end (render thread, its work submitted and the device idle):
+@@ -8411,24 +8469,10 @@ static void ahead_run_end(void)
+  * again the same by any title), the interpreters' objects and texts. */
+ void hle_draw_run_end(void)
+ {
+-    ahead_run_end();
+-    /* the workers: queued jobs dropped, those being built taken as they end */
++    bool idle = ahead_run_end();
++    /* the workers: queued jobs dropped, those being built the next run's (pipe_collect) */
+     hle_pipe_drop_queued();
+-    while (hle_pipe_inflight()) {
+-        uint64_t h, vsh;
+-        VkPipeline p;
+-        HlePbResult r;
+-        bool took = false;
+-        while (hle_pipe_take(&h, &p, &r, &vsh)) {
+-            took = true;
+-            if (p) {
+-                T.vkDestroyPipeline(g_hvk.dev, p, NULL);
+-            }
+-        }
+-        if (!took) {
+-            g_usleep(500);
+-        }
+-    }
++    idle &= !hle_pipe_inflight();
+     for (unsigned n = 0; n < g_nheld; n++) {
+         if (g_held[n].p) {
+             T.vkDestroyPipeline(g_hvk.dev, g_held[n].p, NULL);
+@@ -8464,7 +8508,7 @@ void hle_draw_run_end(void)
+     g_ub.sync_slow = false;
+     g_ub_slot = -1;
+     g_ub_draw_ok = false;
+-    hle_gpl_run_end();
++    hle_gpl_run_end(idle);
+     /* the textures and the target copies through their retirement, all of
+      * it destroyed now (the device is idle) */
+     for (unsigned i = 0; i < HLE_MAX_TEX; i++) {
+@@ -8576,7 +8620,6 @@ void hle_draw_run_end(void)
+     __atomic_store_n(&g_fr_n, 0, __ATOMIC_RELEASE);
+     memset(g_fr_prev, 0, sizeof(g_fr_prev));
+ #endif
+-    /* the title's record and pipeline cache, written and closed */
++    /* the title's record, written and closed (its pipeline cache stays open for the next run: vk/pcache.c) */
+     hle_pipe_title_end();
+-    hle_pcache_title_end();
+ }
+diff --git a/hw/xbox/hle/vk/drvcrash.c b/hw/xbox/hle/vk/drvcrash.c
+index a7a2999721..629f8360ed 100644
+--- a/hw/xbox/hle/vk/drvcrash.c
++++ b/hw/xbox/hle/vk/drvcrash.c
+@@ -6,6 +6,7 @@
+ 
+ #include "hw/xbox/hle/hle.h"
+ #include "hw/xbox/hle/host.h"
++#include "hw/xbox/hle/vk/pipeasync.h"
+ #include "hw/xbox/hle/vk/vkdev.h"
+ 
+ #include <stdio.h>
+@@ -111,11 +112,14 @@ void hle_drvcrash_init(VkPhysicalDevice phys)
+ void hle_drvcrash_build_enter(void)
+ {
+     t_building++;
++    hle_pipe_build(1);
++    hle_pipe_slow_wait();
+ }
+ 
+ void hle_drvcrash_build_leave(void)
+ {
+     t_building--;
++    hle_pipe_build(-1);
+ }
+ 
+ void hle_drvcrash_link_enter(void)
+diff --git a/hw/xbox/hle/vk/gpl.c b/hw/xbox/hle/vk/gpl.c
+index 4830cdf338..1b4f646506 100644
+--- a/hw/xbox/hle/vk/gpl.c
++++ b/hw/xbox/hle/vk/gpl.c
+@@ -20,6 +20,7 @@
+ #include "hw/xbox/hle/vk/gpl.h"
+ #include "hw/xbox/hle/vk/drvcrash.h"
+ #include "hw/xbox/hle/vk/pcache.h"
++#include "hw/xbox/hle/vk/pipeasync.h"
+ #include "hw/xbox/hle/vk/quirks.h"
+ #include "hw/xbox/hle/vk/vkdev.h"
+ 
+@@ -124,11 +125,13 @@ static HlePbResult part_get(unsigned kind, uint64_t key, const VkGraphicsPipelin
+     for (;;) {
+         VkPipeline p = part_find(kind, key, &slot);
+         if (p == PART_BUILDING) {
+-            if (cache_only) {
++            if (cache_only || (hle_pipe_stopping() && !hle_pipe_on_worker())) {
+                 hle_mutex_unlock(&g_gl.mu);
+-                return HLE_PB_COMPILE;          /* (not waited for: a cache-only look) */
++                return HLE_PB_COMPILE;          /* (not waited for: a cache-only look, or the run ends) */
+             }
+-            hle_cond_wait(&g_gl.cv, &g_gl.mu);
++            hle_pipe_hold(1);
++            hle_cond_timedwait(&g_gl.cv, &g_gl.mu, 50);     /* (a run's end isn't signalled) */
++            hle_pipe_hold(-1);
+             continue;
+         }
+         if (p && p != PART_FAILED) {
+@@ -273,15 +276,21 @@ static bool side_start(uint64_t key, const VkGraphicsPipelineCreateInfo *ci, con
+     return true;
+ }
+ 
+-/* The run's end (render thread, the device idle, no builder at work): the
+- * parts let go of, the table empty as at the start (the next title's are
+- * its own, out of its pipeline cache). */
+-void hle_gpl_run_end(void)
++/* The run's end (render thread, the device idle; idle: no builder at work) */
++void hle_gpl_run_end(bool idle)
+ {
+-    if (g_gl.on <= 0) {
++    if (g_gl.on <= 0 || !idle) {
+         return;
+     }
+     hle_mutex_lock(&g_gl.mu);
++    bool many = false;
++    for (unsigned k = 0; k < PART_N; k++) {
++        many |= g_gl.n[k] > PART_CAP / 4;
++    }
++    if (!many) {
++        hle_mutex_unlock(&g_gl.mu);
++        return;
++    }
+     for (unsigned k = 0; k < PART_N; k++) {
+         for (unsigned i = 0; g_gl.tab[k] && i < PART_CAP; i++) {
+             const VkPipeline p = g_gl.tab[k][i].lib;
+diff --git a/hw/xbox/hle/vk/gpl.h b/hw/xbox/hle/vk/gpl.h
+index dd980b4b59..5f3460efa2 100644
+--- a/hw/xbox/hle/vk/gpl.h
++++ b/hw/xbox/hle/vk/gpl.h
+@@ -51,8 +51,10 @@ typedef struct HleGplDesc {
+ /* The device links libraries (caps.gpl with dynamic vertex input and extended
+  * dynamic state) and XBASED_HLE_GPL is not 0. */
+ bool hle_gpl_on(void);
+-/* The run's end (the device idle, no builds): every part let go of */
+-void hle_gpl_run_end(void);
++/* The run's end (the device idle). The parts stay for the next run, as they
++ * are keyed by all that they are made of, unless there are very many of them
++ * and nothing is being built (idle) */
++void hle_gpl_run_end(bool idle);
+ /* The pipeline from its parts, those missing built (cache_only: from the
+  * caches only, HLE_PB_COMPILE when one would compile); *built_ms: the time
+  * spent building parts. Any thread; side (the render thread's builds only,
+diff --git a/hw/xbox/hle/vk/pcache.c b/hw/xbox/hle/vk/pcache.c
+index 2e345c21be..acb6bdebc6 100644
+--- a/hw/xbox/hle/vk/pcache.c
++++ b/hw/xbox/hle/vk/pcache.c
+@@ -46,6 +46,8 @@ static struct {
+     HleMutex wmu;                   /* one write at a time: the worker's, the app's at the end */
+     bool started, busy, stop;       /* busy: a write in flight */
+     bool inited;                    /* (hle_pcache_init) */
++    bool kept;                      /* open since the run before */
++    uint32_t title;                 /* whose they are, while cache is there */
+     bool on;                        /* the run's title reads and writes the disk caches */
+ } g_pc;
+ 
+@@ -75,11 +77,40 @@ void hle_pcache_init(void)
+     spv_packs_init();
+ }
+ 
++/* The title before's: what its cache holds written, after any write of the
++ * worker's, then its blob's name and pack let go of. The cache itself isn't
++ * destroyed: a build of that title's may still be going on with it, and a
++ * process has few titles (a disc's programs that start each other). */
++static void title_close(void)
++{
++    if (!g_pc.cache) {
++        return;
++    }
++    while (hle_atomic_read(&g_pc.busy)) {
++        g_usleep(1000);                 /* (the worker's write of this title's blob) */
++    }
++    hle_pcache_save(true);
++    hle_mutex_lock(&g_pc.wmu);
++    g_pc.cache = VK_NULL_HANDLE;
++    g_free(g_pc.blob);
++    g_pc.blob = NULL;
++    g_pc.added = g_pc.saved = 0;
++    g_pc.spv_hits = g_pc.spv_misses = 0;
++    hle_mutex_unlock(&g_pc.wmu);
++    spv_title_pack_close();
++}
++
+ /* A run's title (hle_back_start, before its prebuild): its pipeline cache
+  * from disk (empty if none or rejected) and its SPIR-V pack. */
+ void hle_pcache_title(void)
+ {
+     hle_pcache_init();
++    g_pc.kept = g_pc.cache && g_pc.title == g_hle.title.xbe.title_id && g_pc.on == !hle_pipe_nocache();
++    if (g_pc.kept) {
++        return;
++    }
++    title_close();
++    g_pc.title = g_hle.title.xbe.title_id;
+     const char *base = hle_host_base_path();
+     gchar *data = NULL;
+     gsize len = 0;
+@@ -118,24 +149,9 @@ void hle_pcache_title(void)
+     spv_packs_open();
+ }
+ 
+-/* The run's end (nc_hle_end: nothing builds pipelines or compiles shaders
+- * any more): what the title's cache holds written, after any write of the
+- * worker's, then the cache and the title's pack let go of. */
+-void hle_pcache_title_end(void)
++bool hle_pcache_kept(void)
+ {
+-    while (hle_atomic_read(&g_pc.busy)) {
+-        g_usleep(1000);                 /* (the worker's write of this title's blob) */
+-    }
+-    hle_pcache_save(true);
+-    if (g_pc.cache) {
+-        T.vkDestroyPipelineCache(g_hvk.dev, g_pc.cache, NULL);
+-        g_pc.cache = VK_NULL_HANDLE;
+-    }
+-    g_free(g_pc.blob);
+-    g_pc.blob = NULL;
+-    g_pc.added = g_pc.saved = 0;
+-    g_pc.spv_hits = g_pc.spv_misses = 0;
+-    spv_title_pack_close();
++    return g_pc.kept;
+ }
+ 
+ VkPipelineCache hle_pcache_get(void)
+diff --git a/hw/xbox/hle/vk/pcache.h b/hw/xbox/hle/vk/pcache.h
+index 69dbe6c3e5..e1d89b5927 100644
+--- a/hw/xbox/hle/vk/pcache.h
++++ b/hw/xbox/hle/vk/pcache.h
+@@ -14,11 +14,11 @@
+ /* Once a process: the locks (hle_draw_init). */
+ void hle_pcache_init(void);
+ /* A run's title: its pipeline cache, loaded from disk (empty if none or
+- * rejected), and its SPIR-V pack. */
++ * rejected), and its SPIR-V pack. They stay open at the run's end, for the
++ * builds under way and for the same title's next run (a state loaded). */
+ void hle_pcache_title(void);
+-/* The run's end (nothing builds any more): the title's cache written, it
+- * and the title's pack let go of (VK_NULL_HANDLE till the next title). */
+-void hle_pcache_title_end(void);
++/* The run began with the caches that the one before it left open */
++bool hle_pcache_kept(void);
+ VkPipelineCache hle_pcache_get(void);
+ /* A pipeline the driver compiled (not one its cache held): the cache has
+  * something new to write. Any thread. */
+diff --git a/hw/xbox/hle/vk/pipeasync.c b/hw/xbox/hle/vk/pipeasync.c
+index 3cdb83ca5d..0892a906d6 100644
+--- a/hw/xbox/hle/vk/pipeasync.c
++++ b/hw/xbox/hle/vk/pipeasync.c
+@@ -16,6 +16,7 @@
+ #include "hw/xbox/hle/base.h"
+ #include "hw/xbox/hle/hle.h"
+ 
++#include "hw/xbox/hle/vk/pcache.h"
+ #include "hw/xbox/hle/vk/pipeasync.h"
+ #include "hw/xbox/hle/vk/vkdev.h"
+ 
+@@ -44,6 +45,7 @@ typedef struct Job {
+     void *key;
+     uint32_t *tok;
+     uint32_t nslots;
++    uint32_t title;                 /* (whose record it goes in) */
+     VkPipeline pipe;
+     HlePbResult r;
+ } Job;
+@@ -92,6 +94,7 @@ static struct {
+     unsigned ndone, done_cap;
+     uint32_t inflight, ready;       /* atomics */
+ 
++    uint32_t title;                 /* the record's, kept after its end */
+     char *path;                     /* the record, NULL: none */
+ #ifdef XBASED_UWP
+     FILE *out;                      /* it, open for the session's appends */
+@@ -214,6 +217,68 @@ void hle_pipe_mark_worker(void)
+     t_worker = true;
+ }
+ 
++/* ---- a run's end ------------------------------------------------------------- */
++
++static bool g_stopping;
++static int g_held, g_builds;
++static unsigned g_held_ended, g_builds_ended;
++static int g_slow_ms;
++static _Thread_local bool t_prebuild;
++
++void hle_pipe_stop(bool on)
++{
++    __atomic_store_n(&g_stopping, on, __ATOMIC_RELEASE);
++}
++
++bool hle_pipe_stopping(void)
++{
++    return __atomic_load_n(&g_stopping, __ATOMIC_ACQUIRE);
++}
++
++uint32_t hle_pipe_title_id(void)
++{
++    return g_pa.title;
++}
++
++void hle_pipe_hold(int in)
++{
++    if (t_worker && !t_prebuild) {
++        return;
++    }
++    __atomic_fetch_add(&g_held, in, __ATOMIC_RELAXED);
++    if (in < 0) {
++        __atomic_fetch_add(&g_held_ended, 1, __ATOMIC_RELAXED);
++    }
++}
++
++void hle_pipe_build(int in)
++{
++    __atomic_fetch_add(&g_builds, in, __ATOMIC_RELAXED);
++    if (in < 0) {
++        __atomic_fetch_add(&g_builds_ended, 1, __ATOMIC_RELAXED);
++    }
++    hle_pipe_hold(in);
++}
++
++int hle_pipe_builds(unsigned *ended)
++{
++    *ended = __atomic_load_n(&g_builds_ended, __ATOMIC_RELAXED) + __atomic_load_n(&g_held_ended, __ATOMIC_RELAXED);
++    return __atomic_load_n(&g_builds, __ATOMIC_RELAXED) + __atomic_load_n(&g_held, __ATOMIC_RELAXED);
++}
++
++void hle_pipe_slow(int ms)
++{
++    __atomic_store_n(&g_slow_ms, ms, __ATOMIC_RELAXED);
++}
++
++void hle_pipe_slow_wait(void)
++{
++    const int ms = __atomic_load_n(&g_slow_ms, __ATOMIC_RELAXED);
++    if (ms > 0 && t_worker && !t_prebuild) {
++        g_usleep(1000ul * (unsigned)ms);
++    }
++}
++
+ static bool (*g_yield)(void);
+ 
+ void hle_pipe_set_yield(bool (*fn)(void))
+@@ -258,7 +323,7 @@ unsigned hle_pipe_build_threads(bool in_game, unsigned least)
+ }
+ 
+ /* For the process's life (the back end's, kept from run to run on purpose:
+- * between runs the queue is empty and they wait) */
++ * between runs the queue is empty and they end the builds they are on) */
+ static void *worker(void *opaque)
+ {
+     t_worker = true;
+@@ -305,6 +370,7 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
+     j->key = g_memdup2(key, g_pa.key_size);
+     j->tok = tok ? g_memdup2(tok, 16 * nslots) : NULL;
+     j->nslots = nslots;
++    j->title = g_pa.title;
+     hle_mutex_lock(&g_pa.mu);
+     bool ok = g_pa.qn < QUEUE_MAX;
+     if (ok) {
+@@ -340,7 +406,7 @@ bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r, uint64_t *vsh)
+     *p = j->pipe;
+     *r = j->r;
+     *vsh = j->vsh;
+-    if (j->r == HLE_PB_OK) {
++    if (j->r == HLE_PB_OK && j->title == g_pa.title) {
+         hle_pipe_record(j->hash, j->key, j->vsh, j->tok, j->nslots);
+     }
+     g_free(j->key);
+@@ -380,7 +446,7 @@ bool hle_pipe_wait(uint64_t hash, int64_t until)
+                 return true;
+             }
+         }
+-        if (g_get_monotonic_time() >= until) {
++        if (g_get_monotonic_time() >= until || hle_pipe_stopping()) {
+             return false;
+         }
+ #if defined(__x86_64__) || defined(__i386__)
+@@ -550,6 +616,7 @@ static bool rec_read(const uint8_t *b, size_t n)
+ 
+ void hle_pipe_title(uint32_t title_id, uint32_t timedate)
+ {
++    g_pa.title = title_id;
+     if (g_pa.nocache || g_pa.path) {
+         return;
+     }
+@@ -688,9 +755,9 @@ void hle_pipe_drop_queued(void)
+     hle_mutex_unlock(&g_pa.mu);
+ }
+ 
+-/* The run's end, nothing in flight (hle_pipe_inflight 0): what the record
+- * holds written, it closed and its lists freed; the next title opens its
+- * own (hle_pipe_title). */
++/* The run's end: what the record holds written, it closed and its lists
++ * freed (the builds under way have copies of what they need); the next title
++ * opens its own (hle_pipe_title). */
+ void hle_pipe_title_end(void)
+ {
+     hle_pipe_flush(true);
+@@ -727,11 +794,14 @@ void hle_pipe_title_end(void)
+ 
+ static void *prebuild_worker(void *opaque)
+ {
+-    t_worker = true;
++    t_worker = t_prebuild = true;
++    /* the last run's caches still open (a state loaded): only what they have,
++     * as the rest may be under way still and is built when it is drawn */
++    const bool kept = hle_pcache_kept();
+     uint32_t n = hle_atomic_read(&g_pa.pb_total);
+     for (;;) {
+         uint32_t i = __atomic_fetch_add(&g_pa.pb_next, 1, __ATOMIC_SEQ_CST);
+-        if (i >= n) {
++        if (i >= n || hle_pipe_stopping()) {
+             break;
+         }
+         RecPipe *r = &g_pa.list[i];
+@@ -739,7 +809,7 @@ static void *prebuild_worker(void *opaque)
+         /* from the caches when they hold it, else compiled (only those make
+          * the pipeline cache worth writing again, vk/pcache.c) */
+         r->r = g_pa.build(r->key, p ? p->tok : NULL, p ? p->nslots : 0, true, &r->pipe);
+-        if (r->r == HLE_PB_COMPILE) {
++        if (r->r == HLE_PB_COMPILE && !kept && !hle_pipe_stopping()) {
+             r->r = g_pa.build(r->key, p ? p->tok : NULL, p ? p->nslots : 0, false, &r->pipe);
+         }
+         hle_atomic_inc(&g_pa.pb_done);
+diff --git a/hw/xbox/hle/vk/pipeasync.h b/hw/xbox/hle/vk/pipeasync.h
+index 17b5c87267..1ffeb26edd 100644
+--- a/hw/xbox/hle/vk/pipeasync.h
++++ b/hw/xbox/hle/vk/pipeasync.h
+@@ -57,13 +57,31 @@ void hle_pipe_init(size_t key_size, HlePipeBuildFn build, const char *variant);
+  * switches read again (hle_pipe_init reads them the first time). */
+ void hle_pipe_title_reset(void);
+ void hle_pipe_options(void);
+-/* The run's end: queued jobs dropped (hle_pipe_take still gives the ones
+- * being built), then with none in flight the title's record written and
+- * closed. */
++/* The run's end: queued jobs dropped, then the title's record written and
++ * closed. The ones being built are not waited for, as a driver can take
++ * minutes over one: hle_pipe_take gives them to the next run. */
+ void hle_pipe_drop_queued(void);
+ void hle_pipe_title_end(void);
+ /* The asynchronous branch is on. */
+ bool hle_pipe_async(void);
++/* A run is to end, or no longer (before the next): meanwhile the render
++ * thread and the prebuild start no build and wait for none. Any thread. */
++void hle_pipe_stop(bool on);
++bool hle_pipe_stopping(void);
++/* The title whose record is open, or was last */
++uint32_t hle_pipe_title_id(void);
++/* This thread goes into a build of the driver's or a wait for one (1), or
++ * comes out of it (-1): counted for the threads a run's end waits for (the
++ * render thread and the prebuild's). */
++void hle_pipe_hold(int in);
++/* a build by any thread; how many builds and waits are under way, and how many have ended (a driver may
++ * hold everyone else up while it makes one) */
++void hle_pipe_build(int in);
++int hle_pipe_builds(unsigned *ended);
++/* For tests: each build of the workers and the look-ahead takes this much
++ * longer from now on, in milliseconds */
++void hle_pipe_slow(int ms);
++void hle_pipe_slow_wait(void);
+ /* No disk caches this run: SPIR-V, the pipeline cache and the record are
+  * neither read nor written (a first boot without deleting them). */
+ bool hle_pipe_nocache(void);
+diff --git a/hw/xbox/hle/vk/surf.c b/hw/xbox/hle/vk/surf.c
+index 7b37a4d7cb..3afb46ec81 100644
+--- a/hw/xbox/hle/vk/surf.c
++++ b/hw/xbox/hle/vk/surf.c
+@@ -45,6 +45,9 @@ static struct {
+     uint64_t after;
+ } g_vretire[HLE_MAX_VIEW_RETIRE];
+ 
++static HleRetireTab g_down_retire;      /* the scratch images let go (down_image) */
++static void down_retire_full(HleRetireTab *t, void *ctx);
++
+ static void retire_view(VkImageView v)
+ {
+     if (!v) {
+@@ -57,11 +60,10 @@ static void retire_view(VkImageView v)
+             return;
+         }
+     }
+-    hle_vk_queue_lock();
+-    const VkResult r = T.vkDeviceWaitIdle(g_hvk.dev);   /* full: rare, and safe */
+-    hle_vk_queue_unlock();
+-    hle_vk_check(r, "vkDeviceWaitIdle (views)");
+-    T.vkDestroyImageView(g_hvk.dev, v, NULL);
++    /* xbox-pogue: full: with the scratch images let go (g_down_retire), which
++     * grows; the recording still open may use the view */
++    const HleRetired r = { .h = { 0, 0, (uint64_t)(uintptr_t)v }, .after = HLE_RETIRE_PARKED };
++    (void)hle_retire_put(&g_down_retire, &r, down_retire_full, NULL);
+ }
+ 
+ static bool owner_kind(const HleSurfDesc *d)
+@@ -480,11 +482,7 @@ bool hle_surf_ensure(HleVkSurf *s)
+     }
+     VkMemoryRequirements req;
+     T.vkGetImageMemoryRequirements(g_hvk.dev, s->img, &req);
+-    int mt = hle_vk_memtype(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+-    VkMemoryAllocateInfo mai = {
+-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+-        .allocationSize = req.size, .memoryTypeIndex = (uint32_t)mt };
+-    if (mt < 0 || T.vkAllocateMemory(g_hvk.dev, &mai, NULL, &s->mem) != VK_SUCCESS) {
++    if (hle_image_memory(&req, &s->mem) != VK_SUCCESS) {
+         T.vkDestroyImage(g_hvk.dev, s->img, NULL);
+         s->img = VK_NULL_HANDLE;
+         return false;
+@@ -521,7 +519,6 @@ void hle_surf_destroy_after(uint32_t id, uint64_t value)
+     }
+ }
+ 
+-static HleRetireTab g_down_retire;      /* the scratch images let go (down_image) */
+ static void down_gone(const HleRetired *e, void *ctx);
+ 
+ void hle_surf_stamp_parked(uint64_t value)
+@@ -583,6 +580,7 @@ static void down_gone(const HleRetired *e, void *ctx)
+     (void)ctx;
+     T.vkDestroyImage(g_hvk.dev, (VkImage)(uintptr_t)e->h[0], NULL);
+     T.vkFreeMemory(g_hvk.dev, (VkDeviceMemory)(uintptr_t)e->h[1], NULL);
++    T.vkDestroyImageView(g_hvk.dev, (VkImageView)(uintptr_t)e->h[2], NULL);
+ }
+ 
+ static void down_retire_full(HleRetireTab *t, void *ctx)

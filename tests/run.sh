@@ -1,0 +1,295 @@
+#!/bin/bash
+# Tests dist/xbox-pogue with small discs of its own (tests/images.py): no games, no sound, and only on a hidden desktop.
+# usage: tests/run.sh    What it made stays in build/tests/ to look at. Needs a graphics card with Vulkan, Xvfb and gamescope.
+cd "$(dirname "$0")/.." || exit 1
+work=$PWD/build/${WORK:-tests} program=${XBOX_POGUE:-$PWD/dist/xbox-pogue}
+rm -rf "$work"; mkdir -p "$work/discs"
+python3 tests/images.py "$work/discs"
+command -v chdman > /dev/null && chdman createdvd -i "$work/discs/Test Game.iso" -o "$work/discs/packed.chd" > /dev/null 2>&1
+before=$(cd "$work/discs" && find . | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum)
+passed=0 failed=0
+ok() { passed=$((passed + 1)); }
+bad() { failed=$((failed + 1)); echo "FAILED: $1"; }
+is() { [ "$2" = "$3" ] && ok || bad "$1: $2, not $3"; }
+# a value in JSON: json FILE EXPRESSION
+json() { python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+print(eval(sys.argv[2]))' "$1" "$2" 2>&1 | tail -1; }
+info() { # PATH EXPRESSION EXPECTED
+    timeout 30 "$program" info "$work/discs/$1" --icons "$work/icons" > "$work/info.json" 2> /dev/null
+    is "info $1: $2" "$(json "$work/info.json" "$2")" "$3"
+}
+info "Test Game.iso" 'd[0]["name"], d[0]["title_id"], d[0]["version"], d[0]["regions"]' "('Test Game', '54530001', 3, ['NTSC-U', 'PAL'])"
+info "Test Game.iso" 'd[0]["icon"].split("/")[-1]' 54530001.3.png
+is "the icon" "$(python3 -I -c 'import struct, sys
+print(struct.unpack(">II", open(sys.argv[1], "rb").read()[16:24]))' "$work/icons/54530001.3.png" 2>&1 | tail -1)" "(64, 64)"
+info folder 'd[0]["name"], d[0]["path"].split("/")[-1]' "('Über Spiel ゲーム', 'folder')"
+info folder/default.xbe 'd[0]["path"].split("/")[-1]' folder
+info deep 'd[0]["title_id"], d[0]["path"].split("/")[-1]' "('54530003', 'Deep.xiso')"
+info . 'len(d) >= 5' True
+info full.iso 'd[0]["title_id"]' 54530001
+info packed.cci 'd[0]["title_id"], d[0]["icon"] is not None' "('54530001', True)"
+[ -f "$work/discs/packed.chd" ] && info packed.chd 'd[0]["title_id"]' 54530001
+for each in 360.iso:xbox-360 360:xbox-360 360/default.xex:xbox-360 video.iso:not-a-game cut.iso:incomplete bad-program.iso:incomplete \
+    cut-program.iso:incomplete noise.iso:not-a-game noise.cci:not-a-game noise.chd:not-a-game empty.iso:not-a-game \
+    text.txt:not-a-game ../none:no-game nothing-here:no-file; do
+    info "odd/${each%:*}" 'd["error"]["code"]' "${each#*:}"
+done
+"$program" settings > "$work/settings.json"; is settings "$(json "$work/settings.json" 'all("default" in x for x in d)')" True
+patches() { XBOX_POGUE_DATA=$1 "$program" patches "$2" > "$work/patches.json" 2> /dev/null; json "$work/patches.json" "$3"; }
+is "no patches" "$(patches "$work/none" "$work/discs/Test Game.iso" d)" "[]"
+is patches "$(patches "$work" "$work/discs/Test Game.iso" 'sorted((p["kind"], p["name"], p["author"], p["description"]) for p in d)')" \
+    "[('cheat', 'Always blue', '', 'Every frame'), ('frame rate', 'Blue', 'Us', 'Turns it blue.'), ('other', 'Offset', '', ''), ('widescreen', 'Widescreen (Someone)', 'Someone Else', 'Blue too')]"
+is "patches for another game" "$(patches "$work" "$work/discs/quits.iso" d)" "[]"
+is "patches for a wrong file" "$(patches "$work" "$work/discs/odd/text.txt" 'd["error"]["code"]')" not-a-game
+"$program" controllers > "$work/controllers.json"; is controllers "$(json "$work/controllers.json" 'type(d).__name__')" list
+"$program" nonsense 2> /dev/null; is "a command that isn't one" $? 2
+"$program" launch 2> /dev/null; is "launch without a game" $? 2
+
+# play NAME PATH EXPECTED-STATUS [OPTION...] < SCRIPT, whose @ is the test's own folder
+play() {
+    local name=$1 path=$2 status=$3; shift 3
+    local dir=$work/$name; mkdir -p "$dir"; sed "s#@#$dir/#g" > "$dir/script"
+    # (a home of its own: the menu's screenshots go there, not among the player's pictures)
+    echo "XDG_PICTURES_DIR=\"$dir\"" > "$dir/user-dirs.dirs"
+    SDL_AUDIO_DRIVER=${AUDIO:-dummy} XBOX_POGUE_DATA="${DATA:-$dir/data}" HOME="$dir" XDG_CONFIG_HOME="$dir" XDG_CACHE_HOME="$work/cache" __GL_SHADER_DISK_CACHE_PATH="$work/cache" XBOX_POGUE_SCRIPT="$dir/script" \
+        timeout -k 5 "${LIMIT:-90}" tests/hidden-desktop.sh "${KIND:-wayland}" ${ENDS:+python3 -I tests/ends.py "$dir/took"} "$program" launch "$path" --windowed "$@" > "$dir/out" 2> "$dir/err"
+    is "$name: exit status" $? "$status"
+}
+code() { is "$1: code" "$(json "$work/$1/out" 'd["error"]["code"]')" "$2"; }
+says() { grep -qx "xbox-pogue: $2" "$work/$1/err" && ok || bad "$1 doesn't say: $2"; }
+log() { grep -q "$2" "$work/$1/data/log.txt" && ok || bad "$1: no \"$2\" in log.txt"; }
+# the colour in the middle of a PNG, as red green blue
+colour() { python3 -I tests/colour.py "$1"; }
+part() { # NAME: what a part that ran beside the others found
+    echo "$passed $failed" > "$work/$1.count"
+}
+game="$work/discs/Test Game.iso"
+if [ -n "${EMULATED:-}" ]; then # tests/aarch64.sh, where a second of a game takes a minute: one game, all the
+    # way through. A state is saved several times, as drawing can be too slow for one to be made just then
+    play emulated "$game" 0 <<< "0 crawl
+20 shot @1.png
+21 save 1
+40 save 1
+60 save 1
+80 save 1
+110 load 1
+140 shot @2.png
+180 close"
+    for each in 1 2; do
+        read -r red green blue <<< "$(colour "$work/emulated/$each.png")"
+        [ "${red:-0}" -gt 240 ] && [ "$blue" -lt 20 ] && ok || bad "emulated: picture $each is $red $green $blue"
+    done
+    log emulated "^state 1: saved"; log emulated "^state 1: loading"; log emulated "^ended after"
+    grep -v "can't be saved now" "$work/emulated/data/log.txt" | grep -q '^error' && bad "emulated: an error in the log" || ok
+    echo "$passed passed, $failed failed"
+    [ "$failed" = 0 ]; exit
+fi
+# the graphics driver's first look at xbased's own shaders takes it long, so once for all of the rest
+play warm "$game" 0 <<< "60 save 1
+120 load 1
+240 quit"
+
+{ passed=0 failed=0
+play starts "$game" 0 --title "A Game" <<'S'
+150 shot @1.png
+160 save 3
+640 shot @2.png
+650 load 3
+750 shot @3.png
+810 shot @4.png
+850 keydown Left_Shift
+851 key Escape
+859 keyup Left_Shift
+910 press down
+925 press down
+940 press down
+955 press down
+970 press down
+985 press a
+1060 window @menu.png
+1070 press b
+1160 hold back
+1163 press b
+1172 release back
+1220 press up
+1240 press a
+1300 press up
+1320 press a
+3000 crash
+S
+# the program's screen is red with more and more green; a state goes back (the times are far apart, as the program goes on
+# counting while a busy computer keeps the script waiting)
+read -r red green blue <<< "$(colour "$work/starts/1.png")"; read -r _ later _ <<< "$(colour "$work/starts/2.png")"
+[ "${red:-0}" -gt 240 ] && [ "${blue:-99}" -lt 20 ] && [ "${later:-0}" -gt "${green:-0}" ] && ok || bad "the picture: $red $green $blue, then $later"
+read -r _ back _ <<< "$(colour "$work/starts/3.png")"; read -r _ on _ <<< "$(colour "$work/starts/4.png")"
+[ "${back:-255}" -lt "${later:-0}" ] && [ "${on:-0}" -gt "${back:-255}" ] && ok || bad "a loaded state's picture: $later, then $back, then $on"
+is "the menu's screenshot" "$(find "$work/starts" -name 'A Game *.png' | wc -l)" 1
+is "a state's file" "$(ls "$work/starts/data/states/54530001.3" | grep -c slot3)" 1
+part 1; } > "$work/1.log" 2>&1 &
+
+{ passed=0 failed=0
+KIND=x11 play x11 "$game" 0 --set resolution=2 --set picture=fsr --set show_fps=on --set volume=40 --player keyboard=2 <<'S'
+40 save 1
+70 load 1
+100 fullscreen on
+200 shot @1.png
+210 size 700 500
+220 term
+S
+is "player 2 after loading a state" "$(grep -o '(players [0-9]*)' "$work/x11/data/log.txt" | tail -1)" "(players 12)"
+read -r red _ blue <<< "$(colour "$work/x11/1.png")"; [ "${red:-0}" -gt 240 ] && [ "${blue:-99}" -lt 20 ] && ok || bad "the picture on X11"
+log x11 "told to end"; log x11 "2 times the resolution"
+play quits "$work/discs/quits.iso" 0 <<< "2000 crash"; log quits "the game quit"
+play asks "$work/discs/asks.iso" 0 <<< "1000 crash"; log asks "the game quit"
+play cci "$work/discs/packed.cci" 0 <<< "100 shot @1.png
+300 close"
+read -r red _ _ <<< "$(colour "$work/cci/1.png")"; [ "${red:-0}" -gt 240 ] && ok || bad "a CCI's picture"
+# a graphics driver so slow that no shader is ever ready: a state loads all the same, and the game ends well
+play slow "$game" 0 <<< "1 slow 600000
+60 save 1
+90 load 1
+150 load 1
+300 shot @1.png
+400 quit"
+is "states loaded with a slow driver" "$(grep -c 'the run before it ended' "$work/slow/data/log.txt")" 2
+most=$(sed -n 's/.*the run before it ended in \([0-9]*\) ms/\1/p' "$work/slow/data/log.txt" | sort -n | tail -1)
+[ "${most:-99999}" -lt 10000 ] && ok || bad "a state waited $most ms for a slow driver"
+read -r red _ _ <<< "$(colour "$work/slow/1.png")"; [ "${red:-0}" -gt 240 ] && ok || bad "the picture with a slow driver"
+play folder "$work/discs/folder" 0 <<< "100 shot @1.png
+300 close"
+read -r red _ _ <<< "$(colour "$work/folder/1.png")"; [ "${red:-0}" -gt 240 ] && ok || bad "a folder's picture"
+part 2; } > "$work/2.log" 2>&1 &
+
+{ passed=0 failed=0
+play crashes "$work/discs/crashes.iso" 139 <<< "2000 quit"; code crashes crashed; says crashes "the game crashed"
+# (each shader still being made starts the wait again, and a slow driver may take long over them)
+LIMIT=600 play stuck "$game" 1 <<< "1 patience 5
+60 save 1
+90 stick
+95 load 1"
+code stuck not-responding; says stuck "the game stopped responding"
+AUDIO=nonsense play silent "$game" 0 <<< "120 quit"
+play no-pads "$game" 0 <<< "pads 0
+120 quit"
+# the same data twice
+DATA=$work/twice play twice-1 "$game" 0 <<< "400 quit" & sleep 5
+DATA=$work/twice play twice-2 "$game" 1 <<< "1 quit"; code twice-2 already-running; wait $!
+# each kind of patch turns the red screen blue; a state saved with one has the game's own code back without it
+blue() { # NAME PATCH
+    mkdir -p "$work/$1/data"; cp -r "$work/patches" "$work/$1/data/"
+    play "$1" "$game" 0 ${2:+--patch "$2"} ${3:-} ${3:+1} <<< "60 save 1
+200 shot @1.png
+400 quit"
+    read -r red _ blue <<< "$(colour "$work/$1/1.png")"
+    [ -n "$2" ] && { [ "${red:-99}" -lt 20 ] && [ "${blue:-0}" -gt 240 ] && ok || bad "$1: $red $blue isn't blue"; }
+    [ -z "$2" ] && { [ "${red:-0}" -gt 240 ] && [ "${blue:-99}" -lt 20 ] && ok || bad "$1: $red $blue isn't red"; }
+}
+blue patch-mod Blue; blue patch-jmp "Widescreen (Someone)"; blue patch-ips Offset; blue patch-code "Always blue"; blue patch-off ""
+mkdir -p "$work/patch-gone/data"; cp -r "$work/patch-mod/data/states" "$work/patch-gone/data/"; blue patch-gone "" --state
+part 3; } > "$work/3.log" 2>&1 &
+
+{ passed=0 failed=0
+play xbox360 "$work/discs/odd/360.iso" 1 <<< "1 quit"; code xbox360 xbox-360
+play cut "$work/discs/odd/cut.iso" 1 <<< "1 quit"; code cut incomplete
+play missing "$work/discs/nothing.iso" 1 <<< "1 quit"; code missing no-file; says missing "the game's files are missing"
+play several "$work/discs" 1 <<< "1 quit"; code several several-games
+play setting "$game" 1 --set resolution=99 <<< "1 quit"; code setting bad-setting
+play setting2 "$game" 1 --set nothing=1 <<< "1 quit"; code setting2 bad-setting
+play setting3 "$game" 1 --set core.nonsense=1 <<< "1 quit"; code setting3 bad-setting
+play player "$game" 1 --player keyboard=9 <<< "1 quit"; code player bad-player
+play state "$game" 1 --state 99 <<< "1 quit"; code state bad-state
+play state2 "$game" 1 --state 5 <<< "1 quit"; code state2 bad-state
+play option "$game" 2 --nonsense x <<< "1 quit"
+DATA=/proc/nothing play data "$game" 1 <<< "1 quit"; code data data-folder
+mkdir -p "$work/window"
+env -u DISPLAY WAYLAND_DISPLAY=/nonexistent SDL_VIDEO_DRIVER=nonsense XBOX_POGUE_DATA="$work/window/data" timeout 20 "$program" launch "$game" > "$work/window/out" 2> "$work/window/err"
+code window no-window
+mkdir -p "$work/graphics"
+KIND=x11 VK_DRIVER_FILES=/nonexistent play graphics "$game" 1 <<< "1 quit"; code graphics no-graphics
+play patch "$game" 1 --patch Nothing <<< "1 quit"; code patch bad-patch
+part 4; } > "$work/4.log" 2>&1 &
+
+# Two consoles with a cable between them, or one alone, in networks of their own. The screen turns blue once a console was
+# spoken to, and the menu pauses only the one that is alone
+{ passed=0 failed=0
+export work program; export -f play is ok bad
+links() { # NAME [OPTION...]
+    name=$1; shift
+    play "$name" "$work/discs/links.iso" 0 "$@" <<< "400 shot @1.png
+410 menu
+480 shot @2.png
+560 shot @3.png
+700 quit"
+}
+export -f links
+unshare --map-current-user --keep-caps -mn bash -c '
+    ip link set lo up; export NETWORK=same
+    unshare -n sleep 85 & other=$!; sleep 1
+    ip link add here type veth peer name there netns $other; ip addr add 10.9.0.1/24 dev here; ip link set here up
+    nsenter -t $other -n bash -c "ip link set lo up; ip addr add 10.9.0.2/24 dev there; ip link set there up"
+    links linked-1 & one=$!
+    links linked-2 & two=$!
+    nsenter -t $other -n bash -c "links linked-3"
+    wait $one $two; kill $other' &
+links unlinked & links link-off --set system_link=off
+wait
+for name in linked-1 linked-2 linked-3 unlinked link-off; do
+    [ -s "$work/$name/3.png" ] || { bad "$name: no pictures"; continue; }
+    read -r red _ blue <<< "$(colour "$work/$name/1.png")"
+    read -r _ then _ <<< "$(colour "$work/$name/2.png")"; read -r _ now _ <<< "$(colour "$work/$name/3.png")"
+    case $name in
+        linked*) [ "$blue" -gt 240 ] && [ "$red" -lt 20 ] && [ "$now" != "$then" ] && ok || bad "$name: $red $blue, $then then $now" ;;
+        *) [ "$red" -gt 240 ] && [ "$blue" -lt 20 ] && [ "$now" = "$then" ] && ok || bad "$name: $red $blue, $then then $now" ;;
+    esac
+done
+log unlinked "lan: UDP port 3075"; log link-off "network off"
+grep -q "UDP port" "$work/starts/data/log.txt" && bad "a game that says nothing opened a port" || ok
+part 5; } > "$work/5.log" 2>&1 &
+
+# The program ends at once whatever the graphics driver is still doing, and what it kept is whole
+{ passed=0 failed=0
+quick() { # but for what a busy disk takes to have the game's files
+    local took disk; took=$(cat "$work/$1/took")
+    disk=$(sed -n "s/.*the run ends: the title's files let go of.*gone, \([0-9]*\)\..* ms$/\1/p" "$work/$1/data/log.txt" | tail -1)
+    [ $((took - ${disk:-0})) -lt 2500 ] && ok || bad "$1 took $took ms to end, ${disk:-0} of them for the disk"
+}
+whole() { is "$1: the file it was saving" "$(python3 -I -c 'import sys
+data = open(sys.argv[1], "rb").read()
+print(len(data), data == data[:4] * (len(data) // 4))' "$work/$1/data/hdd/Partition1/save.bin" 2>&1 | tail -1)" "1228800 True"; }
+export ENDS=1
+for how in quit close term; do
+    play "ends-$how" "$work/discs/saves.iso" 0 <<< "1 slow 20000
+150 $how"
+    quick "ends-$how"; whole "ends-$how"
+done
+# what it left: a state saved the moment before, the shaders and the console's settings
+play ends-state "$game" 0 <<< "1 slow 20000
+100 save 1
+101 quit"
+quick ends-state
+cache=$(stat -c %s "$work/ends-state/data/shaders/hle_pipeline_cache/54530001.bin")
+play ends-state "$game" 0 --state 1 <<< "60 shot @1.png
+90 quit"
+quick ends-state
+read -r red _ _ <<< "$(colour "$work/ends-state/1.png")"; [ "${red:-0}" -gt 240 ] && ok || bad "the picture of a state saved while quitting"
+log ends-state "54530001.bin: $cache bytes"
+grep -q "cut off\|new console EEPROM" "$work/ends-state/data/log.txt" && bad "something wasn't kept whole" || ok
+is "the console's settings" "$(stat -c %s "$work/ends-state/data/hdd/eeprom.bin")" 256
+# told to end while a state is being loaded
+TERM_AT="state 1: loading" play ends-loading "$game" 0 <<< "1 slow 20000
+60 save 1
+90 load 1"
+quick ends-loading
+part 6; } > "$work/6.log" 2>&1 &
+wait
+
+after=$(cd "$work/discs" && find . | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum)
+is "nothing written beside the discs" "$after" "$before"
+for n in 1 2 3 4 5 6; do
+    cat "$work/$n.log"
+    read -r p f < "$work/$n.count" || f=1
+    passed=$((passed + p)) failed=$((failed + f))
+done
+echo "$passed passed, $failed failed"
+[ $failed = 0 ]

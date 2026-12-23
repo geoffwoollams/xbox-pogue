@@ -1,0 +1,138 @@
+diff --git a/hw/xbox/hle/vk/swapchain.c b/hw/xbox/hle/vk/swapchain.c
+index 068546b062..bac5e9d419 100644
+--- a/hw/xbox/hle/vk/swapchain.c
++++ b/hw/xbox/hle/vk/swapchain.c
+@@ -1897,6 +1897,8 @@ bool hle_present_prepare(HleWindow *win)
+     return ready_for(win);
+ }
+ 
++static uint32_t inset_of(uint32_t h);
++
+ bool hle_present_begin(HleWindow *win, uint32_t *w, uint32_t *h)
+ {
+     if (!ready_for(win)) {
+@@ -1935,7 +1937,7 @@ bool hle_present_begin(HleWindow *win, uint32_t *w, uint32_t *h)
+         g_ps.stale = true;              /* this image, then another swapchain */
+     }
+     *w = g_ps.wsize.width;
+-    *h = g_ps.wsize.height;
++    *h = g_ps.wsize.height - inset_of(g_ps.wsize.height);
+     return true;
+ }
+ 
+@@ -2048,6 +2050,24 @@ static void set_src(PsFrame *f, VkDescriptorSet ds, VkImageView src)
+     T.vkUpdateDescriptorSets(g_hvk.dev, 2, wr, 0, NULL);
+ }
+ 
++/* The window's rows above the picture: the title bar's (hle_present_set_inset).
++ * g_vp_y: where the picture's quads go, while they are drawn. */
++static uint32_t g_inset;
++static uint32_t g_vp_y;
++
++void hle_present_set_inset(uint32_t top)
++{
++    if (top != g_inset) {
++        g_inset = top;
++        g_ps.shown = false;
++    }
++}
++
++static uint32_t inset_of(uint32_t h)
++{
++    return g_inset < h ? g_inset : 0;
++}
++
+ /* A quad of pipeline p over rect (clip space) into the rendering open. */
+ static void quad_ds(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, VkPipeline p, VkImageView src,
+                     const float pc[8], uint32_t w, uint32_t h)
+@@ -2058,8 +2078,8 @@ static void quad_ds(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, VkPipeli
+     }
+ #endif
+     set_src(f, ds, src);
+-    VkViewport vp = { 0, 0, (float)w, (float)h, 0.0f, 1.0f };
+-    VkRect2D sc = { { 0, 0 }, { w, h } };
++    VkViewport vp = { 0, (float)g_vp_y, (float)w, (float)h, 0.0f, 1.0f };
++    VkRect2D sc = { { 0, (int32_t)g_vp_y }, { w, h } };
+     T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+     T.vkCmdSetViewport(cb, 0, 1, &vp);
+     T.vkCmdSetScissor(cb, 0, 1, &sc);
+@@ -2084,9 +2104,9 @@ static void quad_clipped(VkCommandBuffer cb, PsFrame *f, unsigned set, VkPipelin
+     }
+     const float cx = g_clip_x, cy = g_clip_y;
+     set_src(f, f->set[set], src);
+-    VkViewport vp = { 0, 0, (float)w, (float)h, 0.0f, 1.0f };
++    VkViewport vp = { 0, (float)g_vp_y, (float)w, (float)h, 0.0f, 1.0f };
+     const uint32_t sw = (uint32_t)(cx * (float)w + 0.5f), sh = (uint32_t)(cy * (float)h + 0.5f);
+-    VkRect2D sc = { { (int32_t)((w - sw) / 2), (int32_t)((h - sh) / 2) }, { sw, sh } };
++    VkRect2D sc = { { (int32_t)((w - sw) / 2), (int32_t)((h - sh) / 2 + g_vp_y) }, { sw, sh } };
+     T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+     T.vkCmdSetViewport(cb, 0, 1, &vp);
+     T.vkCmdSetScissor(cb, 0, 1, &sc);
+@@ -3148,7 +3168,10 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
+     }
+     const int crt = tube ? 0 : g_crt;
+     PsFrame *f = &g_ps.fr[g_ps.cur];
+-    const uint32_t ww = g_ps.wsize.width, wh = g_ps.wsize.height, iw = g_ps.ext.width, ih = g_ps.ext.height;
++    /* (heights: the picture's, under the inset; full: the image's) */
++    const uint32_t full = g_ps.ext.height, top = inset_of(full);
++    const uint32_t ww = g_ps.wsize.width, wh = g_ps.wsize.height - inset_of(g_ps.wsize.height), iw = g_ps.ext.width;
++    const uint32_t ih = full - top;
+     uint8_t rgb[3][256];
+     bool identity;
+     const uint64_t cal = __atomic_load_n(&g_cal, __ATOMIC_RELAXED);
+@@ -3405,7 +3428,10 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
+             shot_ended(false, "the window's pictures can't be copied (its swapchain has no transfer source)");
+             g_ps.shot_want = false;
+         } else {
+-            g_ps.shot_rect = shot_rect(sx, sy, iw, ih);
++            g_ps.shot_rect = shot_rect(sx, sy, iw, g_ps.shot_game ? ih : full);
++            if (g_ps.shot_game) {
++                g_ps.shot_rect.offset.y += (int32_t)top;
++            }
+             if (!shot_buf((VkDeviceSize)g_ps.shot_rect.extent.width * g_ps.shot_rect.extent.height * 4)) {
+                 shot_ended(false, "no memory for its copy");
+                 g_ps.shot_want = false;
+@@ -3415,7 +3441,8 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
+         }
+     }
+     bool shot_early = false;    /* copied before the frame rate's counter and the overlay */
+-    rendering_op(cb, g_ps.view[g_ps.idx], iw, ih, tube_drawn ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR);
++    rendering_op(cb, g_ps.view[g_ps.idx], iw, full, tube_drawn ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR);
++    g_vp_y = top;
+     if (g_ps.have && !cover && !black) {
+         if (!tube_drawn) {
+             g_smp_near = p == P_BILINEAR && (upscale == HLE_UPSCALE_NEAREST || upscale == HLE_UPSCALE_INTEGER);
+@@ -3434,7 +3461,7 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
+             barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+-            rendering_op(cb, g_ps.view[g_ps.idx], iw, ih, VK_ATTACHMENT_LOAD_OP_LOAD);
++            rendering_op(cb, g_ps.view[g_ps.idx], iw, full, VK_ATTACHMENT_LOAD_OP_LOAD);
+             shot_early = true;
+         }
+         if (g_osd > 0 && g_ps.pipe[P_OSD]) {
+@@ -3467,8 +3494,9 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
+             log_path(p, fxaa_done, dw, dh, (uint32_t)(vw + 0.5f), (uint32_t)(vh + 0.5f));
+         }
+     }
++    g_vp_y = 0;
+     if (ov) {
+-        ov_draw(cb, f, iw, ih, scene_ok, &ov_vdone);
++        ov_draw(cb, f, iw, full, scene_ok, &ov_vdone);
+     }
+     T.vkCmdEndRendering(cb);
+     if (shot && !shot_early) {
+diff --git a/hw/xbox/hle/vk/swapchain.h b/hw/xbox/hle/vk/swapchain.h
+index 5df9e37d4e..ff2a59789f 100644
+--- a/hw/xbox/hle/vk/swapchain.h
++++ b/hw/xbox/hle/vk/swapchain.h
+@@ -125,6 +125,9 @@ void hle_present_set_shift(float dx, float dy);
+  * (-1 the window's left and top edges, 1 its right and bottom), the parts
+  * overscan or the crop hide past its place included. The window's thread. */
+ void hle_present_frame_rect(float r[4]);
++/* The picture below the window's first top rows (a title bar's), centred in
++ * the rest: hle_present_begin's *h is the rest's. The window's thread. */
++void hle_present_set_inset(uint32_t top);
+ 
+ /* The overlay: the front end's interface composited over the picture by the
+  * presenter itself (the in-game menu, the transitions, notices), so the

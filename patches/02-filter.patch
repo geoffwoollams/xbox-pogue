@@ -1,0 +1,61 @@
+diff --git a/native/dev/apu/vp/svf.h b/native/dev/apu/vp/svf.h
+new file mode 100644
+index 0000000000..4d8c01bda9
+--- /dev/null
++++ b/native/dev/apu/vp/svf.h
+@@ -0,0 +1,55 @@
++/*
++ * xbox-pogue: the voice processor's filter.
++ *
++ * A state variable filter as Hal Chamberlin's "Musical Applications of Microprocessors" (1980) describes it: two integrators
++ * in a loop, with the high, band and low outputs all there at once. Written for xbox-pogue from that description.
++ *
++ * The names are those the voice processor and its save states use.
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++#ifndef SVF_H
++#define SVF_H
++
++#include <math.h>
++
++/* Which output is wanted */
++enum { F_LP = 1, F_HP, F_BP, F_BR, F_AP };
++
++/* Plain numbers only: a save state holds it as it is */
++typedef struct {
++    float f, q;         /* how far the integrators go in a sample, and how much of the band output is taken off */
++    float h, b, l;      /* the outputs of the last sample */
++    int type;
++} sv_filter;
++
++/* To the nearest 16 steps of a 24-bit sample, halves up: all the console's filter keeps */
++static inline float svf_round(float value)
++{
++    const float steps = 8388608.0f / 16.0f;
++    return floorf(value * steps + 0.5f) * (1.0f / steps);
++}
++
++static inline void setup_svf(sv_filter *filter, float frequency, float damping, int output)
++{
++    filter->type = output;
++    filter->f = frequency;
++    filter->q = damping;
++}
++
++static inline float run_svf(sv_filter *filter, float sample)
++{
++    const float high = svf_round(sample - filter->l - filter->q * filter->b);
++    const float band = svf_round(filter->b + filter->f * high);
++    const float low = svf_round(filter->l + filter->f * band);
++    filter->h = high;
++    filter->b = band;
++    filter->l = low;
++    return filter->type == F_LP ? low
++         : filter->type == F_HP ? high
++         : filter->type == F_BP ? band
++         : filter->type == F_BR ? low + high
++                                : low - high;
++}
++
++#endif

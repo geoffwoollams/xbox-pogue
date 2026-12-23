@@ -1,0 +1,138 @@
+diff --git a/native/dev/apu/dsp/dsp_dma.c b/native/dev/apu/dsp/dsp_dma.c
+index 07cc01d96f..c6229bffed 100644
+--- a/native/dev/apu/dsp/dsp_dma.c
++++ b/native/dev/apu/dsp/dsp_dma.c
+@@ -135,7 +135,13 @@ static void dsp_dma_run(DSPDMAState *s)
+         return;
+     }
+ 
++    unsigned blocks = 0;
+     while (!(s->next_block & NODE_POINTER_EOL)) {
++        if (++blocks > 4096) {          /* xbox-pogue: a chain that leads back to itself */
++            s->next_block |= NODE_POINTER_EOL;
++            s->eol = true;
++            break;
++        }
+         uint32_t addr = s->next_block & NODE_POINTER_VAL;
+         uint32_t block_addr = 0;
+         int block_space = DSP_SPACE_X;
+diff --git a/native/dev/apu/dsp/gp_ep.c b/native/dev/apu/dsp/gp_ep.c
+index 116075e4df..be6e660fe0 100644
+--- a/native/dev/apu/dsp/gp_ep.c
++++ b/native/dev/apu/dsp/gp_ep.c
+@@ -282,6 +282,9 @@ static void ep_fifo_rw(void *opaque, uint8_t *ptr, unsigned int index,
+     }
+ 
+     /* DSP hangs if current >= end; but forces current >= base */
++    if (end <= base) {
++        return;                         /* xbox-pogue: not set up: nothing to divide by */
++    }
+     if (cur >= end) {
+         cur = cur % (end - base);
+     }
+@@ -785,6 +788,8 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
+                        "(at p:%04x): the voices' own mix from now on", d->gp.dsp->core.pc);
+                 mcpx_apu_update_dsp_preference(d);
+             }
++        } else if (d->gp.dsp->core.is_idle) {
++            g_gp_unfinished = 0;        /* xbox-pogue: 30 in a row, not 30 in all */
+         }
+         if (shadow) {
+             shadow_end(d);
+diff --git a/native/dev/apu/state.c b/native/dev/apu/state.c
+index 31ce98390d..fb752706f9 100644
+--- a/native/dev/apu/state.c
++++ b/native/dev/apu/state.c
+@@ -320,6 +320,13 @@ static void state_fit(MCPXAPUState *d)
+             sl->ssl_seg = 0;
+         }
+     }
++    /* xbox-pogue: as the registers take them */
++    for (unsigned i = 0; i < ARRAY_SIZE(d->vp.hrtf_submix); i++) {
++        d->vp.hrtf_submix[i] &= 0x1f;
++    }
++    for (unsigned i = 0; i < ARRAY_SIZE(d->vp.submix_headroom); i++) {
++        d->vp.submix_headroom[i] &= 7;
++    }
+ }
+ 
+ /* The frame thread is held off (d->lock) while the device's state is read
+diff --git a/native/dev/apu/vp/vp.c b/native/dev/apu/vp/vp.c
+index 8144073638..f87cb75396 100644
+--- a/native/dev/apu/vp/vp.c
++++ b/native/dev/apu/vp/vp.c
+@@ -1665,7 +1665,9 @@ static int voice_get_samples(MCPXAPUState *d, uint8_t *c, uint32_t v,
+         }
+     }
+ 
+-    if (cbo >= ebo) {
++    /* xbox-pogue: past the last sample, not at it: a block that ended there
++     * left it out (a loop of 33 samples played half a semitone sharp) */
++    if (cbo > ebo) {
+         if (stream) {
+             d->vp.ssl[v].ssl_seg += 1;
+             cbo = 0;
+@@ -1700,7 +1702,7 @@ static int voice_get_samples(MCPXAPUState *d, uint8_t *c, uint32_t v,
+ static void voice_fill_block(MCPXAPUState *d, uint8_t *c, uint16_t v,
+                              MCPXAPUVoiceFilter *vf)
+ {
+-    int sample_count = 0;
++    int sample_count = 0, empty = 0;
+     while (sample_count < NUM_SAMPLES_PER_FRAME) {
+         int active = voice_get_mask_nolock(d, c, v, NV_PAVS_VOICE_PAR_STATE,
+                                     NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+@@ -1710,8 +1712,8 @@ static void voice_fill_block(MCPXAPUState *d, uint8_t *c, uint16_t v,
+         int count = voice_get_samples(
+             d, c, v, (float(*)[2]) & vf->resample_buf[2 * sample_count],
+             NUM_SAMPLES_PER_FRAME - sample_count);
+-        if (count < 0) {
+-            break;
++        if (count < 0 || (count == 0 && ++empty > 3)) {
++            break;                      /* (a loop that starts past its end gives none for ever) */
+         }
+         sample_count += count;
+     }
+diff --git a/native/dev/ohci.c b/native/dev/ohci.c
+index 8bd4af5955..8a848963f9 100644
+--- a/native/dev/ohci.c
++++ b/native/dev/ohci.c
+@@ -948,6 +948,7 @@ void nc_dev_ohci_set_pads(unsigned mask)
+         } else {
+             o->port[i] = (o->port[i] & PORT_PPS) | PORT_CSC;
+             o->dev[i] = NULL;
++            nc_xid_unplugged(p);
+         }
+         changed |= 1u << p;
+     }
+diff --git a/native/dev/usb.h b/native/dev/usb.h
+index 37b5fe33b8..0643962d0f 100644
+--- a/native/dev/usb.h
++++ b/native/dev/usb.h
+@@ -103,6 +103,7 @@ NcUsbDev *nc_xid_gamepad_new(unsigned player);
+ /* the run ended (nc_dev_ohci_end): its pads freed, what the title left in
+  * them (rumble, lights, forces) as before the first run */
+ void nc_xid_end(void);
++void nc_xid_unplugged(unsigned player);
+ /* The kind of controller player 0-3's port shows the title, from its next
+  * enumeration (a change takes the port's replug: nc_dev_ohci_set_pads);
+  * true when it changed */
+diff --git a/native/dev/xid.c b/native/dev/xid.c
+index 0e9ce930bb..c8042be169 100644
+--- a/native/dev/xid.c
++++ b/native/dev/xid.c
+@@ -313,6 +313,15 @@ static void take_out(unsigned player, const uint8_t *r, int len)
+     take_rumble(player, r, len);
+ }
+ 
++/* xbox-pogue: a pad unplugged while it shook shook again plugged back in */
++void nc_xid_unplugged(unsigned player)
++{
++    pthread_mutex_lock(&g_lock);
++    g_rumble[player][0] = g_rumble[player][1] = 0;
++    g_rumble_end[player] = 0;
++    pthread_mutex_unlock(&g_lock);
++}
++
+ static void take_rumble(unsigned player, const uint8_t *r, int len)
+ {
+     if (len < 6) {

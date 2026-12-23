@@ -1,0 +1,19 @@
+diff --git a/native/core/mmio.c b/native/core/mmio.c
+index 4e8e967b46..323f10d5a2 100644
+--- a/native/core/mmio.c
++++ b/native/core/mmio.c
+@@ -920,14 +920,6 @@ bool nc_mmio_fault(const NcVm *vm, const siginfo_t *info, void *ucontext)
+ 
+     g_total++;
+     count(first, a.write, v);
+-    if (g_logged < LOG_FIRST) {
+-        g_logged++;
+-        char line[160];
+-        int n = snprintf(line, sizeof(line), "xbased-native-mmio: %s %s+%06x %s %0*llx (%u)\n", dev->name,
+-                         a.write ? "w" : "r", first - dev->base, a.write ? "<-" : "->",
+-                         (int)(2 * (a.bytes > 8 ? 8 : a.bytes)), (unsigned long long)v, a.bytes);
+-        nc_dump_line(2, line, (size_t)n);
+-    }
+     return true;
+ }
+ 

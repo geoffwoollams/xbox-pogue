@@ -1,0 +1,93 @@
+# Whose source is in upstream/, which is built from as it is, with patches/ over a copy of xbased's: a name, where from, and
+# the commit. Under each is what isn't included, in .gitignore's way of writing. .git* isn't in any of them, as those files
+# would steer this repository's git.
+# scripts/update-source.sh writes the folder from this file, and the commits here.
+xbased https://github.com/crazyriddler/xbased.git 9109accc8101d41b6893d78ccb6a94749cc2f4d6
+    # patches and cheats
+    /cheats/
+    /mods/widescreen.dat
+    /mods/patches.txt
+    /mods/removed.txt
+    *.jmp
+    *.JMP
+    *.ips
+    *.IPS
+    /mods/4541005E.2/60fps/
+    /mods/5553005E.2/60fps/
+    # pictures of games
+    /docs/
+    # not built: the filter (patches/ adds another), shader presets, its own interface, the arcade board, the internet, other systems
+    /native/dev/apu/vp/svf.h
+    /shaders/
+    /android/
+    /tests/
+    /tools/
+    /native/app/mac/
+    /native/app/uwp/
+    /native/app/win/
+    /native/app/ui/*
+    !/native/app/ui/config.h
+    /native/arcade/*.c
+    /native/net/kai.c
+    /native/net/nat.c
+    /native/net/slirp/
+    /native/compat/android/
+    /native/third_party/*
+    !/native/third_party/stb/
+deps/SDL3 https://github.com/libsdl-org/SDL.git 4efb4a0d95e8187a77f2574d197e6843e483c5bf
+    /*.md
+    !/README.md
+    !/CREDITS.md
+    /VisualC/
+    /VisualC-GDK/
+    /Xcode/
+    /android-project/
+    /docs/
+    /examples/
+    /test/
+    /src/hidapi/documentation/
+    /src/hidapi/testgui/
+deps/zydis https://github.com/zyantific/zydis.git a2278f1d254e492f6a6b39f6cb5d1f5d515659dc
+    /assets/
+    /examples/
+    /man/
+    /msvc/
+    /tests/
+    /tools/
+deps/zydis/dependencies/zycore https://github.com/zyantific/zycore-c.git 0b2432ced0884fd152b471d97ecf0258ff4d859f
+    /examples/
+    /tests/
+deps/xxhash https://github.com/Cyan4973/xxHash.git e626a72bc2321cd320e953a0ccf1584cad60f363
+    /cli/
+    /doc/
+    /fuzz/
+    /tests/
+deps/volk https://github.com/zeux/volk.git 0b17a763ba5643e32da1b2152f8140461b3b7345
+deps/glslang https://github.com/KhronosGroup/glslang.git b5782e52ee2f7b3e40bb9c80d15b47016e008bc9
+    /Test/
+    /gtests/
+    /kokoro/
+    /ndk_test/
+deps/spirv_reflect https://github.com/KhronosGroup/SPIRV-Reflect.git ef913b3ab3da1becca3cf46b15a10667c67bebe5
+    /examples/
+    /tests/
+deps/Vulkan-Headers https://github.com/KhronosGroup/Vulkan-Headers.git 9a0f3099c8a9607a7c0f3127d8abfdc19a93e8c5
+    /registry/
+    /tests/
+deps/root/subprojects/nv2a_vsh_cpu https://github.com/xemu-project/nv2a_vsh_cpu.git 1115255708c10c4841b65dcd2223262e7a316598
+    /test/
+deps/libchdr https://github.com/rtissera/libchdr.git 47d794151b2b64f6aba60304e6480f4f5a2bc24b
+    /contrib/
+    /docs/
+    /tests/
+# From the folder beside this one
+pogue-overlay ../pogue-overlay 1c465783af56e2e23c8e93e4ae23b7b7456121f4
+    # not built
+    /demo/
+    /docker/
+    /docs/
+    /examples/
+    /scripts/
+    /tests/
+# The crates pogue-overlay's core/Cargo.lock names, as cargo vendor writes them. Each has its licence with it
+crates https://crates.io pogue-overlay/core/Cargo.lock
