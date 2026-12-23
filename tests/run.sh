@@ -247,6 +247,50 @@ log unlinked "lan: UDP port 3075"; log link-off "network off"
 grep -q "UDP port" "$work/starts/data/log.txt" && bad "a game that says nothing opened a port" || ok
 part 5; } > "$work/5.log" 2>&1 &
 
+# Consoles on worse networks: one on more networks than it has addresses to remember, one with none, two that were given the same
+# identity, one that is sent what isn't for it, and two with a slow cable between them that loses some of what it carries
+{ passed=0 failed=0
+export work program; export -f play is ok bad
+short() { play "$1" "$work/discs/links.iso" 0 <<< "${2:-300} shot @1.png
++60 quit"; }
+cable() { # COMMANDS here, then with $other as the other computer
+    unshare --map-current-user --keep-caps -mn bash -c '
+    ip link set lo up; export NETWORK=same
+    unshare -n sleep 85 & other=$!; sleep 1
+    ip link add here type veth peer name there netns $other; ip addr add 10.9.0.1/24 dev here; ip link set here up
+    nsenter -t $other -n bash -c "ip link set lo up; ip addr add 10.9.0.2/24 dev there; ip link set there up"
+    there() { nsenter -t $other -n bash -c "$*"; }
+    '"$1"'; kill $other'
+}
+mac() { sed -n 's/.*lan: this console is //p' "$work/$1/data/log.txt"; }
+export -f short
+unshare --map-current-user --keep-caps -mn bash -c 'ip link set lo up; export NETWORK=same
+    for i in {1..12}; do ip link add n$i type veth peer name p$i; ip addr add 10.20.$i.1/24 dev n$i; ip link set n$i up; ip link set p$i up; done
+    short networks' &
+short no-network &
+for each in twin-1 twin-2; do mkdir -p "$work/$each/data/hdd"; done
+{ short twin-0; for each in 1 2; do cp "$work/twin-0/data/hdd/eeprom.bin" "$work/twin-$each/data/hdd/"; done
+  cable 'short twin-1 & there short twin-2; wait %2'
+  first=$(mac twin-0) one=$(mac twin-1) two=$(mac twin-2)
+  cable 'short twin-1 & there short twin-2; wait %2'; echo "$first $one $two $(mac twin-1) $(mac twin-2)" > "$work/twins"; } &
+cable 'ip route add 10.77.0.0/24 via 10.9.0.2; there ip addr add 10.77.0.9/32 dev lo
+    there "python3 -I tests/stranger.py 10.77.0.9 60 > $work/stranger" & short told 700; wait %2' &
+cable 'tc qdisc add dev here root netem delay 20ms 5ms loss 5%; there tc qdisc add dev there root netem delay 20ms 5ms loss 5%
+    short slow-1 700 & there short slow-2 700; wait %2' &
+wait
+log networks "10.20.12.255"
+grep -q "has this one's MAC" "$work/networks/data/log.txt" && bad "a console on many networks took itself for another" || ok
+log no-network "UDP port"; grep -q "broadcasts to\|send:" "$work/no-network/data/log.txt" && bad "a console on no network sent something" || ok
+read -r first one two later1 later2 < "$work/twins"
+[ -n "$first" ] && [ "$one" = "$first" ] && [ "$two" = "$first" ] && [ -n "$later1" ] && [ "$later1" != "$later2" ] && ok || bad "consoles with one identity: $(cat "$work/twins")"
+is "a stranger" "$(cat "$work/stranger")" "told 10.9.0.1"
+for each in told:red slow-1:blue slow-2:blue; do
+    read -r red _ blue <<< "$(colour "$work/${each%:*}/1.png")"
+    is="no picture"; [ "${red:-0}" -gt 240 ] && is=red; [ "${blue:-0}" -gt 240 ] && is=blue
+    is "${each%:*}" "$is" "${each#*:}"
+done
+part 7; } > "$work/7.log" 2>&1 &
+
 # The program ends at once whatever the graphics driver is still doing, and what it kept is whole
 { passed=0 failed=0
 quick() { # but for what a busy disk takes to have the game's files
@@ -286,7 +330,7 @@ wait
 
 after=$(cd "$work/discs" && find . | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum)
 is "nothing written beside the discs" "$after" "$before"
-for n in 1 2 3 4 5 6; do
+for n in 1 2 3 4 5 6 7; do
     cat "$work/$n.log"
     read -r p f < "$work/$n.count" || f=1
     passed=$((passed + p)) failed=$((failed + f))

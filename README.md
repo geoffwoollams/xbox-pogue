@@ -55,7 +55,8 @@ Patches by xbased's authors for 14 games come with it, most of them for 60 or 12
 
 Games that could link consoles (System Link) find other computers on the same network by themselves: start the game on each,
 and choose System Link in its menu. The game goes on while the menu is open in a match, as the others don't wait. A firewall
-has to let UDP port 3075 in. `--set system_link=off` turns it off.
+has to let UDP port 3075 in. Several copies on one computer find each other too, each with a data folder of its own; they use
+the ports after it, up to 3082. `--set system_link=off` turns it off.
 
 ## Keyboard
 
