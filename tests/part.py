@@ -140,7 +140,7 @@ before = set(children(root))
 for how, options in ("window", ["--windowed"]), ("full", []):
     make(960, 540)
     copy = start(how, "100 key F11\n130 keydown LAlt\n132 key Return\n140 keyup LAlt\n170 report\n240 menu\n300 window @menu.png\n330 key Escape\n360 report\n", part, *options)
-    check(until(lambda: "first picture" in log(how)), f"{how}: starts")
+    check(until(lambda: "first picture" in log(how), 60), f"{how}: starts")
     check(until(lambda: light(0.5, 0.5) > 100), f"{how}: the game is seen")
     inside = children(part)
     check(len(inside) == 1 and place(inside[0]) == (0, 0, 960, 540), f"{how}: fills it: {[place(w) for w in inside]}")

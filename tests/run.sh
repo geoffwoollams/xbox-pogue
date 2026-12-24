@@ -166,10 +166,17 @@ part 2; } > "$work/2.log" 2>&1 &
 { passed=0 failed=0
 play crashes "$work/discs/crashes.iso" 139 <<< "2000 quit"; code crashes crashed; says crashes "the game crashed"
 # (each shader still being made starts the wait again, and a slow driver may take long over them)
+# (and the state is asked for again when drawing was too slow for one to be made just then)
+mkdir -p "$work/stuck/data"; : > "$work/stuck/data/log.txt"
+{ asked=1
+until grep -q "^state 1: saved" "$work/stuck/data/log.txt"; do
+    [ "$(grep -cE "^(error )?state 1: " "$work/stuck/data/log.txt")" -lt $asked ] || { echo "save 1" >> "$work/stuck/script"; asked=$((asked + 1)); }
+    sleep 0.5
+done
+printf '+30 stick\n+5 load 1\n' >> "$work/stuck/script"; } &
 LIMIT=600 play stuck "$game" 1 <<< "1 patience 5
-60 save 1
-90 stick
-95 load 1"
+60 save 1"
+kill $! 2> /dev/null; wait $! 2> /dev/null
 code stuck not-responding; says stuck "the game stopped responding"
 AUDIO=nonsense play silent "$game" 0 <<< "120 quit"
 play no-pads "$game" 0 <<< "pads 0
