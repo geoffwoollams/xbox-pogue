@@ -29,13 +29,13 @@ glslang deps/glslang/LICENSE.txt
 libchdr deps/libchdr/LICENSE.txt xbased/licenses/LZMA-SDK.license.txt xbased/licenses/zstd.license.txt
 pogue-overlay pogue-overlay/NOTICE pogue-overlay/COPYING.LIB pogue-overlay/THIRD-PARTY.md
 root deps/root/subprojects/nv2a_vsh_cpu/LICENSE
-SDL3 deps/SDL3/LICENSE.txt
 spirv_reflect deps/spirv_reflect/LICENSE
 volk deps/volk/LICENSE.md
 Vulkan-Headers deps/Vulkan-Headers/LICENSE.md deps/Vulkan-Headers/LICENSES/MIT.txt deps/Vulkan-Headers/LICENSES/Apache-2.0.txt
 xxhash deps/xxhash/LICENSE
 zydis deps/zydis/LICENSE deps/zydis/dependencies/zycore/LICENSE
 LIST
+scripts/sdl-licences.sh upstream/deps/SDL3
 # (one container for both of what is asked of it)
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
@@ -44,7 +44,7 @@ docker run --rm --init --network none -u "$(id -u):$(id -g)" -v "$PWD:$PWD:ro" -
 show "libstdc++: copyright" < "$work/libstdc++"
 
 # everything that went into the build is either listed above or known not to need it
-known=' xbased pogue-overlay '
+known=' xbased pogue-overlay SDL3 '
 used=$(grep -oP "$PWD/(build|upstream)/(deps/)?\K[^/ ]+(?=/)" "$work/deps" | grep -vxE "release(-aarch64)?" | sort -u)
 [ -n "$used" ] || { echo "no build to check against" >&2; exit 1; }
 for d in $used; do
