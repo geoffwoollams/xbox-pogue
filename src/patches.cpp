@@ -60,6 +60,9 @@ std::string Kind(const std::string& name)
   return "other";
 }
 
+// Repairs that every run has, in mods/ beside the program under this name: not in the list, as there is nothing to choose
+constexpr const char* kRepairs = "system-link";
+
 std::vector<fs::path> Files(const fs::path& folder)
 {
   std::vector<fs::path> out;
@@ -168,7 +171,7 @@ std::vector<Patch> Find(const Game& game)
       char why[256] = "";
       if (is_folder)
       {
-        if (!any_game && id[0] != '.' && seen.insert(Lower(id)).second) AddMod(path, &out);
+        if (!any_game && id[0] != '.' && id != kRepairs && seen.insert(Lower(id)).second) AddMod(path, &out);
         continue;
       }
       const bool jmp = nc_jmp_name(path.c_str()), ips = !any_game && end == ".ips";
@@ -250,6 +253,13 @@ int PrintPatches(const std::string& path)
 
 bool ChoosePatches(const Game& game, const std::vector<std::string>& names, ChosenPatches* chosen, std::string* wrong)
 {
+  char title[16];
+  std::snprintf(title, sizeof title, "%08X", game.title_id);
+  std::error_code none;
+  const std::vector<fs::path> shipped = Files(ShippedFolder() / "mods"); // folders TITLE and TITLE.VERSION
+  if (std::any_of(shipped.begin(), shipped.end(), [&](const fs::path& folder) {
+        return folder.filename().string().starts_with(title) && fs::is_directory(folder / kRepairs, none); }))
+    chosen->patches.push_back(std::string("mod=") + kRepairs);
   if (names.empty()) return true;
   const std::vector<Patch> all = Find(game);
   std::map<std::string, std::string> files; // each cheat file's cheats, 1 for on

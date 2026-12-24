@@ -43,3 +43,5 @@ for mod in build/xbased/mods/*/*/mod.txt; do
     grep -qE '^author: (xbased|crazyriddler .*xbased port)$' "$mod" || continue
     to=dist/${mod#build/xbased/}; mkdir -p "$(dirname "$to")"; cp "$mod" "$to"
 done
+# and ours
+cp -r mods dist/

@@ -188,6 +188,21 @@ blue() { # NAME PATCH
     [ -z "$2" ] && { [ "${red:-0}" -gt 240 ] && [ "${blue:-99}" -lt 20 ] && ok || bad "$1: $red $blue isn't red"; }
 }
 blue patch-mod Blue; blue patch-jmp "Widescreen (Someone)"; blue patch-ips Offset; blue patch-code "Always blue"; blue patch-off ""
+# a repair in the folder beside the program is on without being chosen, and isn't in the list
+repaired=$work/repaired; mkdir -p "$repaired"; cp "$program" "$repaired/xbox-pogue"
+for folder in "$work"/patches/mods/*/"blue 60fps"; do
+    mkdir -p "$repaired/mods/$(basename "$(dirname "$folder")")"
+    cp -r "$folder" "$repaired/mods/$(basename "$(dirname "$folder")")/system-link"
+done
+is "repairs aren't listed" "$(program=$repaired/xbox-pogue patches "$work/none" "$game" d)" "[]"
+mkdir -p "$work/repair"; program=$repaired/xbox-pogue play repair "$game" 0 <<< "60 save 1
+200 shot @1.png
+400 quit"
+read -r red _ blue <<< "$(colour "$work/repair/1.png")"
+[ "${red:-99}" -lt 20 ] && [ "${blue:-0}" -gt 240 ] && ok || bad "repair: $red $blue isn't blue"
+grep -q system-link "$work/repair/data/log.txt" && ok || bad "the repair isn't in the log"
+grep -q system-link "$work/patch-off/data/log.txt" && bad "a game without a repair has one in its log" || ok
+[ -f "$(dirname "$program")/mods/4D530004/system-link/mod.txt" ] && ok || bad "no repair beside the program"
 mkdir -p "$work/patch-gone/data"; cp -r "$work/patch-mod/data/states" "$work/patch-gone/data/"; blue patch-gone "" --state
 part 3; } > "$work/3.log" 2>&1 &
 

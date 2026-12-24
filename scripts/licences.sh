@@ -19,7 +19,7 @@ filter in vp/svf.h (xbox-pogue has one of its own), the shaders in shaders/, lib
 is only for Windows or Android.
 
 The small x86 routines that cheat files call (native/core/xcheat_toys.h) are XBMC4Xbox's, GPL 2.0 or later: Team XBMC, and
-Team Xored, who gave it the loader. The patches in mods/ are by xbased's authors, under its licence."
+Team Xored, who gave it the loader. The patches in mods/ are by xbased's authors, under its licence, except mods/4D530004/system-link, which is xbox-pogue's."
 show "xbased: LICENSE" < upstream/xbased/LICENSE
 while read -r name files; do
     for f in $files; do show "$name: ${f##*/}" < "upstream/$f"; done

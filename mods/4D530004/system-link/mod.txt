@@ -1,0 +1,12 @@
+name: System Link
+description: A System Link game goes on when one of the consoles is gone.
+author: xbox-pogue
+
+# The host sends every console 30 updates a second, 49 bytes and 24 more for
+# each player, and stops when one of them is 128 updates behind (0xFA98D). It
+# takes that console out of the game 2 seconds later (0x9D480). Each console's
+# send buffer has room for 16 KB (0x121E2B): with four players it is full after
+# about 117 updates, and the host tries the same send for ever (0x17CC31), so
+# the game ends for everybody. 64 KB hold 128 updates for 16 players (55 KB).
+[default.xbe]
+0x00121E2C: 00 40 00 00 -> 00 00 01 00
