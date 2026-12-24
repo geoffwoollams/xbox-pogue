@@ -118,7 +118,7 @@ bool Read()
   if (!s_file) return false;
   s_active = true;
   for (std::string line; std::getline(s_file, line);) ReadLine(line);
-  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+  if (s_count) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
   return true;
 }
 

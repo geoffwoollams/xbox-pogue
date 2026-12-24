@@ -10,12 +10,19 @@ namespace pogue {
 
 // --player's DEVICE=N. Returns whether it makes sense
 bool AddPlayer(const std::string& value);
+// --only-players: other devices than --player's are ignored, and those are heard though the window isn't in front
+void OnlyPlayers();
 int PrintControllers();
 
 namespace input {
 
+// Before SDL looks for controllers
+void Prepare();
 void Open(bool rumble);
 void Close();
+
+// Whether it isn't from a device this copy ignores. For a controller that was just plugged in, ask after Event()
+bool IsForUs(const SDL_Event& event);
 
 void Event(const SDL_Event& event);
 // The menu has the input: nothing is held, and nothing shakes

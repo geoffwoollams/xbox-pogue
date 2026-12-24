@@ -24,6 +24,7 @@ static constexpr char USAGE[] =
   "  xbox-pogue launch PATH [OPTION...]      runs a game until it is closed\n"
   "      --title NAME         the window's title\n"
   "      --player DEVICE=N    gives a controller's id, or keyboard, to player N; the rest are player 1's\n"
+  "      --only-players       the rest are nobody's: this copy ignores them, the keyboard and mouse included\n"
   "      --patch NAME         turns a patch or cheat on; once for each\n"
   "      --state N            goes on from the saved state N\n"
   "      --windowed           starts in a window rather than full screen\n"
@@ -49,6 +50,11 @@ static int Main(int argc, char** argv)
     if (arg == "--windowed")
     {
       launch.windowed = true;
+      continue;
+    }
+    if (command == "launch" && arg == "--only-players")
+    {
+      OnlyPlayers();
       continue;
     }
     if (arg.compare(0, 2, "--") != 0)

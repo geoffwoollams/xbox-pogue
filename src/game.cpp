@@ -95,6 +95,13 @@ struct Runner
 };
 Runner r;
 
+// The X11 window of another program's that ours is to be in, or null
+const char* Parent()
+{
+  const char* parent = std::getenv("POGUE_WINDOW_PARENT");
+  return parent && *parent ? parent : nullptr;
+}
+
 void Crashed(int number, siginfo_t* info, void* context)
 {
   char log[160];
@@ -324,6 +331,10 @@ void DoActions()
 
 void DoEvent(const SDL_Event& event)
 {
+  // Controllers come and go whether or not the menu is open
+  const bool device = event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED;
+  if (device) input::Event(event);
+  if (!input::IsForUs(event)) return;
   if (event.type == SDL_EVENT_MOUSE_MOTION)
   {
     r.mouse_at = SDL_GetTicks();
@@ -333,12 +344,9 @@ void DoEvent(const SDL_Event& event)
   if (event.type == SDL_EVENT_KEY_DOWN && (event.key.scancode == SDL_SCANCODE_F11 ||
                                            (event.key.scancode == SDL_SCANCODE_RETURN && event.key.mod & SDL_KMOD_ALT)))
   {
-    if (!event.key.repeat) SDL_SetWindowFullscreen(r.window, !(SDL_GetWindowFlags(r.window) & SDL_WINDOW_FULLSCREEN));
+    if (!event.key.repeat && !Parent()) SDL_SetWindowFullscreen(r.window, !(SDL_GetWindowFlags(r.window) & SDL_WINDOW_FULLSCREEN));
     return;
   }
-  // Controllers come and go whether or not the menu is open
-  const bool device = event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED;
-  if (device) input::Event(event);
   if (pogue_overlay_sdl3_event(r.helper, &event)) return;
   if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) r.running = false;
   if (!device) input::Event(event);
@@ -689,6 +697,18 @@ void DoScript(const std::vector<std::string>& words)
   else if (what == "menu") pogue_overlay_open(r.overlay);
   else if (what == "crash") std::abort();
   else if (what == "term") raise(SIGTERM);
+  else if (what == "held")
+  {
+    for (int player = 0; player < 4; ++player)
+    {
+      const Pad pad = input::State(player);
+      unsigned analogues = 0;
+      for (int i = 0; i < PAD_ANALOGUES; ++i) analogues |= unsigned(pad.analogue[i] != 0) << i;
+      if (pad.buttons | analogues) Log("held %s: player %d, %#x %#x", value.c_str(), player + 1, pad.buttons, analogues);
+    }
+    Log("held %s: menu %s", value.c_str(), pogue_overlay_has_input(r.overlay) ? "open" : "closed");
+  }
+  else if (what == "shake") input::Rumble(number - 1, 0x8000, 0x4000);
   else if (what == "report")
   {
     long pages = 0, resident = 0;
@@ -754,6 +774,7 @@ void MakeOverlay(const Launch& launch)
   pogue_overlay_settings_init(&settings);
   if (!launch.title.empty() || !settings.title) settings.title = r.name.c_str();
   else r.name = settings.title;
+  if (Parent()) settings.bar = false;
   settings.log = [](void*, const char* line) { Log("menu: %s", line); };
   r.overlay = pogue_overlay_new(&settings);
 }
@@ -782,18 +803,79 @@ void WindowSize(int* width, int* height)
   if (most < *height) *height = std::max(most, 240), *width = *height * 4 / 3;
 }
 
+// What Xlib says of an error; by itself it would end the program at the first
+struct WindowError
+{
+  int type;
+  void* display;
+  unsigned long id, serial;
+  unsigned char code, request, minor;
+};
+std::atomic<unsigned long> s_inside_as; // our window's number, in another program's
+std::atomic<bool> s_not_put_in;
+
+int WindowFailed(void*, WindowError* error)
+{
+  constexpr int BAD_WINDOW = 3, BAD_DRAWABLE = 9;
+  const unsigned long ours = s_inside_as;
+  if (!ours) s_not_put_in = true;
+  // The other program is gone, and our window with it: the game ends as if it was told to
+  else if (error->id == ours && (error->code == BAD_WINDOW || error->code == BAD_DRAWABLE)) s_told_to_end = 1;
+  return 0;
+}
+
+// Puts our window into it before it is ever seen. That program decides from then on where it is and how large
+bool EnterParent()
+{
+  using Id = unsigned long;
+  char* end = nullptr;
+  const Id parent = std::strtoul(Parent(), &end, 10);
+  if (!parent || *end) return SDL_SetError("POGUE_WINDOW_PARENT isn't a window's number: %s", Parent());
+  const SDL_PropertiesID all = SDL_GetWindowProperties(r.window);
+  void* display = SDL_GetPointerProperty(all, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+  const Id window = Id(SDL_GetNumberProperty(all, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
+  if (!display) return SDL_SetError("POGUE_WINDOW_PARENT is for X11 only");
+  SDL_SharedObject* library = SDL_LoadObject("libX11.so.6"); // (SDL has it open too)
+  const auto find = [&](const char* name) { return library ? SDL_LoadFunction(library, name) : nullptr; };
+  using Handler = int (*)(void*, WindowError*);
+  const auto handle = reinterpret_cast<Handler (*)(Handler)>(find("XSetErrorHandler"));
+  const auto measure = reinterpret_cast<int (*)(void*, Id, Id*, int*, int*, unsigned*, unsigned*, unsigned*, unsigned*)>(find("XGetGeometry"));
+  const auto move = reinterpret_cast<int (*)(void*, Id, Id, int, int)>(find("XReparentWindow"));
+  const auto sync = reinterpret_cast<int (*)(void*, int)>(find("XSync"));
+  if (!handle || !measure || !move || !sync) return SDL_SetError("libX11.so.6 can't be used");
+  sync(display, 0);
+  handle(WindowFailed);
+  Id root;
+  int x, y;
+  unsigned width, height, border, depth;
+  if (!measure(display, parent, &root, &x, &y, &width, &height, &border, &depth)) s_not_put_in = true;
+  else move(display, window, parent, 0, 0);
+  sync(display, 0);
+  if (s_not_put_in) return SDL_SetError("there is no window %lu to be in", parent);
+  s_inside_as = window;
+  // Its size, which the resolution goes by, is only known once it is there
+  SDL_ShowWindow(r.window);
+  SDL_SyncWindow(r.window);
+  SDL_GetWindowSizeInPixels(r.window, &x, &y);
+  Log("window: in %lu, %dx%d", parent, x, y);
+  return true;
+}
+
 bool MakeWindow(bool windowed)
 {
+  const bool inside = Parent();
   int width, height;
   WindowSize(&width, &height);
   SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN |
                           pogue_overlay_sdl3_window_flags(r.overlay);
-  if (!windowed) flags |= SDL_WINDOW_FULLSCREEN;
+  if (inside) flags |= SDL_WINDOW_BORDERLESS;
+  else if (!windowed) flags |= SDL_WINDOW_FULLSCREEN;
   r.window = SDL_CreateWindow(r.name.c_str(), width, height, flags);
   if (!r.window) return false;
-  SDL_SetWindowMinimumSize(r.window, 320, 240);
+  if (inside && !EnterParent()) return false;
+  if (!inside) SDL_SetWindowMinimumSize(r.window, 320, 240);
   r.helper = pogue_overlay_sdl3_attach(r.overlay, r.window);
-  if (windowed) pogue_overlay_sdl3_set_picture_size(r.helper, width, height);
+  if (windowed && !inside) pogue_overlay_sdl3_set_picture_size(r.helper, width, height);
   SetIcon();
   return true;
 }
@@ -855,13 +937,12 @@ int Play(const Launch& launch)
   HandleSignals();
   // The last line on stderr is for whoever started the program
   SDL_SetLogOutputFunction([](void*, int, SDL_LogPriority, const char* text) { Log("sdl: %s", text); }, nullptr);
-  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-  SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS3, "1");
+  input::Prepare();
   SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
   // It only draws borders, and the window has its own bar. If the desktop goes away it can loop for ever
   SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR, "0");
   SDL_SetAppMetadata(r.name.c_str(), nullptr, "pogue");
-  if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) return Fail("no-window", std::string("no window could be opened: ") + SDL_GetError());
+  if (!SDL_Init(SDL_INIT_VIDEO)) return Fail("no-window", std::string("no window could be opened: ") + SDL_GetError());
   MakeOverlay(launch);
   if (!SDL_Vulkan_LoadLibrary(nullptr)) return Fail("no-graphics", "the graphics card or the sound could not be used");
   if (!MakeWindow(launch.windowed)) return Fail("no-window", std::string("no window could be opened: ") + SDL_GetError());
@@ -874,7 +955,9 @@ int Play(const Launch& launch)
     End(1);
   }
   const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(r.window));
-  const int scale = ResolutionScale(run_graphics_memory(), mode ? int(float(mode->h) * mode->pixel_density) : 1080);
+  int lines = mode ? int(float(mode->h) * mode->pixel_density) : 1080;
+  if (Parent()) SDL_GetWindowSizeInPixels(r.window, nullptr, &lines);
+  const int scale = ResolutionScale(run_graphics_memory(), lines);
   Log("graphics: %s, %d MiB of its own, %d times the resolution", run_graphics_name(), run_graphics_memory(), scale);
   r.patch_folder = PatchFolder().string() + "/", r.shipped = ShippedFolder().string() + "/";
   for (const std::string& patch : r.patches.patches) Log("patch: %s", patch.c_str());
@@ -886,10 +969,12 @@ int Play(const Launch& launch)
   for (int slot = 0; slot < STATE_SLOTS; ++slot) ShowSlot(slot);
   pogue_overlay_set_volume(r.overlay, StoredVolume());
   pogue_overlay_set_screenshot(r.overlay, true);
+  // (after the menu, which opens every controller that is there when it starts)
+  if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) Log("error the controllers can't be read: %s", SDL_GetError());
   script::Start(r.window);
   input::Open(On("rumble"));
   run_set_players(r.players = input::Players());
-  SDL_ShowWindow(r.window);
+  if (!Parent()) SDL_ShowWindow(r.window);
   r.mouse_at = SDL_GetTicks();
 
   const std::string state = launch.state ? StateFile(launch.state - 1).string() : "";

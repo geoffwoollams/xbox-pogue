@@ -26,6 +26,7 @@ xbox-pogue controllers                  # the controllers plugged in (JSON)
 xbox-pogue launch PATH                  # shows the game, returns when it ends
     --title NAME         the window's title
     --player DEVICE=N    gives a controller's id, or keyboard, to player N, 1 to 4; the rest are player 1's
+    --only-players       the rest are nobody's: this copy ignores them, the keyboard and mouse included
     --patch NAME         turns a patch or cheat on; once for each
     --state N            starts from saved state N, 1 to 10
     --windowed           starts in a window rather than full screen

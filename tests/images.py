@@ -30,7 +30,7 @@ def code(kind):
     show += b"\x25\xff\xff\xff\x0f\x50"                     # and eax, 0x0FFFFFFF; push eax
     show += push(2560) + push(0x1E) + push(0x88070701) + push(0) + push(0xFD000000) + call(1)
     show += b"\x31\xdb"                                     # xor ebx, ebx
-    loop = b"\x89\xd8\xc1\xe0\x06\x25\x00\xff\x00\x00"      # mov eax, ebx; shl eax, 6; and eax, 0xFF00
+    loop = b"\x89\xd8\xc1\xe0\x04\x25\x00\xff\x00\x00"      # mov eax, ebx; shl eax, 4; and eax, 0xFF00: starts again after 68 s
     loop += b"\x0d\x00\x00\xff\x00"                         # or eax, 0xFF0000
     loop += b"\x57\xb9" + struct.pack("<I", 640 * 480)      # push edi; mov ecx, the pixels
     loop += b"\xfc\xf3\xab\x5f\x43" + delay                 # cld; rep stosd; pop edi; inc ebx

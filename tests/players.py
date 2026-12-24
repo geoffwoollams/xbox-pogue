@@ -1,0 +1,248 @@
+"""Several copies side by side, one player each (--only-players): players.py PROGRAM GAME FOLDER PADS-LIBRARY
+To be run by hidden-desktop.sh x11, where the newest window is in front. The controllers are made up (pads.c) and nothing else sees them."""
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+program, game, work, library = sys.argv[1:]
+passed = failed = 0
+KEY, ABS, FF = 1, 3, 0x15
+SOUTH, EAST, SELECT = 0x130, 0x131, 0x13A
+A, B = "0x1", "0x2"  # as `held` has the console's
+
+
+def check(good, what):
+    global passed, failed
+    if good:
+        passed += 1
+    else:
+        failed += 1
+        print("FAILED: players:", what, flush=True)
+
+
+def until(true, seconds=30):
+    end = time.time() + seconds
+    while not true():
+        if time.time() > end: return False
+        time.sleep(0.05)
+    return True
+
+
+class Pad:
+    def __init__(self, number, port, serial=""):
+        self.plug(number, port, serial)
+
+    def plug(self, number, port, serial=""):
+        self.node, self.open, self.shaken = f"event{number}", [], 0
+        place = f"{work}/sys/usb1/{port}/{port}:1.0/input/input{number}"
+        os.makedirs(place)
+        self.place = place
+        for name, text in ("uniq", serial), ("phys", f"usb-{port}/input0"):
+            with open(f"{place}/{name}", "w") as file: file.write(text + "\n")
+        os.makedirs(f"/sys/class/input/{self.node}")
+        os.symlink(place, f"/sys/class/input/{self.node}/device")
+        self.door = socket.socket(socket.AF_UNIX)
+        self.door.bind(f"/dev/input/{self.node}")
+        self.door.listen(50)
+        threading.Thread(target=self.serve, args=(self.door,), daemon=True).start()
+        os.chmod(f"/dev/input/{self.node}", 0o600)  # programs look again when a node's rights change, as udev does
+
+    def unplug(self):
+        os.unlink(f"/dev/input/{self.node}")
+        os.unlink(f"/sys/class/input/{self.node}/device")
+        os.rmdir(f"/sys/class/input/{self.node}")
+        self.door.shutdown(socket.SHUT_RDWR)
+        for each in list(self.open): each.shutdown(socket.SHUT_RDWR)
+        shutil.rmtree(self.place)
+
+    def serve(self, door):
+        while True:
+            try: caller, _ = door.accept()
+            except OSError: return
+            self.open.append(caller)
+            threading.Thread(target=self.hear, args=(caller,), daemon=True).start()
+
+    def hear(self, caller):
+        while data := caller.recv(24):
+            if len(data) == 24 and struct.unpack("qqHHi", data)[2] == FF: self.shaken += 1
+        self.open.remove(caller)
+        caller.close()
+
+    def button(self, code, down):
+        data = struct.pack("qqHHi", 0, 0, KEY, code, down) + struct.pack("qqHHi", 0, 0, 0, 0, 0)
+        for each in list(self.open): each.sendall(data)
+
+
+class Copy:
+    def __init__(self, name, *options):
+        self.name, folder = name, f"{work}/{name}"
+        os.makedirs(folder)
+        self.script, self.log, self.asked = f"{folder}/script", f"{folder}/data/log.txt", 0
+        with open(self.script, "w") as file: file.write("pads 0\n")
+        env = dict(os.environ, HOME=folder, XBOX_POGUE_DATA=f"{folder}/data", XBOX_POGUE_SCRIPT=self.script, SDL_AUDIO_DRIVER="dummy",
+                   XDG_CACHE_HOME=f"{work}/cache", XDG_CONFIG_HOME=folder, SDL_JOYSTICK_DISABLE_UDEV="1", LD_PRELOAD=library)
+        with open(f"{folder}/out", "w") as out:
+            self.process = subprocess.Popen([program, "launch", game, "--windowed", *options], env=env, stdout=out, stderr=out)
+
+    def text(self):
+        try:
+            with open(self.log, errors="replace") as file: return file.read()
+        except FileNotFoundError: return ""
+
+    def do(self, line):
+        with open(self.script, "a") as file: file.write(line + "\n")
+
+    def ask(self):
+        """What its console's controllers and its menu are doing: player 1's analogue buttons, or None, and the menu"""
+        self.asked += 1
+        tag = f"held q{self.asked}:"
+        self.do(f"held q{self.asked}")
+        if not until(lambda: f"{tag} menu" in self.text()): return "no answer", ""
+        lines = [line.split(tag)[1] for line in self.text().splitlines() if tag in line]
+        held = [re.search(r"player (\d), (\S+) (\S+)", line) for line in lines[:-1]]
+        return "+".join(f"{h[3]}" if h[1] == "1" else f"player {h[1]}" for h in held) or None, lines[-1].split()[-1]
+
+
+def heard(copies, what, expected):
+    """Which copies hear a press, which may take a moment"""
+    def ask():
+        nonlocal found
+        answers = []
+        threads = [threading.Thread(target=lambda c=c: answers.append((c.name, c.ask()[0]))) for c in copies]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        found = {name: held for name, held in answers if held}
+        return found == expected
+    found = {}
+    until(ask, 10)
+    check(found == expected, f"{what}: {found}, not {expected}")
+
+
+def press(pad, copies, what, expected, code=SOUTH, held=A):
+    pad.button(code, 1)
+    time.sleep(0.3)
+    heard(copies, what, {name: held for name in expected})
+    pad.button(code, 0)
+    time.sleep(0.2)
+
+
+def opened(pads, what, expected):
+    now = lambda: [len(pad.open) for pad in pads]
+    until(lambda: now() == expected, 5)
+    time.sleep(0.5)  # a program that opened one asks which buttons are down, and is told none
+    check(now() == expected, f"{what}: open {now()} times, not {expected}")
+
+
+subprocess.run(["mount", "-t", "tmpfs", "none", "/sys/class/input"], check=True)
+# (the system found the second one first)
+two, one, other = Pad(20, "1-2"), Pad(30, "1-1", "00:00:00:00"), Pad(55, "1-3")
+env = dict(os.environ, SDL_JOYSTICK_DISABLE_UDEV="1", LD_PRELOAD=library)
+listed = [c["id"] for c in json.loads(subprocess.run([program, "controllers"], env=env, capture_output=True, text=True).stdout)]
+check(len(listed) == 3 and listed[1] == listed[0] + "#2" and listed[2][:32] != listed[0], f"controllers: {listed}")
+first, second = listed[0], listed[1]
+
+copies = [Copy("second", "--only-players", "--player", second + "=1")]
+until(lambda: "first picture" in copies[0].text())
+copies += [Copy("first", "--only-players", "--player", first + "=1"), Copy("keys", "--only-players", "--player", "keyboard=1"),
+           Copy("fourth", "--only-players", "--player", listed[2] + "=1")]
+b, a, keys, fourth = copies
+check(until(lambda: all("first picture" in c.text() for c in copies), 60), "all start")
+opened([one, two, other], "each has its own", [1, 1, 1])
+press(one, copies, "the first controller", ["first"])
+press(two, copies, "the second controller", ["second"])
+press(other, copies, "one of another model", ["fourth"])
+for copy in copies: copy.do("keydown Space")
+time.sleep(0.5)
+heard(copies, "the keyboard", {"keys": A})
+for copy in copies: copy.do("keyup Space")
+time.sleep(0.5)
+
+def menus(what, expected):
+    def ask():
+        nonlocal found
+        found = [copy.ask()[1] for copy in (a, b, keys, fourth)]
+        return found == expected
+    found = []
+    until(ask, 10)
+    check(found == expected, f"{what}: {found}, not {expected}")
+
+def lost(what, expected):
+    """A copy whose controller is away for longer says so in its menu, and the others play on"""
+    time.sleep(2.5)
+    menus(what, expected)
+
+def go_on(pad):
+    copy = a if pad is one else b
+    for _ in range(10):
+        if copy.ask()[1] == "closed": return
+        for down in 1, 0: pad.button(EAST, down); time.sleep(0.4)
+for step, expected in ("opens", ["closed", "open", "closed", "closed"]), ("closes", ["closed"] * 4):
+    if step == "opens": two.button(SELECT, 1); time.sleep(0.2)
+    two.button(EAST, 1); time.sleep(0.2); two.button(EAST, 0); two.button(SELECT, 0); time.sleep(0.6)
+    menus(f"the menu {step}", expected)
+
+shaken = one.shaken, two.shaken, other.shaken
+a.do("shake 1")
+until(lambda: one.shaken > shaken[0], 5)
+check(one.shaken > shaken[0] and (two.shaken, other.shaken) == shaken[1:], "only its own controller shakes")
+
+# not in front, and yet as fast as ever
+for copy in copies: copy.do("report")
+time.sleep(3)
+for copy in copies: copy.do("report")
+until(lambda: all(c.text().count("report:") == 2 for c in copies))
+speeds = [float(re.findall(r"([\d.]+) since the last", c.text())[-1]) for c in copies]
+check(min(speeds) > max(speeds) / 4, f"the speed: {speeds}")
+
+one.unplug()
+opened([two], "one is unplugged", [1])
+press(two, copies, "the second while the first is away", ["second"])
+lost("the first's menu", ["open", "closed", "closed", "closed"])
+one.plug(21, "1-1")
+opened([one, two], "plugged in again", [1, 1])
+go_on(one)
+press(one, copies, "the first after it was plugged in again", ["first"])
+press(two, copies, "the second after that", ["second"])
+one.unplug(); two.unplug(); time.sleep(0.5)
+two.plug(22, "1-2")
+opened([two], "the second comes back first", [1])
+go_on(two)
+press(two, copies, "the second when it comes back first", ["second"])
+one.plug(23, "1-7")
+opened([one], "the first in another socket", [1])
+go_on(one)
+press(one, copies, "the first in another socket", ["first"])
+one.unplug(); two.unplug(); time.sleep(0.5)
+one.plug(24, "2-9"); time.sleep(1)
+opened([one], "one of two, in another socket: nobody's yet", [0])
+two.plug(25, "2-8")
+opened([one, two], "both in other sockets", [1, 1])
+go_on(one)
+go_on(two)
+press(one, copies, "one of two moved", ["first"])  # their sockets have the order they had before
+press(two, copies, "the other", ["second"])
+third = Pad(31, "1-1")
+time.sleep(1)
+opened([third, one, two], "a third of the model", [0, 1, 1])
+for copy in copies: copy.do("quit")
+for copy in copies: check(copy.process.wait(30) == 0, f"{copy.name} ends well")
+
+# without the option every controller is player 1's, and heard by the copy that is in front
+plain = [Copy("behind")]
+check(until(lambda: "first picture" in plain[0].text(), 60), "one without the option starts")
+plain.append(Copy("in-front"))
+check(until(lambda: "first picture" in plain[1].text(), 60), "another starts")
+opened([one, two, other], "without the option", [2, 2, 2])
+press(one, plain, "without the option", ["in-front"])
+press(other, plain, "without the option, the other model", ["in-front"])
+for copy in plain: copy.do("quit")
+for copy in plain: check(copy.process.wait(30) == 0, f"{copy.name} ends well")
+print(passed, failed, flush=True)
+os._exit(0)

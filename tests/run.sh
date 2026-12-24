@@ -37,6 +37,7 @@ for each in 360.iso:xbox-360 360:xbox-360 360/default.xex:xbox-360 video.iso:not
     info "odd/${each%:*}" 'd["error"]["code"]' "${each#*:}"
 done
 "$program" settings > "$work/settings.json"; is settings "$(json "$work/settings.json" 'all("default" in x for x in d)')" True
+is "the option it says it has" "$(json "$work/settings.json" '[x["name"] for x in d if x.get("option")]')" "['--only-players']"
 patches() { XBOX_POGUE_DATA=$1 "$program" patches "$2" > "$work/patches.json" 2> /dev/null; json "$work/patches.json" "$3"; }
 is "no patches" "$(patches "$work/none" "$work/discs/Test Game.iso" d)" "[]"
 is patches "$(patches "$work" "$work/discs/Test Game.iso" 'sorted((p["kind"], p["name"], p["author"], p["description"]) for p in d)')" \
@@ -357,11 +358,27 @@ TERM_AT="state 1: loading" play ends-loading "$game" 0 <<< "1 slow 20000
 90 load 1"
 quick ends-loading
 part 6; } > "$work/6.log" 2>&1 &
+# Copies side by side with a controller each: made-up ones, that only the hidden desktop has
+{ passed=0 failed=0
+if cc -shared -fPIC -O1 -o "$work/pads.so" tests/pads.c 2> "$work/pads.log"; then
+    mkdir -p "$work/players"
+    SCREEN=1920x1080 timeout -k 5 300 tests/hidden-desktop.sh x11 python3 -I tests/players.py "$program" "$game" "$work/players" "$work/pads.so" > "$work/players/found" 2>&1
+    grep -v '^[0-9]* [0-9]*$' "$work/players/found"
+    read -r passed failed <<< "$(grep '^[0-9]* [0-9]*$' "$work/players/found" || echo "0 1")"
+else bad "tests/pads.c doesn't compile: $(tail -1 "$work/pads.log")"; fi
+part 8; } > "$work/8.log" 2>&1 &
+# Inside another program's window
+{ passed=0 failed=0
+mkdir -p "$work/part"
+SCREEN=1920x1080 timeout -k 5 300 tests/hidden-desktop.sh x11 python3 -I tests/part.py "$program" "$game" "$work/part" > "$work/part/found" 2>&1
+grep -v '^[0-9]* [0-9]*$' "$work/part/found"
+read -r passed failed <<< "$(grep '^[0-9]* [0-9]*$' "$work/part/found" || echo "0 1")"
+part 9; } > "$work/9.log" 2>&1 &
 wait
 
 after=$(cd "$work/discs" && find . | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum)
 is "nothing written beside the discs" "$after" "$before"
-for n in 1 2 3 4 5 6 7; do
+for n in 1 2 3 4 5 6 7 8 9; do
     cat "$work/$n.log"
     read -r p f < "$work/$n.count" || f=1
     passed=$((passed + p)) failed=$((failed + f))
