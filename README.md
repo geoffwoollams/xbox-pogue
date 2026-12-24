@@ -13,8 +13,8 @@ It has the same title bar and in-game menu as Pogue's other runners. View+B on a
 menu button opens the menu: pause, save and load states, volume, screenshot and quit. In full screen the title bar slides
 down when the mouse reaches the top.
 
-It is one program of about 13 MB for 64-bit Linux, on x86_64 or ARM64, and needs a graphics card with Vulkan. It needs no BIOS and no files
-from a console.
+It is one program of about 13 MB for 64-bit Linux, on x86_64 or ARM64 (experimental), and needs a graphics card with
+Vulkan. It needs no BIOS and no files from a console.
 
 ## Using it
 
@@ -50,7 +50,10 @@ The game's saves, states, shader caches and `log.txt` live in `~/.local/share/xb
 
 Patches by xbased's authors for 14 games come with it, most of them for 60 or 120 frames a second. More can go into
 `patches/` in the data folder: `mods/<TITLE ID>/` for `.JMP` and `.ips` files and folders with a `mod.txt`,
-`cheats/<TITLE ID>/` for `.etm` and `.xbtf` files. Nothing is on until `--patch` names it, and only what fits the game's version is listed.
+`cheats/<TITLE ID>/` for `.etm` and `.xbtf` files. None of them is on until
+`--patch` names it, and only what fits the game's version is listed.
+
+One repair of xbox-pogue's own is always on: a System Link game of Halo goes on when one of the consoles leaves.
 
 ## Playing together over a network
 

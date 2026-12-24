@@ -1,5 +1,4 @@
-# xbox-pogue downloads: what Pogue downloads for original Xbox games. Same format as wine-pogue's downloads.txt, so the same
-# reader and make-offline.sh handle it.
+# xbox-pogue downloads: what Pogue downloads for original Xbox games. Same format as wine-pogue's downloads.txt.
 #
 # One line each:  <name> <version> <sha256> <min-pogue> <source> [<source> ...]
 #   name       runtime         xbox-pogue (tar.xz): unpack anywhere, run xbox-pogue
@@ -9,6 +8,6 @@
 #   min-pogue  the oldest Pogue release the entry is for; 0 for any
 #   source     an https:// address, tried in order
 #
-# There is no release yet: scripts/release.sh writes the entry.
+# scripts/release.sh writes the entries.
 #
 # ---- entries

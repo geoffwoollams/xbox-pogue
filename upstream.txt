@@ -80,8 +80,7 @@ deps/libchdr https://github.com/rtissera/libchdr.git 47d794151b2b64f6aba60304e64
     /contrib/
     /docs/
     /tests/
-# From the folder beside this one
-pogue-overlay ../pogue-overlay 1c465783af56e2e23c8e93e4ae23b7b7456121f4
+pogue-overlay https://github.com/geoffwoollams/pogue-overlay.git 1c465783af56e2e23c8e93e4ae23b7b7456121f4
     # not built
     /demo/
     /docker/
