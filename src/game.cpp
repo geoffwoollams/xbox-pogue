@@ -824,6 +824,24 @@ int WindowFailed(void*, WindowError* error)
   return 0;
 }
 
+struct WindowGone // Xlib's XDestroyWindowEvent
+{
+  int type;
+  unsigned long serial;
+  int sent;
+  void* display;
+  unsigned long told, window;
+};
+
+// Drawing into a window that is gone needn't fail
+bool WindowEvent(void*, XEvent* event)
+{
+  constexpr int DESTROY_NOTIFY = 17;
+  const auto* gone = reinterpret_cast<const WindowGone*>(event);
+  if (gone->type == DESTROY_NOTIFY && gone->window == s_inside_as) s_told_to_end = 1;
+  return true;
+}
+
 // Puts our window into it before it is ever seen. That program decides from then on where it is and how large
 bool EnterParent()
 {
@@ -853,6 +871,7 @@ bool EnterParent()
   sync(display, 0);
   if (s_not_put_in) return SDL_SetError("there is no window %lu to be in", parent);
   s_inside_as = window;
+  SDL_SetX11EventHook(WindowEvent, nullptr);
   // Its size, which the resolution goes by, is only known once it is there
   SDL_ShowWindow(r.window);
   SDL_SyncWindow(r.window);
