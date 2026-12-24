@@ -324,6 +324,17 @@ cable "$apart"'; short named-1 700 --set lan_peers=nobody.invalid,10.9.1.2 & the
 cable "$apart"'; short unnamed-1 700 & there short unnamed-2 700; wait %2' &
 wait
 log networks "10.20.12.255"
+if command -v wg > /dev/null; then
+    # two copies on each: all four find each other, the second ones too, whose port is not the first
+    cable 'one=$(wg genkey) two=$(wg genkey)
+    tunnel() { ip link add vpn mtu 1280 type wireguard; wg set vpn listen-port 5000 private-key <(echo $1) peer $(wg pubkey <<< $2) allowed-ips 10.66.0.0/24 endpoint $4:5000; ip addr add $3/24 dev vpn; ip link set vpn up; }
+    export -f tunnel; export LAN_TEST_INTERFACES=vpn
+    tunnel $one $two 10.66.0.1 10.9.0.2; there tunnel $two $one 10.66.0.200 10.9.0.1
+    short four-1 1200 & first=$!; short four-2 1200 & second=$!; there "short four-3 1200 & short four-4 1200; wait"; wait $first $second'
+    for each in 1 2 3 4; do
+        is "four-$each: consoles found" "$(grep -o 'lan: console [0-9a-f:]*' "$work/four-$each/data/log.txt" | sort -u | wc -l)" 3
+    done
+fi
 grep -q "has this one's MAC" "$work/networks/data/log.txt" && bad "a console on many networks took itself for another" || ok
 log no-network "broadcasts to no network"; grep -q "send:" "$work/no-network/data/log.txt" && bad "a console on no network sent something" || ok
 read -r first one two later1 later2 < "$work/twins"

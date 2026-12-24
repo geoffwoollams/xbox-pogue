@@ -1,5 +1,5 @@
 diff --git a/native/net/lan.c b/native/net/lan.c
-index bdf0107496..addf3695e8 100644
+index bdf0107496..6d6953f02f 100644
 --- a/native/net/lan.c
 +++ b/native/net/lan.c
 @@ -5,16 +5,18 @@
@@ -31,7 +31,14 @@ index bdf0107496..addf3695e8 100644
   * console sent itself (its broadcasts come back) are dropped.
   *
   * Every console uses the same port, one xbased a device: another one running
-@@ -29,13 +31,14 @@
+@@ -26,16 +28,21 @@
+  * hear them on its port). Sharing one port, the frames for one went to
+  * whichever had it last, the sender itself too: games were seen but couldn't
+  * be joined.
++ *
++ * Another device a console was heard from may have more of them, each on a
++ * port of its own, and the way there may carry no broadcast: every port of
++ * SIBLINGS there is greeted a few times.
   */
  #include "native/net/net.h"
  #include "native/core/nc.h"
@@ -47,7 +54,7 @@ index bdf0107496..addf3695e8 100644
  #include <sys/socket.h>
  #include <time.h>
  #include <unistd.h>
-@@ -44,40 +47,54 @@
+@@ -44,40 +51,65 @@
  #define MAC_TTL_S 300
  #define HELLO_S 10
  #define HELLO_TYPE 0x88B5               /* IEEE 802 local experimental */
@@ -56,6 +63,9 @@ index bdf0107496..addf3695e8 100644
 +#define HELLO_ANSWER 1                  /* its byte 26: isn't answered. 27 to 34: a number of this run's own */
 +#define AWAY_S 3                        /* a console silent for that long may be elsewhere now */
  #define SIBLINGS 8                      /* xbased on one device: the port and the 7 after it */
++#define DEVICES 16                      /* devices whose other ports are being greeted */
++#define DEVICE_TIMES 6
++#define DEVICE_S 5
  
  typedef struct Station {
      uint8_t mac[6];
@@ -68,6 +78,13 @@ index bdf0107496..addf3695e8 100644
 +    int way;                            /* 0: on this device, 1: on a network broadcast to, 2: elsewhere */
  } Station;
  
++/* Another device, whose other ports are greeted */
++typedef struct Device {
++    uint32_t ip;
++    unsigned left;                      /* times still to go */
++    time_t next;
++} Device;
++
  static struct {
      int fd;
 +    bool tried;                         /* the socket was opened, or could not be (lan_open) */
@@ -83,6 +100,7 @@ index bdf0107496..addf3695e8 100644
      bool own_known;
      Station st[MACS];
 -    time_t hello;                       /* the last hello sent */
++    Device dev[DEVICES];
 +    uint8_t run[8];                     /* this run's number (hello) */
 +    time_t hello;                       /* the last to those known */
      uint64_t flooded, unicast, dropped_own;
@@ -114,7 +132,7 @@ index bdf0107496..addf3695e8 100644
      const NcNetConfig *c = nc_net_config();
      g_lan.fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
      if (g_lan.fd < 0) {
-@@ -88,6 +105,10 @@ static bool lan_init(void)
+@@ -88,6 +120,10 @@ static bool lan_init(void)
      nc_net_udp_quiet(g_lan.fd);         /* a sibling's port closed: nothing to read (Windows) */
      const int one = 1;
      setsockopt(g_lan.fd, SOL_SOCKET, SO_BROADCAST, (const void *)&one, sizeof(one));
@@ -125,7 +143,7 @@ index bdf0107496..addf3695e8 100644
      const int buf = 1 << 20;
      setsockopt(g_lan.fd, SOL_SOCKET, SO_RCVBUF, (const void *)&buf, sizeof(buf));
      /* the port alone (no SO_REUSEADDR): taken, another xbased on this device has it */
-@@ -112,80 +133,19 @@ static bool lan_init(void)
+@@ -112,80 +148,19 @@ static bool lan_init(void)
      }
      g_lan.bcast = (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(c->lan_port),
                                          .sin_addr.s_addr = c->lan_bcast ? c->lan_bcast : INADDR_BROADCAST };
@@ -212,7 +230,7 @@ index bdf0107496..addf3695e8 100644
  static void send_to(const struct sockaddr_in *to, const uint8_t *frame, size_t len)
  {
      if (sendto(g_lan.fd, (const void *)frame, len, 0, (const struct sockaddr *)to, sizeof(*to)) < 0 &&
-@@ -196,66 +156,39 @@ static void send_to(const struct sockaddr_in *to, const uint8_t *frame, size_t l
+@@ -196,66 +171,39 @@ static void send_to(const struct sockaddr_in *to, const uint8_t *frame, size_t l
      }
  }
  
@@ -299,7 +317,7 @@ index bdf0107496..addf3695e8 100644
  /* the other xbased on this device, on the loopback (a network or none; the
   * Xbox runs one) */
  static void to_siblings(const uint8_t *frame, size_t len)
-@@ -275,39 +208,69 @@ static void to_siblings(const uint8_t *frame, size_t len)
+@@ -275,39 +223,106 @@ static void to_siblings(const uint8_t *frame, size_t len)
  #endif
  }
  
@@ -346,13 +364,47 @@ index bdf0107496..addf3695e8 100644
      f[13] = HELLO_TYPE & 0xff;
      memcpy(f + 14, "xbased hello", 12);
 -    to_peers(f, sizeof(f));
--    const uint16_t first = nc_net_config()->lan_port;
--    if (ntohs(g_lan.port) != first) {
--        for (unsigned k = 0; k < SIBLINGS; k++) {
--            to_networks(f, sizeof(f), htons((uint16_t)(first + k)));
 +    f[26] = flags;
 +    memcpy(f + 27, g_lan.run, sizeof(g_lan.run));
 +    return 60;
++}
++
++/* A console new to us is on another device: there may be more there. (With
++ * all places taken it is left to the others' greetings.) */
++static void look_beside(uint32_t ip)
++{
++    Device *d = NULL;
++    for (unsigned i = 0; i < DEVICES; i++) {
++        if (g_lan.dev[i].left && g_lan.dev[i].ip == ip) {
++            return;
++        }
++        if (!g_lan.dev[i].left) {
++            d = &g_lan.dev[i];
++        }
++    }
++    if (d) {
++        *d = (Device){ .ip = ip, .left = DEVICE_TIMES };
++    }
++}
++
++static void greet_devices(void *hello, time_t now)
++{
+     const uint16_t first = nc_net_config()->lan_port;
+-    if (ntohs(g_lan.port) != first) {
++    for (unsigned i = 0; i < DEVICES; i++) {
++        Device *d = &g_lan.dev[i];
++        if (!d->left || now < d->next) {
++            continue;
++        }
++        d->left--;
++        d->next = now + DEVICE_S;
+         for (unsigned k = 0; k < SIBLINGS; k++) {
+-            to_networks(f, sizeof(f), htons((uint16_t)(first + k)));
++            const struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons((uint16_t)(first + k)),
++                                            .sin_addr.s_addr = d->ip };
++            send_hello(hello, &to);
++        }
++    }
 +}
 +
 +/* To where consoles may be, and to those known (a router on the way forgets
@@ -367,6 +419,7 @@ index bdf0107496..addf3695e8 100644
 +        found = g_lan.st[i].seen && now - g_lan.st[i].seen < 3 * HELLO_S;
 +    }
 +    peers_greet(found, send_hello, &v);
++    greet_devices(&v, now);
 +    if (now - g_lan.hello < HELLO_S) {
 +        return;
 +    }
@@ -383,7 +436,7 @@ index bdf0107496..addf3695e8 100644
  }
  
  static bool is_hello(const uint8_t *frame, size_t len)
-@@ -347,7 +310,7 @@ static bool own(const uint8_t *frame)
+@@ -347,7 +362,7 @@ static bool own(const uint8_t *frame)
  
  static void lan_input(const uint8_t *frame, size_t len)
  {
@@ -392,7 +445,7 @@ index bdf0107496..addf3695e8 100644
          return;
      }
      own(frame);
-@@ -360,53 +323,66 @@ static void lan_input(const uint8_t *frame, size_t len)
+@@ -360,53 +375,72 @@ static void lan_input(const uint8_t *frame, size_t len)
      }
  }
  
@@ -444,16 +497,21 @@ index bdf0107496..addf3695e8 100644
 -            s->apart = apart;
 -            return;
 +            s->cast = 0;
++            if (way && s->at.sin_addr.s_addr != from->sin_addr.s_addr) {
++                look_beside(from->sin_addr.s_addr);
++            }
          }
 -        if (!s->seen && !free_slot) {
 -            free_slot = s;
--        }
--        if (s->seen < oldest->seen) {
--            oldest = s;
 +    } else {
 +        s = oldest;
 +        memset(s, 0, sizeof(*s));
 +        memcpy(s->mac, mac, 6);
++        if (way) {
++            look_beside(from->sin_addr.s_addr);
+         }
+-        if (s->seen < oldest->seen) {
+-            oldest = s;
 +        if (g_lan.met++ < 2 * MACS) {   /* (someone makes addresses up: the log has enough of them) */
 +            nc_log("xbased-native-net", "lan: console %02x:%02x:%02x:%02x:%02x:%02x at %s:%u%s", mac[0], mac[1], mac[2],
 +                   mac[3], mac[4], mac[5], a, ntohs(from->sin_port),
@@ -489,7 +547,7 @@ index bdf0107496..addf3695e8 100644
      return 1;
  }
  
-@@ -428,18 +404,23 @@ static void twin(const struct sockaddr_in *from)
+@@ -428,18 +462,23 @@ static void twin(const struct sockaddr_in *from)
  
  static void lan_poll(struct pollfd *fds, int n)
  {
@@ -519,7 +577,7 @@ index bdf0107496..addf3695e8 100644
          if (r < 0) {
              if (nc_net_errno() == ECONNRESET) {
                  continue;                   /* (a sibling's port closed: Windows tells) */
-@@ -450,22 +431,35 @@ static void lan_poll(struct pollfd *fds, int n)
+@@ -450,22 +489,35 @@ static void lan_poll(struct pollfd *fds, int n)
              continue;                       /* not one of our frames */
          }
          const bool loop = (ntohl(from.sin_addr.s_addr) >> 24) == 127;
@@ -564,7 +622,7 @@ index bdf0107496..addf3695e8 100644
          }
      }
  }
-@@ -475,6 +469,7 @@ static void lan_end(void)
+@@ -475,6 +527,7 @@ static void lan_end(void)
      if (g_lan.fd >= 0) {
          nc_net_close(g_lan.fd);
      }
