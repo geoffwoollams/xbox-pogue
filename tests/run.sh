@@ -222,6 +222,7 @@ play setting "$game" 1 --set resolution=99 <<< "1 quit"; code setting bad-settin
 play setting2 "$game" 1 --set nothing=1 <<< "1 quit"; code setting2 bad-setting
 play setting3 "$game" 1 --set core.nonsense=1 <<< "1 quit"; code setting3 bad-setting
 play setting4 "$game" 1 --set 'lan_peers=here;there' <<< "1 quit"; code setting4 bad-setting
+play setting5 "$game" 1 --set 'player_name=2 Kiri' <<< "1 quit"; code setting5 bad-setting
 play player "$game" 1 --player keyboard=9 <<< "1 quit"; code player bad-player
 play state "$game" 1 --state 99 <<< "1 quit"; code state bad-state
 play state2 "$game" 1 --state 5 <<< "1 quit"; code state2 bad-state
@@ -234,6 +235,22 @@ mkdir -p "$work/graphics"
 KIND=x11 VK_DRIVER_FILES=/nonexistent play graphics "$game" 1 <<< "1 quit"; code graphics no-graphics
 play patch "$game" 1 --patch Nothing <<< "1 quit"; code patch bad-patch
 part 4; } > "$work/4.log" 2>&1 &
+
+# The player's name: first in the console's list, before those that games wrote there
+{ passed=0 failed=0
+names() { python3 -I tests/nicknames.py read "$work/$1/data/hdd/Partition1/UDATA/NICKNAME.XBN" 2>&1 | tail -1; }
+if ${CC:-cc} -std=gnu11 -DNAMES_LIST='"src/player_names.txt"' -Isrc -o "$work/names-test" tests/names.c src/names.c 2> "$work/names.log"; then
+    mkdir -p "$work/names"
+    unshare --map-current-user -n timeout 60 "$work/names-test" "$work/names" && ok || bad "the players' names"
+else bad "tests/names.c doesn't compile: $(tail -1 "$work/names.log")"; fi
+mkdir -p "$work/nickname/data/hdd/Partition1/UDATA"
+python3 -I tests/nicknames.py write "$work/nickname/data/hdd/Partition1/UDATA/NICKNAME.XBN" Bob Zoë
+play nickname "$game" 0 --set player_name=Kiri <<< "30 quit"; is "the name given" "$(names nickname)" "Kiri|Bob|Zoë"
+play nickname "$game" 0 --set "player_name=Moa 2" <<< "30 quit"; is "another name" "$(names nickname)" "Moa 2|Bob|Zoë"
+play nickname "$game" 0 <<< "30 quit"; drawn=$(head -1 "$work/nickname/data/player_name")
+is "a name that is drawn" "$(names nickname)" "${drawn:-none}|Bob|Zoë"
+play nickname "$game" 0 --set player_name= <<< "30 quit"; is "the same one after that" "$(names nickname)" "$drawn|Bob|Zoë"
+part 10; } > "$work/10.log" 2>&1 &
 
 # Two consoles with a cable between them, or one alone, in networks of their own. The screen turns blue once a console was
 # spoken to, and the menu pauses only the one that is alone
@@ -307,6 +324,7 @@ for each in good bad; do
     cable 'ip route add 10.77.0.0/24 via 10.9.0.2; there ip addr add 10.77.0.9/32 dev lo
     there "python3 -I tests/stranger.py '$each' 10.77.0.9 60 > $work/stranger-'$each'" & short told-'$each' 700; wait %2' &
 done
+cable 'short same-1 700 --set player_name=Kiri & there short same-2 700 --set player_name=kiri; wait %2' &
 cable 'tc qdisc add dev here root netem delay 20ms 5ms loss 5%; there tc qdisc add dev there root netem delay 20ms 5ms loss 5%
     short slow-1 700 & there short slow-2 700; wait %2' &
 wait
@@ -356,6 +374,8 @@ grep -q "has this one's MAC" "$work/networks/data/log.txt" && bad "a console on 
 log no-network "broadcasts to no network"; grep -q "send:" "$work/no-network/data/log.txt" && bad "a console on no network sent something" || ok
 read -r first one two later1 later2 < "$work/twins"
 [ -n "$first" ] && [ "$one" = "$first" ] && [ "$two" = "$first" ] && [ -n "$later1" ] && [ "$later1" != "$later2" ] && ok || bad "consoles with one identity: $(cat "$work/twins")"
+names=$(for each in 1 2; do python3 -I tests/nicknames.py read "$work/same-$each/data/hdd/Partition1/UDATA/NICKNAME.XBN"; done 2>&1 | sort -f | paste -sd"|")
+case $names in "Kiri|kiri 2" | "kiri|Kiri 2") ok ;; *) bad "two players with one name: $names" ;; esac
 for each in good bad; do is "a stranger" "$(cat "$work/stranger-$each")" "told 10.9.0.1"; done
 vpns=; command -v wg > /dev/null && vpns="wireguard-1:blue wireguard-2:blue"
 for each in told-good:blue told-bad:red slow-1:blue slow-2:blue $vpns tun-1:blue tun-2:blue tailscale-1:blue tailscale-2:blue \
@@ -421,7 +441,7 @@ wait
 
 after=$(cd "$work/discs" && find . | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum)
 is "nothing written beside the discs" "$after" "$before"
-for n in 1 2 3 4 5 6 7 8 9; do
+for n in 1 2 3 4 5 6 7 8 9 10; do
     cat "$work/$n.log"
     read -r p f < "$work/$n.count" || f=1
     passed=$((passed + p)) failed=$((failed + f))

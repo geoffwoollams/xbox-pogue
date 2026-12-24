@@ -2,6 +2,7 @@
 
 #include "discs.h"
 #include "input.h"
+#include "nickname.h"
 #include "patches.h"
 #include "run.h"
 #include "script.h"
@@ -759,6 +760,7 @@ void Loop()
     if (r.running) DoActions();
     if (r.running) FollowRun();
     if (!r.running) break;
+    nickname_update(run_linked());
     if (!r.mouse_hidden && !pogue_overlay_has_input(r.overlay) && SDL_GetTicks() - r.mouse_at > MOUSE_IDLE)
       SDL_HideCursor(), r.mouse_hidden = true;
     GivePads();
@@ -980,6 +982,11 @@ int Play(const Launch& launch)
   Log("graphics: %s, %d MiB of its own, %d times the resolution", run_graphics_name(), run_graphics_memory(), scale);
   r.patch_folder = PatchFolder().string() + "/", r.shipped = ShippedFolder().string() + "/";
   for (const std::string& patch : r.patches.patches) Log("patch: %s", patch.c_str());
+  const std::string data = r.data.string(), hard_disk = r.hard_disk.string();
+  NicknameSetup nickname{};
+  nickname.given = Get("player_name").c_str(), nickname.folder = data.c_str(), nickname.hard_disk = hard_disk.c_str();
+  nickname.title = r.game.title_id, nickname.log = [](const char* line) { Log("%s", line); };
+  nickname_start(&nickname);
   r.options = CoreOptions(scale, run_disc_can_be_fast(r.game.title_id));
   run_show_fps(On("show_fps"));
   run_set_volume(StoredVolume());

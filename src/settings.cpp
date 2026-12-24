@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "names.h"
 
 #include <algorithm>
 #include <cctype>
@@ -14,7 +15,7 @@ struct Setting
 {
   const char* name;
   const char* fallback;
-  std::vector<const char*> values; // empty: a number from `least` to `most`, or addresses if both are 0
+  std::vector<const char*> values; // empty: a number from `least` to `most`, or addresses if both are 0, or a name if `most` is less
   int least, most;
   const char* about;
 };
@@ -36,6 +37,9 @@ const Setting SETTINGS[] = {
   {"system_link", "on", SWITCH, 0, 0, "Games that could link consoles find others on the networks this computer is on, VPNs too"},
   {"lan_peers", "", {}, 0, 0,
    "Where else to look for them: addresses or names, separated by commas, each with :PORT if it isn't 3075"},
+  {"player_name", "", {}, 0, -1,
+   "The player's name, for games that take one from the console: up to 15 letters without accents, digits and single spaces, "
+   "a letter first. Without it a word is drawn from a list and kept"},
   {"show_fps", "off", SWITCH, 0, 0, "Frames a second in a corner of the picture"},
   {"volume", "last", {}, 0, 100, "0 to 100; without it, as it was last time"},
 };
@@ -64,6 +68,10 @@ std::string Set(const std::string& text)
     {
       if (std::none_of(setting->values.begin(), setting->values.end(), [&](const char* v) { return value == v; }))
         return name + " can't be " + value;
+    }
+    else if (setting->most < 0)
+    {
+      if (!value.empty() && !names_valid(value.c_str())) return name + " can't be " + value;
     }
     else if (!setting->most)
     {
@@ -94,7 +102,8 @@ int PrintSettings()
   for (const Setting& setting : SETTINGS)
   {
     json.Open('{').Key("name").Text(setting.name).Key("default").Text(setting.fallback);
-    if (setting.values.empty() && !setting.most) json.Key("list").Text("HOST[:PORT],...");
+    if (setting.most < 0) json.Key("list").Text("NAME");
+    else if (setting.values.empty() && !setting.most) json.Key("list").Text("HOST[:PORT],...");
     else if (setting.values.empty()) json.Key("least").Number(setting.least).Key("most").Number(setting.most);
     else
     {

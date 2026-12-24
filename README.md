@@ -63,6 +63,10 @@ found, by address or name; one of the two is enough. The game goes on while the 
 wait. A firewall has to let UDP port 3075 in. Several copies on one computer find each other too, each with a data folder of its
 own; they use the ports after it, up to 3082. `--set system_link=off` turns it off.
 
+`--set player_name=NAME` is for games that take a name from the console. Halo shows it in its list of games and above each
+console in the lobby; in a match players have the names of their profiles there, as they do in Halo 2. Without it a word is
+drawn from a list the first time, and kept. If two computers have the same name, one becomes "Kiri 2".
+
 ## Keyboard
 
 The keyboard plays as player 1.

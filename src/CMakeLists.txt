@@ -116,7 +116,9 @@ foreach(f nv2a_vsh_disassembler nv2a_vsh_cpu nv2a_vsh_emulator nv2a_vsh_emulator
 endforeach()
 # (xbe.c with the C library alone, as xbased has it)
 set_property(SOURCE ${XBASED}/hw/xbox/hle/core/xbe.c PROPERTY COMPILE_DEFINITIONS HLE_HOST_TEST)
-target_sources(xbased PRIVATE standins.c peers.c)
+target_sources(xbased PRIVATE standins.c peers.c nickname.c names.c)
+set_source_files_properties(names.c PROPERTIES COMPILE_DEFINITIONS "NAMES_LIST=\"${CMAKE_CURRENT_SOURCE_DIR}/player_names.txt\""
+  COMPILE_OPTIONS -Wno-macro-redefined OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/player_names.txt)
 target_include_directories(xbased BEFORE PRIVATE ${native}/compat/linux/include)
 target_include_directories(xbased PUBLIC ${XBASED} ${DEPS}/root ${native}/compat/glib ${DEPS}/glslang PRIVATE ${DEPS}/xxhash ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(xbased PUBLIC XBASED_DIAG=0 PRIVATE NC_HAVE_CHD)
