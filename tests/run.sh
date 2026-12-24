@@ -273,6 +273,9 @@ export work program; export -f play is ok bad
 short() { # NAME [TURNS [OPTION...]]
     play "$1" "$work/discs/links.iso" 0 "${@:3}" <<< "${2:-300} shot @1.png
 +60 quit"; }
+# tunnel KEY OTHER'S-KEY ADDRESS OTHER'S-ADDRESS: WireGuard, which carries no broadcasts, to the other computer
+tunnel() { ip link add vpn mtu 1280 type wireguard; wg set vpn listen-port 5000 private-key <(echo $1) peer $(wg pubkey <<< $2) allowed-ips 10.66.0.0/24 endpoint $4:5000; ip addr add $3/24 dev vpn; ip link set vpn up; }
+export -f tunnel
 cable() { # COMMANDS here, then with $other as the other computer
     unshare --map-current-user --keep-caps -mn bash -c '
     ip link set lo up; export NETWORK=same
@@ -302,8 +305,7 @@ cable 'tc qdisc add dev here root netem delay 20ms 5ms loss 5%; there tc qdisc a
 wait
 if command -v wg > /dev/null; then
     cable 'one=$(wg genkey) two=$(wg genkey)
-    tunnel() { ip link add vpn mtu 1280 type wireguard; wg set vpn listen-port 5000 private-key <(echo $1) peer $(wg pubkey <<< $2) allowed-ips 10.66.0.0/24 endpoint $4:5000; ip addr add $3/24 dev vpn; ip link set vpn up; }
-    export -f tunnel; export LAN_TEST_INTERFACES=vpn
+    export LAN_TEST_INTERFACES=vpn
     tunnel $one $two 10.66.0.1 10.9.0.2; there tunnel $two $one 10.66.0.200 10.9.0.1
     short wireguard-1 700 & there short wireguard-2 700; wait %2' &
 fi
@@ -327,12 +329,20 @@ log networks "10.20.12.255"
 if command -v wg > /dev/null; then
     # two copies on each: all four find each other, the second ones too, whose port is not the first
     cable 'one=$(wg genkey) two=$(wg genkey)
-    tunnel() { ip link add vpn mtu 1280 type wireguard; wg set vpn listen-port 5000 private-key <(echo $1) peer $(wg pubkey <<< $2) allowed-ips 10.66.0.0/24 endpoint $4:5000; ip addr add $3/24 dev vpn; ip link set vpn up; }
-    export -f tunnel; export LAN_TEST_INTERFACES=vpn
+    export LAN_TEST_INTERFACES=vpn
     tunnel $one $two 10.66.0.1 10.9.0.2; there tunnel $two $one 10.66.0.200 10.9.0.1
     short four-1 1200 & first=$!; short four-2 1200 & second=$!; there "short four-3 1200 & short four-4 1200; wait"; wait $first $second'
     for each in 1 2 3 4; do
         is "four-$each: consoles found" "$(grep -o 'lan: console [0-9a-f:]*' "$work/four-$each/data/log.txt" | sort -u | wc -l)" 3
+    done
+    # the first port there is free again: the copy on the second one is found soon
+    cable 'one=$(wg genkey) two=$(wg genkey); export LAN_TEST_INTERFACES=vpn
+    port() { for _ in {1..300}; do grep -qs "lan: UDP port" "$work/$1/data/log.txt" && break; sleep 0.1; done; }
+    tunnel $one $two 10.66.0.1 10.9.0.2; there tunnel $two $one 10.66.0.200 10.9.0.1
+    there short left-1 600 & first=$!; port left-1; there short left-2 1800 & second=$!; port left-2; wait $first
+    short left-3 600 & third=$!; short left-4 600; wait $second $third'
+    for each in 2:3 3:2 4:2; do
+        is "left-${each%:*}: consoles found" "$(grep -o 'lan: console [0-9a-f:]*' "$work/left-${each%:*}/data/log.txt" | sort -u | wc -l)" ${each#*:}
     done
 fi
 grep -q "has this one's MAC" "$work/networks/data/log.txt" && bad "a console on many networks took itself for another" || ok
