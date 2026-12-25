@@ -1,5 +1,5 @@
-# xbox-pogue: the program in this folder around xbased's core (XBASED), the libraries it needs (DEPS) and pogue-overlay
-# (POGUE_OVERLAY). scripts/build.sh gives the folders. xbased's own CMakeLists.txt builds its whole app, so the parts that run
+# xbox-pogue: the program in this folder around xbased's core (XBASED), the libraries it needs (DEPS, SDL3_FOLDER) and
+# pogue-overlay (POGUE_OVERLAY). scripts/build.sh gives the folders. xbased's own CMakeLists.txt builds its whole app, so the parts that run
 # a game are listed here; what isn't listed isn't in the program, and standins.c answers for it.
 cmake_minimum_required(VERSION 3.22)
 project(xbox-pogue C CXX)
@@ -47,7 +47,7 @@ set(SDL_GPU OFF)
 set(SDL_RENDER OFF)
 set(SDL_TRAY OFF)
 set(SDL_DIALOG OFF)
-add_subdirectory(${DEPS}/SDL3 sdl3 EXCLUDE_FROM_ALL)
+add_subdirectory(${SDL3_FOLDER} sdl3 EXCLUDE_FROM_ALL)
 
 set(ENABLE_OPT OFF)
 set(ENABLE_HLSL OFF)

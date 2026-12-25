@@ -12,7 +12,7 @@ if [ "${1:-}" = --fast ]; then lto=OFF kind=fast; shift; fi
 [ $# -gt 0 ] || set -- x86_64 aarch64
 for arch; do [[ $arch =~ ^(x86_64|aarch64)$ ]] || { echo "no such architecture: $arch" >&2; exit 2; }; done
 version=$(cat VERSION 2>/dev/null || git describe --tags --always --dirty 2>/dev/null || echo dev)
-[ -d build/xbased ] || scripts/prepare.sh
+[ -d build/xbased ] && [ -d build/SDL3 ] || scripts/prepare.sh
 [ "$*" = aarch64 ] && [ -n "${ARM64_IMAGE:-}" ] || docker build -q -t xbox-pogue-build docker >/dev/null
 mkdir -p dist build/cargo
 printf '[source.crates-io]\nreplace-with = "upstream"\n[source.upstream]\ndirectory = "%s"\n' "$PWD/upstream/crates" > build/cargo/config.toml
@@ -31,7 +31,7 @@ for arch; do
         $overlay
         cmake -S src -B $out -G Ninja -DCMAKE_BUILD_TYPE=Release -DLTO=$lto $more \
             -DCMAKE_C_FLAGS=-ffile-prefix-map=$PWD/= -DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD/= \
-            -DXBASED=$PWD/build/xbased -DDEPS=$PWD/upstream/deps -DPOGUE_OVERLAY=$PWD/upstream/pogue-overlay \
+            -DXBASED=$PWD/build/xbased -DDEPS=$PWD/upstream/deps -DSDL3_FOLDER=$PWD/build/SDL3 -DPOGUE_OVERLAY=$PWD/upstream/pogue-overlay \
             -DXBOX_POGUE_VERSION=$version > $out/cmake.log 2>&1 || { tail -40 $out/cmake.log; exit 1; }
         nice ninja -j ${JOBS:-6} -C $out xbox-pogue
         llvm-strip-21 -o $program $out/xbox-pogue"

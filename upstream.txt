@@ -1,6 +1,6 @@
-# Whose source is in upstream/, which is built from as it is, with patches/ over a copy of xbased's: a name, where from, and
-# the commit. Under each is what isn't included, in .gitignore's way of writing. .git* isn't in any of them, as those files
-# would steer this repository's git.
+# Whose source is in upstream/, which is built from as it is, with patches/ over copies of xbased's and SDL3's: a name, where
+# from, and the commit. Under each is what isn't included, in .gitignore's way of writing. .git* isn't in any of them, as those
+# files would steer this repository's git.
 # scripts/update-source.sh writes the folder from this file, and the commits here.
 xbased https://github.com/crazyriddler/xbased.git 9109accc8101d41b6893d78ccb6a94749cc2f4d6
     # patches and cheats
