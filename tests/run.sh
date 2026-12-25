@@ -447,12 +447,13 @@ part 9; } > "$work/9.log" 2>&1 &
 # A window that another one takes the keyboard from, on a desktop without a clipboard, as gamescope is
 { passed=0 failed=0
 mkdir -p "$work/behind/first" "$work/behind/second"; echo "pads 0" > "$work/behind/first/script"; echo "200 quit" > "$work/behind/second/script"
-SDL_AUDIO_DRIVER=dummy XDG_CACHE_HOME="$work/cache" timeout -k 5 150 tests/hidden-desktop.sh wayland bash -c 'cd "$1" || exit 1
+SDL_AUDIO_DRIVER=dummy XDG_CACHE_HOME="$work/cache" __GL_SHADER_DISK_CACHE_PATH="$work/cache" timeout -k 5 200 tests/hidden-desktop.sh wayland bash -c 'cd "$1" || exit 1
 one() { HOME=$1/$2 XDG_CONFIG_HOME=$1/$2 XBOX_POGUE_DATA=$1/$2/data XBOX_POGUE_SCRIPT=$1/$2/script "$3" launch "$4" --windowed > "$2/out" 2> "$2/err"; }
 one "$1" first "$2" "$3" & first=$!
-for _ in {1..600}; do grep -q "first picture" first/data/log.txt 2> /dev/null && break; sleep 0.1; done
+for _ in {1..600}; do grep -q "first picture" first/data/log.txt 2> /dev/null && { echo yes > there; break; }; sleep 0.1; done
 one "$1" second "$2" "$3"; echo $? > second/status
 echo quit >> first/script; wait $first; echo $? > first/status' - "$work/behind" "$program" "$game" > "$work/behind/out" 2>&1
+is "a window to be behind another" "$(cat "$work/behind/there" 2>&1)" yes
 is "a window behind another" "$(cat "$work/behind/first/status" 2>&1)" 0
 is "the one in front" "$(cat "$work/behind/second/status" 2>&1)" 0
 part 11; } > "$work/11.log" 2>&1 &

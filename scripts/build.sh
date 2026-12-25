@@ -12,7 +12,7 @@ if [ "${1:-}" = --fast ]; then lto=OFF kind=fast; shift; fi
 [ $# -gt 0 ] || set -- x86_64 aarch64
 for arch; do [[ $arch =~ ^(x86_64|aarch64)$ ]] || { echo "no such architecture: $arch" >&2; exit 2; }; done
 version=$(cat VERSION 2>/dev/null || git describe --tags --always --dirty 2>/dev/null || echo dev)
-[ -d build/xbased ] && [ -d build/SDL3 ] || scripts/prepare.sh
+for each in xbased SDL3; do [ -d build/$each ] || scripts/prepare.sh $each; done
 [ "$*" = aarch64 ] && [ -n "${ARM64_IMAGE:-}" ] || docker build -q -t xbox-pogue-build docker >/dev/null
 mkdir -p dist build/cargo
 printf '[source.crates-io]\nreplace-with = "upstream"\n[source.upstream]\ndirectory = "%s"\n' "$PWD/upstream/crates" > build/cargo/config.toml
