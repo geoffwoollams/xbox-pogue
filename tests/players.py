@@ -195,6 +195,7 @@ check(one.shaken > shaken[0] and (two.shaken, other.shaken) == shaken[1:], "only
 
 # not in front, and yet as fast as ever
 for copy in copies: copy.do("report")
+until(lambda: all("report:" in c.text() for c in copies))  # (a busy computer may read both at once)
 time.sleep(3)
 for copy in copies: copy.do("report")
 until(lambda: all(c.text().count("report:") == 2 for c in copies))
