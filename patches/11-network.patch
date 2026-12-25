@@ -1,3 +1,35 @@
+diff --git a/native/dev/nvnet.c b/native/dev/nvnet.c
+index b342963a25..b9a5a3abf6 100644
+--- a/native/dev/nvnet.c
++++ b/native/dev/nvnet.c
+@@ -218,7 +218,7 @@ static void autoneg_restart(Nvnet *s)
+ {
+     s->phy[MII_BMSR] &= ~BMSR_AN_COMP;
+     s->autoneg_at = now_ns() + AUTONEG_NS;
+-    pthread_cond_signal(&s->kick);
++    nc_net_wake_rx();                   /* the device's thread ends it */
+ }
+ 
+ static void autoneg_done(Nvnet *s)
+@@ -603,7 +603,7 @@ static void *nvnet_thread(void *arg)
+             struct timespec ts = { 0, 1000000 };    /* 1 ms */
+             nanosleep(&ts, NULL);
+         } else {
+-            nc_net_wait_rx(20000000);
++            nc_net_wait_rx();
+         }
+         nc_pause_idle(false);
+     }
+@@ -655,8 +655,8 @@ void nc_dev_nvnet_init(struct NcVm *vm)
+ void nc_dev_nvnet_stop(void)
+ {
+     if (g_thread_on) {
+-        /* (a wait for a frame ends within 20 ms, nc_net_wait_rx) */
+         __atomic_store_n(&g_stop, true, __ATOMIC_RELEASE);
++        nc_net_wake_rx();                   /* out of its wait for a frame */
+         pthread_join(g_thread, NULL);
+         g_thread_on = false;
+     }
 diff --git a/native/net/lan.c b/native/net/lan.c
 index bdf0107496..b4b9aa6163 100644
 --- a/native/net/lan.c
@@ -688,10 +720,18 @@ index bdf0107496..b4b9aa6163 100644
      g_lan.fd = -1;
  }
 diff --git a/native/net/net.c b/native/net/net.c
-index c15cb313ba..ac36a12802 100644
+index c15cb313ba..aceb8bb560 100644
 --- a/native/net/net.c
 +++ b/native/net/net.c
-@@ -97,27 +97,6 @@ static bool parse_ip(const char *s, uint32_t *ip)
+@@ -47,6 +47,7 @@ static struct {
+     bool cond_made;                     /* rx_cond made by nc_net_start (destroyed at the run's end) */
+     pthread_mutex_t lock;               /* both rings */
+     pthread_cond_t rx_cond;
++    bool rx_wake;                       /* nc_net_wake_rx since the last wait (under lock) */
+     Ring tx, rx;
+     int wake_fd;                        /* eventfd: frames to send */
+     uint8_t mac[6];                     /* the NIC's station address, 0: none yet */
+@@ -97,27 +98,6 @@ static bool parse_ip(const char *s, uint32_t *ip)
      return true;
  }
  
@@ -719,7 +759,7 @@ index c15cb313ba..ac36a12802 100644
  bool nc_net_option(const char *arg)
  {
      if (!strncmp(arg, "net=", 4)) {
-@@ -151,7 +130,7 @@ bool nc_net_option(const char *arg)
+@@ -151,7 +131,7 @@ bool nc_net_option(const char *arg)
          }
          parse_ip(buf, &g_net.cfg.lan_bcast);
      } else if (!strncmp(arg, "lanpeers=", 9)) {
@@ -728,8 +768,83 @@ index c15cb313ba..ac36a12802 100644
      } else if (!strncmp(arg, "kai=", 4)) {
          char buf[64];
          snprintf(buf, sizeof(buf), "%s", arg + 4);
+@@ -342,19 +322,24 @@ size_t nc_net_recv(uint8_t *buf, size_t cap)
+     return len;
+ }
+ 
+-void nc_net_wait_rx(uint64_t timeout_ns)
++/* xbox-pogue: with no end to the wait. It ended every 20 ms to look for what
++ * now wakes it, 50 times a second with no other console there too. */
++void nc_net_wait_rx(void)
+ {
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    ts.tv_sec += (time_t)(timeout_ns / 1000000000);
+-    ts.tv_nsec += (long)(timeout_ns % 1000000000);
+-    if (ts.tv_nsec >= 1000000000) {
+-        ts.tv_sec++;
+-        ts.tv_nsec -= 1000000000;
++    pthread_mutex_lock(&g_net.lock);
++    while (g_net.rx.head == g_net.rx.tail && !g_net.rx_wake) {
++        pthread_cond_wait(&g_net.rx_cond, &g_net.lock);
+     }
++    g_net.rx_wake = false;
++    pthread_mutex_unlock(&g_net.lock);
++}
++
++void nc_net_wake_rx(void)
++{
+     pthread_mutex_lock(&g_net.lock);
+-    if (g_net.rx.head == g_net.rx.tail) {
+-        pthread_cond_timedwait(&g_net.rx_cond, &g_net.lock, &ts);
++    g_net.rx_wake = true;
++    if (g_net.cond_made) {
++        pthread_cond_signal(&g_net.rx_cond);
+     }
+     pthread_mutex_unlock(&g_net.lock);
+ }
+@@ -441,12 +426,7 @@ void nc_net_run_stop(void)
+     }
+     nc_net_stop();                      /* kai: the engine lets this run's client go */
+     __atomic_store_n(&g_net.running, false, __ATOMIC_RELEASE);
+-    /* the NIC's thread may still wait for a frame (nvnet.c stops it first) */
+-    pthread_mutex_lock(&g_net.lock);
+-    if (g_net.cond_made) {
+-        pthread_cond_broadcast(&g_net.rx_cond);
+-    }
+-    pthread_mutex_unlock(&g_net.lock);
++    nc_net_wake_rx();                   /* (nvnet.c stopped the NIC's thread already) */
+ }
+ 
+ void nc_net_run_end(void)
+@@ -473,6 +453,7 @@ void nc_net_run_end(void)
+     g_net.thread_on = false;
+     g_net.stopped = false;
+     g_net.cond_made = false;
++    g_net.rx_wake = false;
+     memset(&g_net.tx, 0, sizeof(g_net.tx));
+     memset(&g_net.rx, 0, sizeof(g_net.rx));
+     g_net.wake_fd = -1;
+@@ -486,16 +467,10 @@ void nc_net_run_end(void)
+ 
+ void nc_net_start(void)
+ {
+-    /* nc_net_wait_rx's deadline is CLOCK_MONOTONIC's: the condition's clock too
+-     * (with CLOCK_REALTIME's it was long past, and the NIC's thread spun) */
+-    pthread_condattr_t attr;
+-    pthread_condattr_init(&attr);
+-    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+     if (!g_net.cond_made) {
+-        pthread_cond_init(&g_net.rx_cond, &attr);
++        pthread_cond_init(&g_net.rx_cond, NULL);
+         g_net.cond_made = true;
+     }
+-    pthread_condattr_destroy(&attr);
+     /* debug: NC_NET="option option ..." over the front end's */
+     const char *env = getenv("NC_NET");
+     if (env) {
 diff --git a/native/net/net.h b/native/net/net.h
-index 5e9e4af853..9bdea92c94 100644
+index 5e9e4af853..a076ce1b94 100644
 --- a/native/net/net.h
 +++ b/native/net/net.h
 @@ -7,10 +7,10 @@
@@ -757,7 +872,20 @@ index 5e9e4af853..9bdea92c94 100644
   *   kai=HOST[:PORT]         kai: the XLink Kai engine (port 34523)
   *   pcap=PATH               debug: every frame sent and received, to a
   *                           capture file (Wireshark's)
-@@ -148,9 +147,7 @@ typedef struct NcNetConfig {
+@@ -113,8 +112,10 @@ bool nc_net_twin(void);
+  * taking it (a frame the guest has no buffer for yet stays queued). */
+ size_t nc_net_recv(uint8_t *buf, size_t cap);
+ size_t nc_net_peek(void);
+-/* The NIC's thread waits for a received frame, at most timeout_ns. */
+-void nc_net_wait_rx(uint64_t timeout_ns);
++/* The NIC's thread waits for a received frame, or for nc_net_wake_rx (one
++ * from before the wait too). */
++void nc_net_wait_rx(void);
++void nc_net_wake_rx(void);
+ 
+ 
+ /* ---- backends (native/net/nat.c, lan.c) ---- */
+@@ -148,9 +149,7 @@ typedef struct NcNetConfig {
      uint16_t lan_port;
      uint32_t lan_bcast;                 /* network order, 0: 255.255.255.255 */
      uint32_t lan_mask;                  /* network order, 0: not known */
