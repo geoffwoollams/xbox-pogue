@@ -7,6 +7,8 @@ import os
 import struct
 import sys
 
+if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
+    sys.exit("usage: images.py FOLDER")
 out = sys.argv[1]
 BASE, TEXT = 0x10000, 0x12000
 SECTOR = 2048
@@ -240,6 +242,32 @@ write("crashes.iso", disc([("default.xbe", program("Crashes", 0x54530005, "crash
 write("asks.iso", disc([("default.xbe", program("Asks", 0x54530006, "asks"))]))
 write("saves.iso", disc([("default.xbe", program("Saves", 0x54530008, "saves"))]))
 write("links.iso", disc([("default.xbe", program("Links", 0x54530007, "links"))]))
+# a program whose list of sections is just below where it is loaded, with a patch that asks where it lands, and a cheat file whose
+# check of the game's release points past its end: places that come out small again when something is added to them
+odd = bytearray(program("Wraps", 0x54530009))
+odd[0x120:0x124] = struct.pack("<I", BASE - 8)
+write("wraps.iso", disc([("default.xbe", bytes(odd))]))
+write("../patches/mods/54530009/Wraps {Misc} (NTSC) [Us].JMP", b"#\nsystem=Xbox\nversion=54530009\nauthor=Us\nnotes=\n#\n2000:00")
+
+
+def cheats(name, title, code, table=0):
+    """A cheat file with one cheat, as it is in memory: where its table and its code are at 0x16 and 0x1A"""
+    texts = name.encode() + b"\0"
+    at = 0x40 + len(code)
+    head = struct.pack("<10xIIIII", 0x30, at, at + 16, table or 0x40, 0x40 if table else 0).ljust(0x40, b"\0")
+    return head + code + struct.pack("<4I", at + 28, at + 28, at + 28, 0) + struct.pack("<3I", title, 0, 0) + texts
+
+
+check = b"\xbf\x14\x01\x01\x00\x8d\xb5" + struct.pack("<I", 0) + b"\x8d\x8d" + struct.pack("<I", 4) + b"\x8d\x95" + struct.pack("<I", 0xFFFFFFFE)
+check += b"\x2b\xce\x8b\x1d\x44\x01\x01\x00\xc1\xe9\x02\x81\x3f" + bytes(4) + b"\xc3" + bytes(16)
+write("../patches/cheats/54530009/check.etm", cheats("Check", 0x54530009, check))
+write("cheats.iso", disc([("default.xbe", program("Cheats", 0x5453000A))]))
+scrambled, less = bytearray(bytes(4) + b"ABCDEF-G\0\0" + cheats("Table", 0x5453000A, b"\xc3", 0xFFFFFFF0)), 0
+for each in range(4, len(scrambled)):
+    scrambled[each] = scrambled[each] + less & 0xFF
+    less += 3 + len(scrambled) - each
+scrambled[:4] = struct.pack("<I", (scrambled[0x27] + scrambled[0x2F] + scrambled[0x37] & 0xFF) * 0xFFFFFF & 0xFFFFFFFF)
+write("../patches/cheats/5453000A/table.xbtf", scrambled)
 write("odd/360.iso", disc([("default.xex", b"XEX2" + bytes(4000)), padding]))
 write("odd/360/default.xex", b"XEX2" + bytes(4000))
 write("odd/video.iso", disc([padding]))

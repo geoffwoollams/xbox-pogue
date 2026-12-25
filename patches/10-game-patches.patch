@@ -1,7 +1,95 @@
+diff --git a/native/app/mod_fit.c b/native/app/mod_fit.c
+index 5cbe132a46..de2dcbd25e 100644
+--- a/native/app/mod_fit.c
++++ b/native/app/mod_fit.c
+@@ -48,7 +48,7 @@ bool fit_read_xbe(int disc_fd, FitXbe *x)
+     bool ok = false;
+     if (f.size >= sizeof(h) && nc_disc_read(&d, &f, 0, h, sizeof(h)) && !memcmp(h, "XBEH", 4)) {
+         const uint32_t c = rd32(h + 0x118) - rd32(h + 0x104);
+-        if (c + 0xB0 <= sizeof(h)) {
++        if (c <= sizeof(h) - 0xB0) {
+             x->title_id = rd32(h + c + 8);
+             x->regions = rd32(h + c + 0xA0);
+             x->version = rd32(h + c + 0xAC);
+@@ -195,7 +195,7 @@ int fit_cheat_builds(const uint8_t *b, uint32_t size, uint32_t *times, int max,
+         }
+         found = true;
+         const uint32_t A = rd32(b + k + 7), B = rd32(b + k + 13), C = rd32(b + k + 19);
+-        if (B < A || B > size || C + 4 > size) {
++        if (B < A || B > size || C > size - 4) {
+             continue;
+         }
+         bool have_k = false;
+@@ -394,14 +394,14 @@ bool fit_ips_code(int disc_fd, const uint8_t *ips, size_t len, char *why, size_t
+          * the headers and what no section loads are taken as they are */
+         uint32_t raw = 0, rsize = 0;
+         bool code = false;
+-        for (uint32_t k = 0; k < nsec && secs + (k + 1) * 0x38 <= hsize; k++) {
++        for (uint32_t k = 0; k < nsec && secs <= hsize && (k + 1) * 0x38 <= hsize - secs; k++) {
+             const uint8_t *sh = hdr + secs + k * 0x38;
+             const uint32_t sraw = rd32(sh + 0xC), ssize = rd32(sh + 0x10);
+             if (rc->off >= sraw && rc->off < sraw + ssize) {
+                 const uint32_t na = rd32(sh + 0x14) - base;
+                 char name[9] = "";
+                 if (na < hsize) {
+-                    snprintf(name, sizeof(name), "%.8s", (const char *)hdr + na);
++                    snprintf(name, sizeof(name), "%.*s", (int)(hsize - na < 8 ? hsize - na : 8), (const char *)hdr + na);
+                 }
+                 code = (rd32(sh) & 4) && strncmp(name, ".rdata", 6) && strncmp(name, ".data", 5);
+                 raw = sraw;
+diff --git a/native/app/mod_jmp.c b/native/app/mod_jmp.c
+index 78a0cfc6aa..f5b8d81189 100644
+--- a/native/app/mod_jmp.c
++++ b/native/app/mod_jmp.c
+@@ -398,7 +398,7 @@ static uint32_t to_va(const uint8_t *x, uint32_t len, uint32_t o, uint32_t *va)
+     const uint32_t base = rd32(x + 0x104), hsize = rd32(x + 0x108), nsec = rd32(x + 0x11C);
+     const uint32_t secs = rd32(x + 0x120) - base;
+     uint32_t hdr_end = 0x1000;
+-    for (uint32_t k = 0; k < nsec && k < 256 && secs + (k + 1) * 0x38 <= len; k++) {
++    for (uint32_t k = 0; k < nsec && k < 256 && secs <= len && (k + 1) * 0x38 <= len - secs; k++) {
+         const uint32_t raw = rd32(x + secs + k * 0x38 + 0xC);
+         hdr_end = raw < hdr_end ? raw : hdr_end;
+     }
+@@ -407,7 +407,7 @@ static uint32_t to_va(const uint8_t *x, uint32_t len, uint32_t o, uint32_t *va)
+         *va = base + o;
+         return hdr_end - o;
+     }
+-    for (uint32_t k = 0; k < nsec && k < 256 && secs + (k + 1) * 0x38 <= len; k++) {
++    for (uint32_t k = 0; k < nsec && k < 256 && secs <= len && (k + 1) * 0x38 <= len - secs; k++) {
+         const uint8_t *sh = x + secs + k * 0x38;
+         const uint32_t sva = rd32(sh + 4), raw = rd32(sh + 0xC), rsize = rd32(sh + 0x10);
+         if (o >= raw && o - raw < rsize) {
 diff --git a/native/app/win_mods.c b/native/app/win_mods.c
-index dc97aec7c0..f761e07d9e 100644
+index dc97aec7c0..9538abe3cd 100644
 --- a/native/app/win_mods.c
 +++ b/native/app/win_mods.c
+@@ -77,7 +77,7 @@ static bool game_key(int disc_fd, char *key, size_t n)
+         memcpy(&base, h + 0x104, 4);
+         memcpy(&cert, h + 0x118, 4);
+         const uint32_t c = cert - base;
+-        if (c + 0xB0 <= sizeof(h)) {
++        if (c <= sizeof(h) - 0xB0) {
+             uint32_t tid, ver;
+             memcpy(&tid, h + c + 8, 4);
+             memcpy(&ver, h + c + 0xAC, 4);
+@@ -282,7 +282,7 @@ static int ips_patches(FILE *out, int disc_fd, const char *path, const char *id,
+                     va = base + o;
+                     mapped = true;
+                 }
+-                for (uint32_t k = 0; !mapped && k < nsec && secs + (k + 1) * 0x38 <= hsize; k++) {
++                for (uint32_t k = 0; !mapped && k < nsec && secs <= hsize && (k + 1) * 0x38 <= hsize - secs; k++) {
+                     const uint8_t *sh = hdr + secs + k * 0x38;
+                     uint32_t sva, raw, rsize;
+                     memcpy(&sva, sh + 4, 4);
+@@ -428,7 +428,7 @@ static int widescreen_patches(FILE *out, int disc_fd, const WsPatch *w, const ch
+     memcpy(&secs, x + 0x120, 4);
+     secs -= base;
+     int hits = 0;
+-    for (uint32_t k = 0; k < nsec && k < 256 && secs + (k + 1) * 0x38 <= len; k++) {
++    for (uint32_t k = 0; k < nsec && k < 256 && secs <= len && (k + 1) * 0x38 <= len - secs; k++) {
+         const uint8_t *sh = x + secs + k * 0x38;
+         uint32_t sva, raw, rsize;
+         memcpy(&sva, sh + 4, 4);
 @@ -599,7 +599,31 @@ static bool jmp_widescreen(const char *id)
          low[i] = (char)tolower((unsigned char)id[i]);
      }
@@ -64,3 +152,36 @@ index ff30d07da6..8c7c02bc18 100644
  /* The database patches a newer package took away (exe_dir\mods\removed.txt)
   * deleted where they're still the database's copy; once a run. */
  void nc_win_mods_cleanup(const char *exe_dir);
+diff --git a/native/core/mods.c b/native/core/mods.c
+index 772cc48fb5..61a9a63a9c 100644
+--- a/native/core/mods.c
++++ b/native/core/mods.c
+@@ -77,13 +77,13 @@ static bool xbe_offset(const HleXbeInfo *x, uint32_t va, uint32_t len, uint32_t
+         hdr_end = MIN(hdr_end, x->sections[i].raw_off);
+     }
+     hdr_end = MAX(hdr_end, x->sizeof_headers);
+-    if (va >= x->base && va - x->base + len <= hdr_end) {
++    if (va >= x->base && (uint64_t)(va - x->base) + len <= hdr_end) {
+         *off = va - x->base;
+         return true;
+     }
+     for (unsigned i = 0; i < x->nsections; i++) {
+         const HleXbeSection *s = &x->sections[i];
+-        if (va >= s->va && va - s->va + len <= s->raw_size) {
++        if (va >= s->va && (uint64_t)(va - s->va) + len <= s->raw_size) {
+             *off = s->raw_off + (va - s->va);
+             return true;
+         }
+diff --git a/native/core/xcheat.c b/native/core/xcheat.c
+index 644b7bf655..288719cbe4 100644
+--- a/native/core/xcheat.c
++++ b/native/core/xcheat.c
+@@ -267,7 +267,7 @@ static uint32_t install_one(struct NcKernel *k, struct NcVm *vm, uint32_t entry,
+     if (x.xbtf && rd32(t + 0x1A)) {
+         /* its helpers, where its table has none of its own */
+         const uint32_t table = rd32(t + 0x16);
+-        if (table + 24 <= x.size) {
++        if (table <= x.size && x.size - table >= 24) {
+             uint8_t *slot = t + table;
+             const uint32_t smbus = PUT(k_sm_bus, sizeof(k_sm_bus));
+             const uint32_t patch = PUT(k_patch_it_toy, sizeof(k_patch_it_toy));

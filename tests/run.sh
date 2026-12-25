@@ -43,6 +43,7 @@ is "no patches" "$(patches "$work/none" "$work/discs/Test Game.iso" d)" "[]"
 is patches "$(patches "$work" "$work/discs/Test Game.iso" 'sorted((p["kind"], p["name"], p["author"], p["description"]) for p in d)')" \
     "[('cheat', 'Always blue', '', 'Every frame'), ('frame rate', 'Blue', 'Us', 'Turns it blue.'), ('other', 'Offset', '', ''), ('widescreen', 'Widescreen (Someone)', 'Someone Else', 'Blue too')]"
 is "patches for another game" "$(patches "$work" "$work/discs/quits.iso" d)" "[]"
+is "patches with places that wrap around" "$(patches "$work" "$work/discs/wraps.iso" '[p["name"] for p in d]')" "['Check']"
 is "patches for a wrong file" "$(patches "$work" "$work/discs/odd/text.txt" 'd["error"]["code"]')" not-a-game
 "$program" controllers > "$work/controllers.json"; is controllers "$(json "$work/controllers.json" 'type(d).__name__')" list
 "$program" nonsense 2> /dev/null; is "a command that isn't one" $? 2
@@ -195,6 +196,12 @@ blue() { # NAME PATCH
     [ -z "$2" ] && { [ "${red:-0}" -gt 240 ] && [ "${blue:-99}" -lt 20 ] && ok || bad "$1: $red $blue isn't red"; }
 }
 blue patch-mod Blue; blue patch-jmp "Widescreen (Someone)"; blue patch-ips Offset; blue patch-code "Always blue"; blue patch-off ""
+# a cheat file whose table is said to be just below it
+mkdir -p "$work/patch-table/data"; cp -r "$work/patches" "$work/patch-table/data/"
+play patch-table "$work/discs/cheats.iso" 0 --patch Table <<< "200 shot @1.png
+400 quit"
+read -r red _ _ <<< "$(colour "$work/patch-table/1.png")"; [ "${red:-0}" -gt 240 ] && ok || bad "the picture with a cheat file"
+log patch-table "cheats: .*1 of 1 options on"
 # a repair in the folder beside the program is on without being chosen, and isn't in the list
 repaired=$work/repaired; mkdir -p "$repaired"; cp "$program" "$repaired/xbox-pogue"
 for folder in "$work"/patches/mods/*/"blue 60fps"; do

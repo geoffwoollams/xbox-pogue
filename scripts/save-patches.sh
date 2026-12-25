@@ -23,7 +23,7 @@ save 06-graphics.patch hw/xbox/hle/vk/{draw,surf,back}.c hw/xbox/hle/vk/back_int
 save 07-processor.patch native/cpu native/compat native/hle native/core/{core,fault_win,xdvdfs}.c
 save 08-kernel.patch native/kernel
 save 09-sound-and-controllers.patch native/dev/apu/vp/vp.c native/dev/apu/state.c native/dev/apu/dsp native/dev/{ohci,xid}.c native/dev/usb.h
-save 10-game-patches.patch native/app/win_mods.c native/app/win_mods.h
+save 10-game-patches.patch native/app/{win_mods,mod_jmp,mod_fit}.* native/core/{mods,xcheat}.c
 save 11-network.patch native/net native/dev/nvnet.c
 # nothing left out
 left=$(comm -23 <(changes --name-only | sort) <(sed -n 's|^diff --git a/.* b/||p' patches/*.patch | sort))
