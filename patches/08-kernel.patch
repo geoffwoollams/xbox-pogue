@@ -1,5 +1,5 @@
 diff --git a/native/kernel/io.c b/native/kernel/io.c
-index 20d04ac458..b590a35f12 100644
+index 20d04ac458..fb4b975384 100644
 --- a/native/kernel/io.c
 +++ b/native/kernel/io.c
 @@ -888,10 +888,20 @@ static void remove_tree(const char *path, bool self);
@@ -133,7 +133,28 @@ index 20d04ac458..b590a35f12 100644
  }
  
  /* NtQueryDirectoryFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation,
-@@ -4805,6 +4854,7 @@ void nc_io_stop(NcKernel *k)
+@@ -4659,6 +4708,10 @@ bool nc_file_state_load(NcRd *r, unsigned v)
+     memset(g_fs_cache, 0, sizeof(g_fs_cache));
+     memset(g_links, 0, sizeof(g_links));
+     nc_recs_get(r, &nc_rec_NcLink, g_links, sizeof(g_links[0]), MAX_LINKS, v);
++    for (unsigned i = 0; i < MAX_LINKS; i++) {
++        /* a damaged state's names end too */
++        g_links[i].name[sizeof(g_links[i].name) - 1] = g_links[i].target[sizeof(g_links[i].target) - 1] = 0;
++    }
+     bool ok = !r->fail && st.nfiles <= MAX_FILES;
+     for (unsigned n = 0; ok && n < st.nfiles; n++) {
+         const uint32_t i = nc_rd_u32(r);
+@@ -4683,6 +4736,9 @@ bool nc_file_state_load(NcRd *r, unsigned v)
+                 break;
+             }
+             nc_recs_get(r, &nc_rec_DirEntry, nf->listing, sizeof(DirEntry), nf->nlisting, v);
++            for (unsigned e = 0; e < nf->nlisting; e++) {
++                nf->listing[e].name[sizeof(nf->listing[e].name) - 1] = 0;
++            }
+         }
+         nf->fd = -1;
+         if (!host_from_state(nf->host, sizeof(nf->host)) || !host_from_state(nf->old_path, sizeof(nf->old_path))) {
+@@ -4805,6 +4861,7 @@ void nc_io_stop(NcKernel *k)
      }
      g_nheld = 0;
      memset(g_file_jobs, 0, sizeof(g_file_jobs));
@@ -141,7 +162,7 @@ index 20d04ac458..b590a35f12 100644
      __atomic_store_n(&g_io_hurry, false, __ATOMIC_RELEASE);
      /* the title's files closed as its closes do, the closer's thread gone
       * once every close is done */
-@@ -4879,6 +4929,7 @@ void nc_io_end(void)
+@@ -4879,6 +4936,7 @@ void nc_io_end(void)
          r->got = 0;
      }
      memset(g_file_jobs, 0, sizeof(g_file_jobs));
