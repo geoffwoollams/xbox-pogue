@@ -284,6 +284,27 @@ void Screenshot()
   TakePicture(path, false, true);
 }
 
+bool PadsOpen()
+{
+  int count = 0;
+  SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+  const bool open = ids && std::any_of(ids, ids + count, [](SDL_JoystickID id) { return SDL_GetJoystickFromID(id) != nullptr; });
+  SDL_free(ids);
+  return open;
+}
+
+// Until there is an event, for `most` milliseconds. With an open controller SDL's own wait looks at it a thousand times a second
+void WaitWithPads(int most)
+{
+  const uint64_t until = SDL_GetTicks() + uint64_t(most);
+  for (uint64_t now = SDL_GetTicks(); now < until; now = SDL_GetTicks())
+  {
+    SDL_Delay(Uint32(std::min<uint64_t>(until - now, 8)));
+    SDL_PumpEvents();
+    if (SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST)) return;
+  }
+}
+
 // ---- the menu and the window
 
 // The menu pauses the game, but not one played with other consoles: they don't wait, and would drop this one. A match may be
@@ -751,7 +772,9 @@ void Loop()
     {
       // Nothing moves but the menu
       const int32_t change = pogue_overlay_next_change(r.overlay);
-      if (SDL_WaitEventTimeout(&event, script::Active() ? 15 : change < 0 ? 100 : std::clamp(change, 1, 100))) DoEvent(event);
+      const int wait = script::Active() ? 15 : change < 0 ? 100 : std::clamp(change, 1, 100);
+      if (PadsOpen()) WaitWithPads(wait);
+      else if (SDL_WaitEventTimeout(&event, wait)) DoEvent(event);
     }
     while (SDL_PollEvent(&event)) DoEvent(event);
     pogue_overlay_sdl3_update(r.helper);
