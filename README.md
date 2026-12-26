@@ -13,7 +13,7 @@ It has the same title bar and in-game menu as Pogue's other runners. View+B on a
 menu button opens the menu: pause, save and load states, volume, screenshot and quit. In full screen the title bar slides
 down when the mouse reaches the top.
 
-It is one program of about 13 MB for 64-bit Linux, on x86_64 or ARM64 (experimental), and needs a graphics card with
+It is one program of about 13 MB for 64-bit Linux on x86-64, and needs a graphics card with
 Vulkan. It needs no BIOS and no files from a console.
 
 ## Using it
@@ -37,6 +37,23 @@ The [wiki](https://github.com/geoffwoollams/xbox-pogue/wiki) has the rest:
 Games with System Link find other computers by themselves, on the same network or over a VPN such as Tailscale: start the game on
 each, and choose System Link in its menu. A firewall has to let UDP ports 3075 to 3082 in.
 [More about it](https://github.com/geoffwoollams/xbox-pogue/wiki/Playing-together)
+
+## Compared to xbased
+
+- A game starts from Pogue or with one command, without a dashboard or library, and has the same title bar and menu as Pogue's other games.
+- System Link finds other computers on every network this one is on, VPNs such as Tailscale among them. Several copies can play on one
+  computer, and each player has a name.
+- No connections to the internet.
+- Repaired, among others: some pictures that turned white, looping sounds that played slightly off pitch, games left waiting for ever on a
+  part of themselves that had ended, and a crash on desktops without a clipboard.
+- With System Link on, the network chip sleeps until there is something to do, instead of waking the processor 50 times a second.
+- Damaged saved states, patch files and cheat files are checked more closely.
+
+## Thanks
+
+To [crazyriddler](https://github.com/crazyriddler), who makes [xbased](https://github.com/crazyriddler/xbased), and to everyone xbased thanks,
+above all the developers of [xemu](https://xemu.app) and [hakuX](https://github.com/rfandango/hakuX). To the authors of SDL, glslang, Zydis
+and the other libraries.
 
 ## Licences
 
