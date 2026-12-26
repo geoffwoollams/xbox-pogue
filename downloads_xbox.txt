@@ -11,3 +11,5 @@
 # scripts/release.sh writes the entries.
 #
 # ---- entries
+
+runtime v0.1.0 5c6e3f078d1d2935364ed455095c9ae2b5b2103f63d56734e295a958edbd2e89 0 https://github.com/geoffwoollams/xbox-pogue/releases/download/v0.1.0/xbox-pogue-x86_64.tar.xz
