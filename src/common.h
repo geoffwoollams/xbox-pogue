@@ -22,7 +22,7 @@ void Log(const char* format, ...) __attribute__((format(printf, 1, 2)));
 void StartLog();
 int LogFile();
 
-// XBOX_POGUE_DATA, or xbox-pogue in the desktop's folder for data
+// XBOX_POGUE_DATA, or pogue/runnerdata/xbox-pogue in the desktop's folder for data
 fs::path DataFolder();
 
 // The whole file or nothing: it is written beside the old one, and takes its place when it is on the disk
