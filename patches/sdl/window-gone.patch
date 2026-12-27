@@ -1,0 +1,14 @@
+diff --git a/src/video/x11/SDL_x11window.c b/src/video/x11/SDL_x11window.c
+index 64dff5e..befbdb5 100644
+--- a/src/video/x11/SDL_x11window.c
++++ b/src/video/x11/SDL_x11window.c
+@@ -107,7 +107,8 @@ static bool X11_IsWindowMapped(SDL_VideoDevice *_this, SDL_Window *window)
+ {
+     SDL_WindowData *data = window->internal;
+     SDL_VideoData *videodata = _this->internal;
+-    XWindowAttributes attr;
++    // xbox-pogue: nothing is filled in for a window that is gone
++    XWindowAttributes attr = { .map_state = IsUnmapped };
+ 
+     X11_XGetWindowAttributes(videodata->display, data->xwindow, &attr);
+     if (attr.map_state != IsUnmapped) {
