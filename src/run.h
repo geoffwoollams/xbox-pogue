@@ -83,6 +83,11 @@ bool run_stop_builds(unsigned *made);
 void run_quit(void);
 bool run_halted(void);
 
+/* Whether something is being written that would be cut short: a saved state, or the game's files at a run's end. Any thread. */
+bool run_writes(void);
+/* Before the process ends while the run is stuck: what the game has written is on its way to the disk, this many milliseconds
+ * at most. Whether all is. Any thread. */
+bool run_finish_files(int milliseconds);
 /* For tests. Shaders made beside the game take this much longer; the next stop never ends. */
 void run_slow_shaders(int milliseconds);
 void run_get_stuck(void);

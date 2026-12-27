@@ -139,7 +139,7 @@ index 5514d3939f..a08785517f 100644
 +    return true;
 +}
 diff --git a/native/state/save.c b/native/state/save.c
-index 432f510ca3..9fa9959c7e 100644
+index 432f510ca3..f76034455d 100644
 --- a/native/state/save.c
 +++ b/native/state/save.c
 @@ -36,7 +36,7 @@
@@ -170,6 +170,66 @@ index 432f510ca3..9fa9959c7e 100644
  
  static const char *capture(NcKernel *k, const NcFrame *f, bool idle)
  {
+@@ -231,6 +234,9 @@ static const char *capture(NcKernel *k, const NcFrame *f, bool idle)
+     return err;
+ }
+ 
++/* xbox-pogue: a state is being taken, or its file written (atomic) */
++static bool g_writes;
++
+ void nc_state_cpu_work(NcKernel *k, const NcFrame *f, bool idle)
+ {
+     pthread_mutex_lock(&g_req.mu);
+@@ -241,7 +247,11 @@ void nc_state_cpu_work(NcKernel *k, const NcFrame *f, bool idle)
+     if (!take) {
+         return;
+     }
++    __atomic_store_n(&g_writes, true, __ATOMIC_RELEASE);
+     const char *r = capture(k, f, idle);
++    if (r) {
++        __atomic_store_n(&g_writes, false, __ATOMIC_RELEASE);
++    }
+     pthread_mutex_lock(&g_req.mu);
+     g_req.result = r;
+     g_req.taking = false;
+@@ -250,9 +260,15 @@ void nc_state_cpu_work(NcKernel *k, const NcFrame *f, bool idle)
+     pthread_mutex_unlock(&g_req.mu);
+ }
+ 
++bool nc_state_save_writes(void)
++{
++    return __atomic_load_n(&g_writes, __ATOMIC_ACQUIRE);
++}
++
+ const char *nc_state_save_finish(void)
+ {
+     if (!g_img) {
++        __atomic_store_n(&g_writes, false, __ATOMIC_RELEASE);
+         return "no state taken";
+     }
+     const uint64_t t0 = mono_ns();
+@@ -262,6 +278,7 @@ const char *nc_state_save_finish(void)
+     if (!err) {
+         nc_cache_gc(g_img_path);            /* the copies only replaced states used */
+     }
++    __atomic_store_n(&g_writes, false, __ATOMIC_RELEASE);
+     nc_log("xbased-native-state", "save %s: %s in %.0f ms (%.1f MiB), the game going on", g_img_path,
+            err ? err : "written", (mono_ns() - t0) / 1e6, bytes / 1048576.0);
+     return err;
+diff --git a/native/state/save.h b/native/state/save.h
+index 6871b319d4..27cd123c11 100644
+--- a/native/state/save.h
++++ b/native/state/save.h
+@@ -26,6 +26,9 @@ void nc_state_set_core_version(const char *name);
+  * thread. */
+ const char *nc_state_save_begin(const char *path);
+ const char *nc_state_save_finish(void);
++/* xbox-pogue: whether a state is being taken or written: not while it is only
++ * asked of a console that may be stuck. Any thread. */
++bool nc_state_save_writes(void);
+ 
+ /* After nc_core_boot booted the state's XBE (the header's xbe_path): the
+  * state replaces it. NULL, or why not (then the core must stop: what the
 diff --git a/native/state/sections.h b/native/state/sections.h
 index c9f2086139..7a651395e4 100644
 --- a/native/state/sections.h

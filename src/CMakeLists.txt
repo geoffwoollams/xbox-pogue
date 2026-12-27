@@ -133,7 +133,7 @@ set(POGUE_OVERLAY_DEMO OFF)
 add_subdirectory(${POGUE_OVERLAY} pogue-overlay)
 
 # ---- the program
-add_executable(xbox-pogue main.cpp common.cpp discs.cpp game.cpp icon.cpp input.cpp patches.cpp run.c script.cpp settings.cpp)
+add_executable(xbox-pogue main.cpp common.cpp discs.cpp game.cpp icon.cpp input.cpp patches.cpp run.c script.cpp settings.cpp watch.cpp)
 target_compile_definitions(xbox-pogue PRIVATE XBOX_POGUE_VERSION="${XBOX_POGUE_VERSION}")
 target_compile_options(xbox-pogue PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-unused-function
   -Wno-missing-field-initializers)

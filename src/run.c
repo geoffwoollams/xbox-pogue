@@ -18,6 +18,7 @@
 #include "native/core/options.h"
 #include "native/dev/dev.h"
 #include "native/dev/usb.h"
+#include "native/kernel/kernel.h"
 #include "hw/xbox/hle/vk/pipeasync.h"
 #include "native/hle/hle_native.h"
 #include "native/state/save.h"
@@ -288,6 +289,17 @@ void run_get_stuck(void)
 const char *run_stop_step(void)
 {
     return nc_core_end_step;
+}
+
+bool run_writes(void)
+{
+    const char *const step = nc_core_end_step;
+    return nc_state_save_writes() || nc_io_stops() || (step && strcmp(step, "the kernel's stop") == 0);
+}
+
+bool run_finish_files(int milliseconds)
+{
+    return nc_io_finish(milliseconds);
 }
 
 void run_set_paused(bool paused)

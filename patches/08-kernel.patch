@@ -1,5 +1,5 @@
 diff --git a/native/kernel/io.c b/native/kernel/io.c
-index 20d04ac458..fb4b975384 100644
+index 20d04ac458..3e3660f3e9 100644
 --- a/native/kernel/io.c
 +++ b/native/kernel/io.c
 @@ -888,10 +888,20 @@ static void remove_tree(const char *path, bool self);
@@ -154,7 +154,51 @@ index 20d04ac458..fb4b975384 100644
          }
          nf->fd = -1;
          if (!host_from_state(nf->host, sizeof(nf->host)) || !host_from_state(nf->old_path, sizeof(nf->old_path))) {
-@@ -4805,6 +4861,7 @@ void nc_io_stop(NcKernel *k)
+@@ -4774,9 +4830,43 @@ static void job_drop(NcKernel *k, DiscJob *j)
+     j->data = NULL;
+ }
+ 
++static bool g_io_stops;         /* atomic */
++
++bool nc_io_stops(void)
++{
++    return __atomic_load_n(&g_io_stops, __ATOMIC_ACQUIRE);
++}
++
++/* Nothing of the kernel's is touched: its thread may be anywhere. */
++bool nc_io_finish(int ms)
++{
++    __atomic_store_n(&g_io_hurry, true, __ATOMIC_RELEASE);
++    for (const uint64_t until = mono_ns() + (uint64_t)(ms > 0 ? ms : 0) * 1000000;;) {
++        bool idle = true;
++        for (unsigned d = 0; d < 2; d++) {
++            Reader *const r = &g_readers[d];
++            if (pthread_mutex_trylock(&r->mu)) {
++                idle = false;
++                continue;
++            }
++            bool writes = r->cur && r->cur->write;
++            for (unsigned i = 0; i < r->n; i++) {
++                writes |= r->q[(r->head + i) % DISC_JOBS].write;
++            }
++            pthread_mutex_unlock(&r->mu);
++            idle &= !writes;
++        }
++        if (idle || mono_ns() >= until) {
++            return idle;
++        }
++        usleep(1000);
++    }
++}
++
+ void nc_io_stop(NcKernel *k)
+ {
+     const uint64_t t0 = mono_ns();
++    __atomic_store_n(&g_io_stops, true, __ATOMIC_RELEASE);
+     /* The drives do the jobs they were given, without the drive's time (a
+      * write of the title's save lands whole, as the console's reboot lets
+      * it), and their threads go. */
+@@ -4805,6 +4895,7 @@ void nc_io_stop(NcKernel *k)
      }
      g_nheld = 0;
      memset(g_file_jobs, 0, sizeof(g_file_jobs));
@@ -162,7 +206,15 @@ index 20d04ac458..fb4b975384 100644
      __atomic_store_n(&g_io_hurry, false, __ATOMIC_RELEASE);
      /* the title's files closed as its closes do, the closer's thread gone
       * once every close is done */
-@@ -4879,6 +4936,7 @@ void nc_io_end(void)
+@@ -4836,6 +4927,7 @@ void nc_io_stop(NcKernel *k)
+ #endif
+     nc_log("xbased-native-io", "the run ends: the title's files let go of (%u open), the drives' threads gone, %.1f ms",
+            n, (double)(mono_ns() - t0) / 1e6);
++    __atomic_store_n(&g_io_stops, false, __ATOMIC_RELEASE);
+ }
+ 
+ void nc_io_end(void)
+@@ -4879,6 +4971,7 @@ void nc_io_end(void)
          r->got = 0;
      }
      memset(g_file_jobs, 0, sizeof(g_file_jobs));
@@ -219,7 +271,7 @@ index 61c90204ec..9a0300fad6 100644
          break;
      default:
 diff --git a/native/kernel/kernel.h b/native/kernel/kernel.h
-index 10412e1ff9..da4c2621ed 100644
+index 10412e1ff9..e8f8f22583 100644
 --- a/native/kernel/kernel.h
 +++ b/native/kernel/kernel.h
 @@ -625,6 +625,9 @@ void nc_ke_wake(NcKernel *k, NcThread *t, uint32_t status);
@@ -232,7 +284,18 @@ index 10412e1ff9..da4c2621ed 100644
  /* A timer object out of the timer queue before its memory goes (ob.c). */
  void nc_timer_forget(NcKernel *k, uint32_t timer);
  
-@@ -815,6 +818,8 @@ void nc_io_close(NcKernel *k, uint32_t object);
+@@ -773,6 +776,10 @@ void nc_io_raw_forget(void);
+ /* io.c: the drives' readers finish their jobs, the title's files are let go
+  * of, the closer and the partitions' scan stop; their threads joined. */
+ void nc_io_stop(NcKernel *k);
++/* xbox-pogue, any thread: whether nc_io_stop is at it; and before a process
++ * whose run is stuck ends, the writes the drives were given done, within ms */
++bool nc_io_stops(void);
++bool nc_io_finish(int ms);
+ /* Each module's run state freed and back to a fresh process's. relaunch: the
+  * run's handoff (the launch page, the kept memory, the RAM) stays. */
+ void nc_io_end(void);
+@@ -815,6 +822,8 @@ void nc_io_close(NcKernel *k, uint32_t object);
  /* Completes the overlapped disc reads the reader thread finished (cheap when
   * none did): on every kernel entry and in the scheduler's loop. */
  void nc_io_poll(NcKernel *k);

@@ -395,10 +395,10 @@ part 7; } > "$work/7.log" 2>&1 &
 
 # The program ends at once whatever the graphics driver is still doing, and what it kept is whole
 { passed=0 failed=0
-quick() { # but for what a busy disk takes to have the game's files
+quick() { # NAME [MILLISECONDS], but for what a busy disk takes to have the game's files
     local took disk; took=$(cat "$work/$1/took")
     disk=$(sed -n "s/.*the run ends: the title's files let go of.*gone, \([0-9]*\)\..* ms$/\1/p" "$work/$1/data/log.txt" | tail -1)
-    [ $((took - ${disk:-0})) -lt 2500 ] && ok || bad "$1 took $took ms to end, ${disk:-0} of them for the disk"
+    [ $((took - ${disk:-0})) -lt "${2:-2500}" ] && ok || bad "$1 took $took ms to end, ${disk:-0} of them for the disk"
 }
 whole() { is "$1: the file it was saving" "$(python3 -I -c 'import sys
 data = open(sys.argv[1], "rb").read()
@@ -409,6 +409,11 @@ for how in quit close term; do
 150 $how"
     quick "ends-$how"; whole "ends-$how"
 done
+# also with the window's thread stuck, or with the game
+TERM_AT="script: frozen" play ends-frozen "$work/discs/saves.iso" 0 <<< "150 freeze"
+quick ends-frozen; whole ends-frozen; log ends-frozen "without the window's thread"
+TERM_AT="script: stuck" play ends-stuck "$work/discs/saves.iso" 0 <<< "150 stick"
+quick ends-stuck 8000; whole ends-stuck # (two seconds, and five more if its threads wait for their turn on a busy computer)
 # what it left: a state saved the moment before, the shaders and the console's settings
 play ends-state "$game" 0 <<< "1 slow 20000
 100 save 1

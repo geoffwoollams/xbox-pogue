@@ -7,6 +7,7 @@
 #include "run.h"
 #include "script.h"
 #include "settings.h"
+#include "watch.h"
 
 #include <SDL3/SDL_vulkan.h>
 #include <pogue_overlay_sdl3.h>
@@ -27,6 +28,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <iterator>
+#include <map>
 #include <thread>
 #include <utility>
 
@@ -35,13 +38,13 @@ namespace pogue {
 namespace {
 
 constexpr uint64_t MOUSE_IDLE = 3000;  // milliseconds
-constexpr int LONGEST_STOP = 6;        // seconds; Pogue ends a runner by force after 8
 int s_longest_change = 60;             // seconds in which nothing gets done, from one run to the next (tests shorten it)
 constexpr int LONGEST_BUILD = 600;     // the same, while the graphics driver makes a shader
 constexpr uint64_t LONGEST_QUIET = 30000; // milliseconds in which linked consoles may say nothing in the middle of a match
 constexpr uint64_t SHOW_LOADING = 700; // milliseconds without a picture
 
 volatile std::sig_atomic_t s_told_to_end;
+void ToldToEnd() { s_told_to_end = 1, watch::End(); }
 volatile std::sig_atomic_t s_over; // the game ended well and all is saved: only the program is left to end
 
 // A picture asked of the presenter, which has it a moment later
@@ -83,7 +86,7 @@ struct Runner
   std::string error_code, error; // the game ended by one
 
   std::thread saving;
-  std::atomic<bool> saved{false};
+  std::atomic<bool> saved{false}, saves{false};
   std::string save_problem;
   int save_slot = -1;
   bool save_for_menu = false;
@@ -133,7 +136,7 @@ void Crashed(int number, siginfo_t* info, void* context)
 void HandleSignals()
 {
   struct sigaction end{};
-  end.sa_handler = [](int) { s_told_to_end = 1; };
+  end.sa_handler = [](int) { ToldToEnd(); };
   for (const int number : {SIGTERM, SIGINT, SIGHUP}) sigaction(number, &end, nullptr);
   // xbased puts one of its own before that for SIGSEGV and SIGBUS, and passes on what isn't its
   struct sigaction crash{};
@@ -174,7 +177,7 @@ bool LoadState(int slot);
 
 void SaveState(int slot, bool for_menu)
 {
-  if (r.saving.joinable() || !run_can_save())
+  if (r.saving.joinable() || watch::Ending() || !run_can_save())
   {
     Log("error state %d: can't be saved now", slot + 1);
     if (for_menu) pogue_overlay_state_result(r.overlay, false);
@@ -182,13 +185,14 @@ void SaveState(int slot, bool for_menu)
   }
   r.save_slot = slot;
   r.save_for_menu = for_menu;
-  r.saved = false;
+  r.saved = false, r.saves = true;
   r.saving = std::thread([path = StateFile(slot).string()] {
+    watch::NameThread();
     const uint64_t start = SDL_GetTicks();
     const char* wrong = run_save_state(path.c_str());
     r.save_problem = wrong ? wrong : "";
     Log("state %d: %s in %d ms", r.save_slot + 1, wrong ? wrong : "saved", int(SDL_GetTicks() - start));
-    r.saved = true;
+    r.saved = true, r.saves = false;
   });
 }
 
@@ -198,6 +202,15 @@ void FinishSaving()
   r.saving.join();
   ShowSlot(r.save_slot);
   if (r.save_for_menu) pogue_overlay_state_result(r.overlay, r.save_problem.empty());
+}
+
+// What the run is at. The end can come at any time, and not from the window's thread if that is stuck
+enum { NOT_YET, GOING, STOPPING, CHANGING, ENDING };
+std::atomic<int> s_phase{NOT_YET};
+void Enter(int phase, int from)
+{
+  if (!s_phase.compare_exchange_strong(from, phase))
+    for (;;) pause(); // the program is being ended meanwhile
 }
 
 bool StartRun(const char* state, bool relaunch)
@@ -225,7 +238,7 @@ bool StartRun(const char* state, bool relaunch)
   run_set_players(r.players = input::Players());  // (xbased forgets them when a run ends)
   if (!r.starting) r.starting = SDL_GetTicks();
   r.frames_before = run_frames();
-  if (run_start(&start, &bad)) return true;
+  if (run_start(&start, &bad)) return s_phase = GOING, true;
   if (bad) r.error_code = "bad-setting", r.error = std::string("there is no setting ") + bad;
   else r.error_code = "cant-start", r.error = "the game could not be started";
   return false;
@@ -473,13 +486,12 @@ int s_lock = -1; // the data folder's lock
 // What the process leaves is cleared away by its last thread: gigabytes of the console's memory, and the graphics driver's
 // files. That would be one of xbased's, whose low priority can't be raised again: on a busy computer it took 14 seconds. So
 // there is a process beside this one with the same memory and files, of normal priority, that ends after it
-[[noreturn]] void Leave(int status)
+[[noreturn]] void LeaveNow(int status)
 {
   static std::atomic<bool> leaving{false};
-  while (leaving.exchange(true)) pause(); // another thread is at it
+  if (leaving.exchange(true)) _exit(status); // another thread is at it, and stuck there
   alignas(16) static char stack[16384];
   static pollfd self;
-  std::fflush(nullptr);
   if (s_lock >= 0) flock(s_lock, LOCK_UN);
   self = {int(syscall(SYS_pidfd_open, getpid(), 0)), POLLIN, 0};
   const auto wait = [](void*) {
@@ -488,6 +500,12 @@ int s_lock = -1; // the data folder's lock
   };
   if (self.fd >= 0) clone(wait, stack + sizeof stack, CLONE_VM | CLONE_FILES, nullptr);
   _exit(status);
+}
+
+[[noreturn]] void Leave(int status)
+{
+  std::fflush(nullptr);
+  LeaveNow(status);
 }
 
 // ---- one run after another
@@ -563,23 +581,117 @@ void LetWindowGo()
   Leave(status);
 }
 
-// The program ends with the game: what has to be kept is finished, and nothing else is waited for
+// The program ends with the game: what has to be kept is finished, and nothing else is waited for (watch.h)
+std::atomic<bool> s_failed; // with r.error
 [[noreturn]] void Quit()
 {
+  s_failed = !r.error.empty();
+  watch::End();
   Log(s_told_to_end ? "told to end" : "ending");
   HideWindow();
+  if (s_phase.exchange(ENDING) == ENDING)
+    for (;;) pause(); // without this thread, which was stuck
   FinishSaving();
   s_over = r.error.empty();
-  std::thread([] {
-    SDL_Delay(LONGEST_STOP * 1000);
-    Log("error the program's end isn't waited for: %s", RunsEnd::Name(run_stop_step()));
-    if (!r.error.empty()) Fail(r.error_code.c_str(), r.error);
-    Leave(r.error.empty() ? 0 : 1);
-  }).detach();
   run_quit();
   Log("ended after %d s", int(SDL_GetTicks() / 1000));
   if (!r.error.empty()) Fail(r.error_code.c_str(), r.error);
   End(r.error.empty() ? 0 : 1);
+}
+
+// The same without the window's thread, and without what that may hold: the window and the menu
+void QuitWithoutWindow()
+{
+  int phase = s_phase;
+  while (phase != ENDING)
+  {
+    // (while a run is made or taken apart it can't be ended)
+    if (phase != GOING && !(phase == STOPPING && run_halted())) SDL_Delay(5), phase = s_phase;
+    else if (s_phase.compare_exchange_strong(phase, ENDING))
+    {
+      while (r.saves) SDL_Delay(5);
+      run_quit();
+      Log("ended after %d s, without the window's thread", int(SDL_GetTicks() / 1000));
+      if (s_failed) Fail(r.error_code.c_str(), r.error), std::fflush(stdout);
+      LeaveNow(s_failed ? 1 : 0);
+    }
+  }
+}
+
+void QuitByForce(long most)
+{
+  Log("error the program's end isn't waited for: %s%s", RunsEnd::Name(run_stop_step()), s_phase == ENDING ? "" : ", with the window's thread stuck");
+  static std::atomic<bool> said{false};
+  // (on threads of their own: what is stuck may hold what they need)
+  std::thread([] {
+    if (s_failed) Fail(r.error_code.c_str(), r.error), std::fflush(stdout);
+    said = true;
+  }).detach();
+  if (!run_finish_files(int(most))) Log("error the game's files aren't all written");
+  for (int i = 0; i < 50 && !said; ++i) SDL_Delay(10);
+  LeaveNow(s_failed ? 1 : 0);
+}
+
+// The window's thread is stuck, and what the player did waits to be dealt with: whether the end is wanted
+bool WantsOut(uint64_t stuck)
+{
+  constexpr uint64_t FROZEN = 10'000; // no disk or driver takes that long, so the menu won't open any more
+  constexpr uint64_t FOR_MENU = 2'500;
+  constexpr float BAR = 32, BUTTON = 46; // the title bar's, before its scale
+  static SDL_Event events[256];
+  if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED)) return true;
+  const auto waiting = [](Uint32 first, Uint32 last) { return std::max(0, SDL_PeepEvents(events, int(std::size(events)), SDL_PEEKEVENT, first, last)); };
+  int width, height;
+  SDL_GetWindowSizeInPixels(r.window, &width, &height);
+  const float density = SDL_GetWindowPixelDensity(r.window), bar = float(pogue_overlay_bar_height(r.overlay));
+  for (int i = 0, count = waiting(SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_BUTTON_UP); i < count; ++i)
+  {
+    const SDL_MouseButtonEvent& button = events[i].button;
+    const float x = button.x * density, y = button.y * density;
+    if (input::IsForUs(events[i]) && button.button == SDL_BUTTON_LEFT && x >= float(width) - bar * BUTTON / BAR &&
+        pogue_overlay_spot(r.overlay, x, y) == POGUE_OVERLAY_SPOT_BUTTON)
+      return true;
+  }
+  if (stuck < FROZEN) return false;
+  // What opens the menu, where quitting is
+  const uint64_t now = SDL_GetTicksNS();
+  const auto waited = [now](uint64_t at) { return now >= at + FOR_MENU * 1'000'000; };
+  for (int i = 0, count = waiting(SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_DOWN); i < count; ++i)
+    if (input::IsForUs(events[i]) && events[i].key.scancode == SDL_SCANCODE_ESCAPE && events[i].key.mod & SDL_KMOD_SHIFT && waited(events[i].key.timestamp)) return true;
+  std::map<SDL_JoystickID, unsigned> held;
+  for (int i = 0, count = waiting(SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP); i < count; ++i)
+  {
+    const SDL_GamepadButtonEvent& button = events[i].gbutton;
+    if (!input::IsForUs(events[i])) continue;
+    const unsigned bit = button.button == SDL_GAMEPAD_BUTTON_BACK ? 1 : button.button == SDL_GAMEPAD_BUTTON_EAST ? 2 : 0;
+    unsigned& now_held = held[button.which];
+    now_held = button.down ? now_held | bit : now_held & ~bit;
+    if (now_held == 3 && waited(button.timestamp)) return true;
+  }
+  return false;
+}
+
+void WatchTheEnd()
+{
+  watch::Asks asks{};
+  asks.writes = [] { return run_writes(); };
+  asks.step = [] {
+    return uint64_t(uintptr_t(run_stop_step())) * 8 + (run_halted() ? 4 : 0) + (r.saves ? 2 : 0) + (s_phase == ENDING ? 1 : 0);
+  };
+  asks.take_over = QuitWithoutWindow;
+  asks.at_it = [] { return s_phase == ENDING; };
+  asks.force = QuitByForce;
+  asks.wants_out = WantsOut;
+  watch::Start(asks);
+}
+
+// Shows what is new; meanwhile the window's events are looked at if this gets stuck
+bool s_frozen = false; // for tests: it is stuck
+bool Present()
+{
+  const watch::Away away;
+  while (s_frozen) SDL_Delay(100);
+  return run_present();
 }
 
 // Ends the run, for another to come. Shaders that the graphics driver is still making, for minutes at worst, are the next
@@ -587,26 +699,27 @@ void LetWindowGo()
 void StopRun(bool relaunch)
 {
   FinishSaving();
+  Enter(STOPPING, GOING);
   std::atomic<bool> done{false};
   RunsEnd end;
-  std::thread stop([&done, relaunch] { run_stop_wait(relaunch), done = true; });
-  for (uint64_t told = 0; !done;)
+  std::thread stop([&done, relaunch] { watch::NameThread(), run_stop_wait(relaunch), done = true; });
+  for (bool told = false; !done;)
   {
     SDL_PumpEvents();
-    if (!told && (s_told_to_end || SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED))) told = SDL_GetTicks();
+    if (!told && (s_told_to_end || SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED))) told = true, watch::End();
     if (told)
     {
       HideWindow();
       if (run_halted()) Quit();
-      if (SDL_GetTicks() - told > LONGEST_STOP * 1000) Leave(0);
       SDL_Delay(5);
       continue;
     }
     if (end.StandsStill()) end.GiveUp();
     DrawOverlay();
-    if (!run_present()) SDL_Delay(8);
+    if (!Present()) SDL_Delay(8);
   }
   stop.join();
+  Enter(CHANGING, STOPPING);
   done = false;
   std::thread watch([&done, &end] {
     for (; !done; SDL_Delay(5))
@@ -713,7 +826,8 @@ void DoScript(const std::vector<std::string>& words)
   else if (what == "save") SaveState(number - 1, false);
   else if (what == "load") LoadState(number - 1);
   else if (what == "slow") run_slow_shaders(number);
-  else if (what == "stick") run_get_stuck();
+  else if (what == "stick") run_get_stuck(), Log("script: stuck");
+  else if (what == "freeze") s_frozen = true, Log("script: frozen");
   else if (what == "crawl") s_stops_count = 100;
   else if (what == "patience") s_longest_change = number;
   else if (what == "menu") pogue_overlay_open(r.overlay);
@@ -789,7 +903,7 @@ void Loop()
     GivePads();
     LookAtWindow();
     DrawOverlay();
-    if (!run_present()) SDL_Delay(8);
+    if (!Present()) SDL_Delay(8);
   }
 }
 
@@ -845,7 +959,7 @@ int WindowFailed(void*, WindowError* error)
   const unsigned long ours = s_inside_as;
   if (!ours) s_not_put_in = true;
   // The other program is gone, and our window with it: the game ends as if it was told to
-  else if (error->id == ours && (error->code == BAD_WINDOW || error->code == BAD_DRAWABLE)) s_told_to_end = 1;
+  else if (error->id == ours && (error->code == BAD_WINDOW || error->code == BAD_DRAWABLE)) ToldToEnd();
   return 0;
 }
 
@@ -863,7 +977,7 @@ bool WindowEvent(void*, XEvent* event)
 {
   constexpr int DESTROY_NOTIFY = 17;
   const auto* gone = reinterpret_cast<const WindowGone*>(event);
-  if (gone->type == DESTROY_NOTIFY && gone->window == s_inside_as) s_told_to_end = 1;
+  if (gone->type == DESTROY_NOTIFY && gone->window == s_inside_as) ToldToEnd();
   return true;
 }
 
@@ -978,6 +1092,7 @@ int Play(const Launch& launch)
   ClearOldShaders(shaders);
   r.name = !launch.title.empty() ? launch.title : r.game.name;
 
+  WatchTheEnd();
   HandleSignals();
   // The last line on stderr is for whoever started the program
   SDL_SetLogOutputFunction([](void*, int, SDL_LogPriority, const char* text) { Log("sdl: %s", text); }, nullptr);
