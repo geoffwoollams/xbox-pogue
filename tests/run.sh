@@ -185,7 +185,7 @@ AUDIO=nonsense play silent "$game" 0 <<< "120 quit"
 play no-pads "$game" 0 <<< "pads 0
 120 quit"
 # the same data twice
-DATA=$work/twice play twice-1 "$game" 0 <<< "400 quit" & sleep 5
+DATA=$work/twice play twice-1 "$game" 0 <<< "900 quit" & sleep 5
 DATA=$work/twice play twice-2 "$game" 1 <<< "1 quit"; code twice-2 already-running; wait $!
 # each kind of patch turns the red screen blue; a state saved with one has the game's own code back without it
 blue() { # NAME PATCH
