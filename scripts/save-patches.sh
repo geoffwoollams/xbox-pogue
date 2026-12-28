@@ -20,6 +20,7 @@ save 03-memory.patch native/core/vm.c
 save 04-quiet.patch native/core/mmio.c
 save 05-state-picture.patch hw/xbox/hle/pb/pb{mode,draw,state}.* native/state
 save 06-graphics.patch hw/xbox/hle/vk/{draw,surf,back}.c hw/xbox/hle/vk/back_int.h hw/xbox/hle/vk/{drvcrash,gpl,pcache,pipeasync}.*
+save 12-lost-graphics.patch hw/xbox/hle/vk/timeline.c hw/xbox/hle/vk/back.h
 save 07-processor.patch native/cpu native/compat native/hle native/core/{core,fault_win,xdvdfs}.c
 save 08-kernel.patch native/kernel
 save 09-sound-and-controllers.patch native/dev/apu/vp/vp.c native/dev/apu/state.c native/dev/apu/dsp native/dev/{ohci,xid}.c native/dev/usb.h

@@ -91,6 +91,10 @@ bool run_finish_files(int milliseconds);
 /* For tests. Shaders made beside the game take this much longer; the next stop never ends. */
 void run_slow_shaders(int milliseconds);
 void run_get_stuck(void);
+/* For tests: the graphics card is lost, as the driver says or by crashing where it is asked; the window's surface is lost. */
+void run_lose_graphics(void);
+void run_crash_driver(void);
+void run_lose_surface(void);
 
 void run_set_paused(bool paused);
 /* Whether the game is being played with other consoles: it sent something, and was sent something, in the last 3 seconds. */
@@ -114,6 +118,9 @@ void run_rumble(int player, uint16_t *strong, uint16_t *weak);
 void run_set_players(unsigned mask);
 /* From the crash handler: a shader that the graphics driver crashed on is noted. */
 void run_crashed(void);
+/* From the crash handler: this thread asked the driver how far the graphics card is, or the card was lost before. The driver
+ * can crash there when it should say that the card is lost. It is taken as lost with run_lose_graphics, not in the handler. */
+bool run_graphics_crashed(void);
 
 /* ---- saved states */
 

@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -106,8 +107,16 @@ const char* Parent()
   return parent && *parent ? parent : nullptr;
 }
 
+sem_t s_driver_crashed;
+
 void Crashed(int number, siginfo_t* info, void* context)
 {
+  // The graphics driver can crash when the card stops working. This thread rests here, and the game is ended by the others
+  if ((number == SIGSEGV || number == SIGBUS) && run_graphics_crashed())
+  {
+    sem_post(&s_driver_crashed);
+    for (;;) pause();
+  }
   char log[160];
   const mcontext_t& at = static_cast<ucontext_t*>(context)->uc_mcontext;
 #ifdef __aarch64__
@@ -618,6 +627,20 @@ void QuitWithoutWindow()
   }
 }
 
+// The driver crashed where it should have said that the card is lost: the same is done as if it had. The window's thread may be
+// stuck in the driver too, and then the game is ended without it
+void WaitForDriver()
+{
+  while (sem_wait(&s_driver_crashed)) {}
+  Log("error the graphics driver crashed: the card is taken as lost");
+  std::thread(run_lose_graphics).detach(); // (it may need a lock of the thread that crashed)
+  for (int i = 0; i < 100 && s_phase != ENDING; ++i) SDL_Delay(10);
+  if (s_phase == ENDING || watch::Ending()) return;
+  r.error_code = "graphics-lost", r.error = "the graphics card stopped working";
+  s_failed = true;
+  watch::End();
+}
+
 void QuitByForce(long most)
 {
   Log("error the program's end isn't waited for: %s%s", RunsEnd::Name(run_stop_step()), s_phase == ENDING ? "" : ", with the window's thread stuck");
@@ -827,6 +850,8 @@ void DoScript(const std::vector<std::string>& words)
   else if (what == "load") LoadState(number - 1);
   else if (what == "slow") run_slow_shaders(number);
   else if (what == "stick") run_get_stuck(), Log("script: stuck");
+  else if (what == "lose" && value == "surface") run_lose_surface(), Log("script: the surface is lost");
+  else if (what == "lose") value == "crash" ? run_crash_driver() : run_lose_graphics(), Log("script: the card is lost");
   else if (what == "freeze") s_frozen = true, Log("script: frozen");
   else if (what == "crawl") s_stops_count = 100;
   else if (what == "patience") s_longest_change = number;
@@ -1093,7 +1118,9 @@ int Play(const Launch& launch)
   r.name = !launch.title.empty() ? launch.title : r.game.name;
 
   WatchTheEnd();
+  sem_init(&s_driver_crashed, 0, 0);
   HandleSignals();
+  std::thread(WaitForDriver).detach();
   // The last line on stderr is for whoever started the program
   SDL_SetLogOutputFunction([](void*, int, SDL_LogPriority, const char* text) { Log("sdl: %s", text); }, nullptr);
   input::Prepare();

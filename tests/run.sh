@@ -416,6 +416,18 @@ TERM_AT="script: frozen" play ends-frozen "$work/discs/saves.iso" 0 <<< "150 fre
 quick ends-frozen; whole ends-frozen; log ends-frozen "without the window's thread"
 TERM_AT="script: stuck" play ends-stuck "$work/discs/saves.iso" 0 <<< "150 stick"
 quick ends-stuck 8000; whole ends-stuck # (two seconds, and five more if its threads wait for their turn on a busy computer)
+# also when the graphics card is lost: as the driver says, by the driver crashing, and with the window's thread stuck as well
+for how in "" " crash" " crash
+150 freeze"; do
+    name=ends-lost$(tr -cd a-z <<< "$how"); play "$name" "$work/discs/saves.iso" 1 <<< "150 lose$how"
+    code "$name" graphics-lost; whole "$name"
+done
+log ends-lostcrash "the graphics driver crashed"; log ends-lostcrashfreeze "without the window's thread"
+# the window's surface is lost and made again, and the window still ends in order (on Wayland, gamescope's layer is there)
+play ends-surface "$game" 0 <<< "100 lose surface
+200 window @1.png
+210 quit"
+read -r red _ _ <<< "$(colour "$work/ends-surface/1.png")"; [ "${red:-0}" -gt 240 ] && ok || bad "no picture after the window's surface was lost"
 # what it left: a state saved the moment before, the shaders and the console's settings
 play ends-state "$game" 0 <<< "1 slow 20000
 100 save 1

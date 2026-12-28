@@ -5,6 +5,7 @@
 #include "run.h"
 
 #include "hw/xbox/hle/pb/pbmode.h"
+#include "hw/xbox/hle/vk/back.h"
 #include "hw/xbox/hle/vk/display.h"
 #include "hw/xbox/hle/vk/swapchain.h"
 #include "hw/xbox/hle/vk/vkdev.h"
@@ -449,6 +450,26 @@ void run_sound(uint32_t *asked, uint32_t *gaps)
 void nc_osd_tick(uint64_t presented) {}
 float nc_osd_fps(void) { return run_fps(); }
 int nc_osd_level(void) { return s_show_fps; }
+
+void run_lose_graphics(void)
+{
+    hle_vk_lose(VK_ERROR_DEVICE_LOST, "the driver");
+}
+
+void run_crash_driver(void)
+{
+    hle_tl_test_crash();
+}
+
+void run_lose_surface(void)
+{
+    hle_present_lose_window();
+}
+
+bool run_graphics_crashed(void)
+{
+    return hle_tl_asking() || hle_vk_lost();
+}
 
 void run_crashed(void)
 {
