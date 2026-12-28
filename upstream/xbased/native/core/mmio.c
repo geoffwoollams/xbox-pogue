@@ -5,6 +5,7 @@
  * loads and stores, and the fault address is the access address, so only
  * the transfer (size, direction, extension, register) needs decoding.
  */
+#include "native/core/devenv.h"
 #include "native/core/mmio.h"
 #include <stdlib.h>
 #include <string.h>
@@ -116,7 +117,6 @@ typedef struct Access {
     unsigned rt, rt2, rn;
     int wb;        /* 0 none, 1 post-index, 2 pre-index */
     int64_t imm;   /* writeback amount; for pairs also the offset of the first element */
-    bool pair_offset; /* pair: the first element is at Rn + imm (signed-offset form) */
     bool multi;       /* LD1/ST1: count registers from rt on, post-index by Rm (31: imm) */
     unsigned rm;
 } Access;
@@ -214,7 +214,6 @@ static bool decode_pair(uint32_t insn, Access *a)
     }
     a->imm = sext((insn >> 15) & 0x7f, 7) * (int64_t)a->bytes;
     a->wb = idx == 1 ? 1 : idx == 3 ? 2 : 0;
-    a->pair_offset = idx == 0 || idx == 2;
     return true;
 }
 
@@ -459,6 +458,7 @@ bool nc_ram_emulate(NcVm *vm, const siginfo_t *info, void *ucontext,
     return true;
 }
 
+#ifdef NC_VM_GROUPS
 /* Host pages larger than the guest's (vm.c): n bytes from guest va through
  * the host's view of RAM, page by page */
 static bool grp_copy(NcVm *vm, uint32_t va, uint8_t *buf, uint32_t n, bool store, bool zero,
@@ -716,7 +716,7 @@ static void grp_counted(NcVm *vm, uint32_t va, bool store, uint64_t pc)
  * one's: the tracking counts the store, or the image is read back); 0 not
  * such a fault, or none of that possible. */
 int nc_vm_grp_fault(NcVm *vm, const siginfo_t *info, void *ucontext, void (*stored)(uint32_t pa, uint32_t n),
-                    uint32_t *real)
+                    void (*beside)(uint32_t pa, uint32_t n), uint32_t *real)
 {
     if (g_nc_grp <= 1 || info->si_signo != SIGSEGV) {
         return 0;
@@ -821,11 +821,12 @@ int nc_vm_grp_fault(NcVm *vm, const siginfo_t *info, void *ucontext, void (*stor
     }
     mc->pc += 4;
     if (a.store) {
-        nc_vm_grp_stored(vm, (uint32_t)first, stored);
+        nc_vm_grp_stored(vm, (uint32_t)first, beside);
     }
     grp_counted(vm, (uint32_t)first, a.store, mc->pc - 4);
     return 1;
 }
+#endif /* NC_VM_GROUPS */
 
 #else /* x86-64: the faulting instruction run against a buffer */
 
@@ -1033,7 +1034,7 @@ void nc_mmio_end(void)
     g_total = 0;
     g_other = 0;
     g_unreplayed = 0;
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     __atomic_store_n(&g_nc_grp_faults, 0, __ATOMIC_RELAXED);
     g_unreachable = 0;
 #endif
@@ -1046,7 +1047,7 @@ void nc_mmio_dump_stats(int fd)
                      "busiest sites:\n", (unsigned long long)g_total, (unsigned long long)g_other);
     nc_dump_line(fd, line, (size_t)n);
     bool shown[MAX_SITES] = {0};
-    const char *top = getenv("NC_MMIO_TOP");
+    const char *top = nc_devenv("NC_MMIO_TOP");
     const int limit = top ? atoi(top) : 16;
     for (int k = 0; k < limit; k++) {
         int best = -1;

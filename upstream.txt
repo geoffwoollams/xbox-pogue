@@ -2,7 +2,7 @@
 # from, and the commit. Under each is what isn't included, in .gitignore's way of writing. .git* isn't in any of them, as those
 # files would steer this repository's git.
 # scripts/update-source.sh writes the folder from this file, and the commits here.
-xbased https://github.com/crazyriddler/xbased.git 9109accc8101d41b6893d78ccb6a94749cc2f4d6
+xbased https://github.com/crazyriddler/xbased.git 025e8aa6c4ad4c94698113deb9dd5adffc66439e
     # patches and cheats
     /cheats/
     /mods/widescreen.dat
@@ -30,6 +30,8 @@ xbased https://github.com/crazyriddler/xbased.git 9109accc8101d41b6893d78ccb6a94
     /native/arcade/*.c
     /native/net/kai.c
     /native/net/nat.c
+    /native/net/share.c
+    /licenses/libsmb2.license.txt
     /native/net/slirp/
     /native/compat/android/
     /native/third_party/*

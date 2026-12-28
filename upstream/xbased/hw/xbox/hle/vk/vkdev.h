@@ -75,6 +75,17 @@ typedef struct HleCaps {
                                    places (vk/draw.c fixed_bind) */
     bool depth_clamp;           /* depthClamp, else a z-clamped draw's vertex shader clamps
                                    z to the depth range (shader/ff.h HLE_ZCLAMP_GLSL) */
+    bool zinv;                  /* a viewport's depth range from 1 to 0, known to work and
+                                   nearer the console's depths (shader/ff.h
+                                   HLE_ZCLIP_INV_GLSL) */
+    uint32_t zsteps;            /* the steps toward the eye that a pass drawing a surface
+                                   again needs to land on it: 0 on a GPU that repeats its
+                                   depths (found out as xbased starts, vk/zcheck.h) */
+    bool w_repeats;             /* under W-buffering such a pass has the depths of the first
+                                   (vk/zcheck.h too) */
+    float bias_unit, bias_unit16;   /* the steps of a 24-bit depth buffer, and of a 16-bit
+                                   one, that a polygon offset's constant of one adds: one
+                                   on the NV2A (vk/zcheck.h too) */
     bool d24s8;                 /* D24_UNORM_S8_UINT a sampled, filtered depth attachment,
                                    else D32_SFLOAT_S8_UINT (vk/surf.c) */
     bool vfmt3;                 /* the 3-component 8- and 16-bit vertex formats as the driver
@@ -94,6 +105,14 @@ typedef struct HleCaps {
                                    restart enables are too, and strips aren't batched */
     /* enabled where present */
     bool gpl, eds3, descriptor_buffer, maint5, sscaled, local_read;
+    bool eds3_ub;               /* eds3 with the depth clamp and polygon mode: the
+                                   interpreters built whole keep no state of the draw's
+                                   (vk/draw.c uber_key) */
+    bool any_topology;          /* (with it) a pipeline drawn with any primitive, not its
+                                   topology's class (dynamicPrimitiveTopologyUnrestricted) */
+    bool unused_att;            /* (with it) a pipeline drawn with a target or a depth buffer
+                                   it has and the pass has not
+                                   (VK_EXT_dynamic_rendering_unused_attachments) */
     bool fbfetch;               /* local read (+ push descriptors or pooled sets):
                                    combiner stages that sample the bound colour target
                                    read it as an input attachment (vk/draw.c
@@ -103,27 +122,38 @@ typedef struct HleCaps {
                                    the target itself, its pass reopened after the earlier
                                    draws' writes, not a copy made before it (vk/draw.c
                                    hle_draw_loop_begin) */
-    bool exec_props, aniso;
+    bool aniso;
     bool host_query_reset, occl_precise;        /* visibility tests */
 #ifdef XBASED_DOZEN
     bool large_points;          /* points wider than one pixel (Dozen, D3D12: none, a point sprite
                                  * one pixel) */
     bool point_quads;           /* no large points, a geometry stage: wider points drawn as
                                    squares it makes (vk/draw.c point_quads) */
+    bool line_quads;            /* no wide lines, a geometry stage: lines wider than a pixel
+                                   drawn as rectangles it makes (vk/draw.c line_quads) */
 #endif
     bool wide_lines;            /* enabled when present: lines as wide as the NV2A's
                                    SET_LINE_WIDTH */
+    bool logic_op;              /* the chip's logic operations by the GPU's own */
     bool fill_lines;            /* fillModeNonSolid: SET_FRONT / BACK_POLYGON_MODE's
                                    lines and points */
     bool cache_control;         /* pipelineCreationCacheControl: a pipeline asked of the
                                    cache only (vk/draw.c, asynchronous builds) */
     bool swapchain;             /* the window's surface and VK_KHR_swapchain: the window's
                                    presenter (vk/swapchain.c) */
-    bool present_wait;          /* Linux: VK_KHR_present_id and VK_KHR_present_wait, the
-                                   display's vsyncs from the presents (vk/swapchain.c) */
+    int present_wait;           /* which pictures have been on the display, asked of the
+                                   driver (vk/swapchain.c): 1 by VK_KHR_present_id and _wait,
+                                   2 by _id2 and _wait2, 0 it doesn't tell */
+    bool lod_bias;              /* samplers take a LOD bias, else the shaders add it
+                                   (shader/ff.h hle_glsl_lod_bias; bindless off with it) */
     float max_lod_bias;         /* maxSamplerLodBias */
     float max_aniso;            /* maxSamplerAnisotropy (0: no anisotropic filtering) */
 } HleCaps;
+
+/* Where present_wait is looked for */
+#if (defined(__linux__) && !defined(__ANDROID__)) || (defined(_WIN32) && !defined(XBASED_UWP))
+#define PRESENT_WAIT 1
+#endif
 
 typedef struct HleVk {
     VkInstance inst;
@@ -136,6 +166,7 @@ typedef struct HleVk {
     VkPhysicalDeviceProperties props;
     VkPhysicalDeviceMemoryProperties mem;
     HleCaps caps;
+    uint32_t shader_mark;       /* (hle_vk_module; 0: none) */
 } HleVk;
 
 extern HleVk g_hvk;
@@ -161,12 +192,31 @@ bool hle_vk_check(VkResult r, const char *what);
 const char *hle_vk_result_text(VkResult r);
 void hle_vk_set_ready(void);
 /* g_hvk.queue's external synchronization: the render thread, the window's
- * presenter and a capture submit to it, and vkDeviceWaitIdle needs it too. */
+ * presenter and a capture submit to it. Not held over a wait for a pass of
+ * the presenter's (hle_vk_idle). */
 void hle_vk_queue_lock(void);
 void hle_vk_queue_unlock(void);
+/* Waits for all that went to the queue before the call, the presenter's
+ * passes too: up to ns (VK_TIMEOUT then), 0 for as long as it takes. An error
+ * is logged as what's (hle_vk_check).
+ *
+ * The queue's lock is held for the submit of a mark alone, where
+ * vkQueueWaitIdle and vkDeviceWaitIdle need it for as long as they wait. A
+ * pass of the window's may be waiting on the GPU for an image that only the
+ * window's thread gets back (swapchain.c, "an image Windows doesn't give
+ * back"), and that thread, which submits under the same lock, would stand
+ * behind it for good. */
+VkResult hle_vk_idle(uint64_t ns, const char *what);
 /* The time its lock was waited for since the last call (statistics). */
 int64_t hle_vk_queue_wait_ns(void);
 int hle_vk_memtype(uint32_t bits, VkMemoryPropertyFlags want,
                    VkMemoryPropertyFlags avoid);
+/* The shader module of spv (nw words); none for NULL or when the driver takes
+ * it not. */
+VkShaderModule hle_vk_module(const uint32_t *spv, size_t nw);
+/* Memory for img, bound to it: the GPU's own or, with no more room there,
+ * the system's (the GPU is slower with it, the picture is whole). false:
+ * none (*mem null), logged as what's (hle_vk_check). */
+bool hle_vk_image_memory(VkImage img, VkDeviceMemory *mem, const char *what);
 
 #endif

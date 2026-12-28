@@ -37,6 +37,8 @@ void hle_pipe_lower_priority(void);
  * hle_pipe_init): hybrid's new shaders built asynchronously instead, their
  * draws waiting a little for them (hle_pipe_wait_on). */
 void hle_pipe_no_interpreters(void);
+/* Nor do the draws wait there (hle_pipe_wait_on false). */
+void hle_pipe_no_waits(void);
 /* The interpreters are built whole (no pipeline libraries; draw.c uber_init,
  * before hle_pipe_init): the draws' own pipelines built asynchronously, a
  * key the interpreters can't draw yet waiting a little for its own. */
@@ -57,10 +59,12 @@ void hle_pipe_init(size_t key_size, HlePipeBuildFn build, const char *variant);
  * switches read again (hle_pipe_init reads them the first time). */
 void hle_pipe_title_reset(void);
 void hle_pipe_options(void);
-/* The run's end: queued jobs dropped (hle_pipe_take still gives the ones
- * being built), then with none in flight the title's record written and
- * closed. */
+/* The run's end: queued jobs dropped, those being built left to end by
+ * themselves (abandon: hle_pipe_take gives only the ones done before; not
+ * where the builds keep parts in the run's tables, gpl.c: waited for there),
+ * then with none in flight the title's record written and closed. */
 void hle_pipe_drop_queued(void);
+void hle_pipe_abandon(void);
 void hle_pipe_title_end(void);
 /* The asynchronous branch is on. */
 bool hle_pipe_async(void);

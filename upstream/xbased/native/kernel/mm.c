@@ -62,6 +62,27 @@ typedef struct Contig {
 
 static Contig g_contig[MAX_CONTIG];
 static unsigned g_ncontig;
+
+/* The protection MmSetAddressProtect gave a page of a contiguous block, by
+ * its physical page (0: none, the block's own). Each page has its own on the
+ * console: Fireblade takes its levels' memory from one 50 MB block, makes
+ * the GPU's parts write-combined and asks the next free page's protection
+ * before each piece, to start another page where the kind changes. With one
+ * for the whole block every small piece took a page of its own, and the
+ * first mission ran out of it (a null pointer written, #221). Not in the
+ * savestates: after one is loaded the block's own again. */
+#define PROT_PAGES 0x10000u
+static uint16_t g_page_prot[PROT_PAGES];
+
+/* the pages [va, va + size) of the window: this protection (0: their block's) */
+static void page_prot_set(uint32_t va, uint32_t size, uint32_t protect)
+{
+    const uint32_t p0 = (va & ~NC_CONTIG_WINDOW) / NC_PAGE;
+    const uint64_t end = ((uint64_t)(va & ~NC_CONTIG_WINDOW) + size + NC_PAGE - 1) / NC_PAGE;
+    for (uint64_t p = p0; p < end && p < PROT_PAGES; p++) {
+        g_page_prot[p] = (uint16_t)protect;
+    }
+}
 static uint32_t g_gpu_instance_end;
 
 /* The counts behind the logs a run makes only a few of (each run logs as a
@@ -252,6 +273,38 @@ static uint32_t contig_slack_give_back(NcKernel *k, uint32_t want)
     return given;
 }
 
+/* want bytes of RAM free, the pages only the emulation spends given back for
+ * them when they make up what's missing: the pool's empty chunks, the slack
+ * over aligned blocks (contig_slack_give_back), then the pages over the
+ * threads' stacks (ps.c nc_ps_over_give_back). Crimson Skies commits 20 KiB
+ * after a mission's review with 12 free (more over its threads' stacks):
+ * refused, its allocator wrote to 0 and the game stopped on that screen
+ * (#578). NFL 2K3 leaves its kernel 44 KiB, and DirectSound asks the pool
+ * for 64: refused, a null pointer read at boot, with 448 KiB over 28
+ * threads' stacks (#507). Only then: a title sizing its heap by failures
+ * (64 MiB, then half...) would take them for requests refused anyway, the
+ * pool's to its heap and the reads past a stack's top they're there for
+ * (#316) faulting. */
+bool nc_mm_make_room(NcKernel *k, uint32_t want)
+{
+    const uint32_t free0 = nc_vm_free_bytes(k->vm);
+    if (want <= free0) {
+        return true;
+    }
+    if ((uint64_t)free0 + nc_pool_spare_bytes(k) + contig_slack_bytes() + nc_ps_over_bytes(k) < want) {
+        return false;
+    }
+    nc_pool_give_back(k);
+    if (want > nc_vm_free_bytes(k->vm)) {
+        contig_slack_give_back(k, want - nc_vm_free_bytes(k->vm));
+    }
+    const uint32_t free1 = nc_vm_free_bytes(k->vm);
+    if (want > free1) {
+        nc_ps_over_give_back(k, want - free1);
+    }
+    return want <= nc_vm_free_bytes(k->vm);
+}
+
 /* All of it or none: a commit that runs out of physical memory gives back the
  * pages it got. BloodRayne 2 asks for 64 MiB, then half of it, and so on until
  * one fits: the first one's 54 MiB stayed committed, every smaller one failed
@@ -262,32 +315,8 @@ static bool commit(NcKernel *k, uint32_t va, uint32_t size, bool zero)
     for (uint32_t p = va; p < va + size; p += NC_PAGE) {
         want += nc_vm_phys(k->vm, p) == UINT32_MAX ? NC_PAGE : 0;
     }
-    if (want > nc_vm_free_bytes(k->vm)) {
-        /* the pages only the emulation spends, when they make up what's
-         * missing: the pool's empty chunks, the slack over aligned blocks
-         * (contig_slack_give_back), then the pages over the threads' stacks
-         * (ps.c nc_ps_over_give_back). Crimson Skies commits 20 KiB
-         * after a mission's review with 12 free (more over its threads'
-         * stacks): refused, its allocator wrote to 0 and the game stopped on
-         * that screen (#578). Only then: a title sizing its heap by failures
-         * (64 MiB, then half...) would take them for commits refused anyway,
-         * the pool's to its heap and the reads past a stack's top they're
-         * there for (#316) faulting. */
-        const uint32_t free0 = nc_vm_free_bytes(k->vm);
-        if ((uint64_t)free0 + nc_pool_spare_bytes(k) + contig_slack_bytes() + nc_ps_over_bytes(k) < want) {
-            return false;
-        }
-        nc_pool_give_back(k);
-        if (want > nc_vm_free_bytes(k->vm)) {
-            contig_slack_give_back(k, want - nc_vm_free_bytes(k->vm));
-        }
-        const uint32_t free1 = nc_vm_free_bytes(k->vm);
-        if (want > free1) {
-            nc_ps_over_give_back(k, want - free1);
-        }
-        if (want > nc_vm_free_bytes(k->vm)) {
-            return false;
-        }
+    if (!nc_mm_make_room(k, want)) {
+        return false;
     }
     struct { uint32_t va, len; } *got = NULL;
     unsigned ngot = 0, cap = 0;
@@ -303,7 +332,7 @@ static bool commit(NcKernel *k, uint32_t va, uint32_t size, bool zero)
         }
         /* Largest contiguous physical piece we can get for this run. */
         uint32_t piece = run, pa = UINT32_MAX;
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
         if (g_nc_grp > 1) {
             /* (host pages larger than the guest's: placed to keep them whole, vm.c) */
             pa = nc_vm_alloc_phys_va(k->vm, p, run, &piece);
@@ -715,6 +744,12 @@ static void log_phys_map(NcKernel *k)
     nc_log("xbased-native", "%s", line);
 }
 
+void nc_mm_log_use(NcKernel *k, const char *why)
+{
+    log_phys_map(k);
+    log_holders(k, why);
+}
+
 /* The last title's RAM after a quick reboot (a relaunch into another XBE).
  * The console keeps RAM as it is over one, and a contiguous block isn't
  * cleared: it holds what the last title left there. Test Drive's race
@@ -1024,6 +1059,7 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
     }
     const uint32_t va = NC_CONTIG_WINDOW | pa;
     g_contig[g_ncontig++] = (Contig){va, size, ra, slack, protect};
+    page_prot_set(va, size + slack, 0);
     return va;
 }
 
@@ -1052,6 +1088,7 @@ static void contig_free(NcKernel *k, uint32_t va, uint32_t ra)
 {
     Contig *c = contig_at(va);
     if (c) {
+        nc_mm_keep_drop(va);            /* freed, its pages are kept no more */
         code_gone(k, va, c->size + c->slack);
         /* a block in the slack of the one below it: its pages back in that
          * slack (still claimed, slack_window), else free */
@@ -1222,7 +1259,16 @@ static uint64_t MmNothing(NcKernel *k, NcFrame *f, const uint32_t *a)
  * afresh for the next XBE: at the reboot the kept ranges are copied out (the
  * HLE GPU's images over them written back first) and handed to the next
  * boot (g_kept_hand), which puts them back, allocated, before the title
- * loads: where they were, but for the saved display (kept_low). */
+ * loads: where they were, but for the saved display (kept_low).
+ *
+ * A block that is freed is kept no more (contig_free): the console's mark is
+ * a bit in the page's own entry, which the free list writes over. A title
+ * that leaves by itself calls PersistDisplay and then XLaunchNewImage, which
+ * calls it again: the first block freed, a second one kept. Where that one
+ * got another place, the first one's mark went on, and its 1204 KiB came
+ * back allocated at every relaunch from then on, no one's: Splinter Cell
+ * Pandora Tomorrow, played on from level to level, ran out of RAM in
+ * Jerusalem (#631). */
 #define MAX_KEPT   8
 
 typedef struct KeptRange {
@@ -1450,18 +1496,20 @@ static uint64_t MmQueryAddressProtect(NcKernel *k, NcFrame *f, const uint32_t *a
     }
     const Contig *c = contig_holding(a[0]);
     const Region *r = c ? NULL : region_at(a[0]);
-    const uint32_t p = c ? c->protect : r ? r->protect : 0;
+    const uint32_t page = (a[0] & ~NC_CONTIG_WINDOW) / NC_PAGE;
+    const uint32_t p = c ? (page < PROT_PAGES && g_page_prot[page] ? g_page_prot[page] : c->protect) : r ? r->protect : 0;
     return p ? p : PAGE_READWRITE;
 }
 
 /* MmSetAddressProtect(BaseAddress, NumberOfBytes, NewProtect): recorded for
- * MmQueryAddressProtect, for the contiguous block it falls in (memory is flat
- * here: no access checks) */
+ * MmQueryAddressProtect, for the pages it covers of the contiguous block it
+ * falls in (memory is flat here: no access checks) */
 static uint64_t MmSetAddressProtect(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    Contig *c = contig_holding(a[0]);
-    if (c) {
-        c->protect = a[2];
+    const Contig *c = contig_holding(a[0]);
+    if (c && a[1]) {
+        const uint32_t left = c->va + c->size - a[0];
+        page_prot_set(a[0], a[1] < left ? a[1] : left, a[2]);
     }
     return 0;
 }
@@ -1588,6 +1636,7 @@ void nc_mm_end(bool relaunch)
     g_nregions = 0;
     memset(g_contig, 0, sizeof(g_contig));
     g_ncontig = 0;
+    memset(g_page_prot, 0, sizeof(g_page_prot));
     g_gpu_instance_end = 0;
     memset(g_kept, 0, sizeof(g_kept));
     g_nkept = 0;
@@ -1699,6 +1748,7 @@ bool nc_mm_state_load(NcRd *r, unsigned v)
     memset(g_regions, 0, sizeof(g_regions));
     memset(g_contig, 0, sizeof(g_contig));
     memset(g_kept, 0, sizeof(g_kept));
+    memset(g_page_prot, 0, sizeof(g_page_prot));
     nc_recs_get(r, &nc_rec_Region, g_regions, sizeof(g_regions[0]), st.nregions, v);
     nc_recs_get(r, &nc_rec_Contig, g_contig, sizeof(g_contig[0]), st.ncontig, v);
     nc_recs_get(r, &nc_rec_KeptRange, g_kept, sizeof(g_kept[0]), st.nkept, v);

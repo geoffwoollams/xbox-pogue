@@ -1,5 +1,295 @@
 # xbased changelog
 
+## 1.4.9 (2026-12)
+
+### New
+- On Mac, the original Xbox's own controllers work through a USB adapter, with
+  their vibration (#909).
+- Screen orientation, in Settings > Display on Android, turns the picture for
+  playing with the phone the other way up (#915).
+- Pictures for adding xbased to your Steam library, in `docs/media/steam`
+  (#913).
+
+### Changes
+- Aspect ratio, crops, overscan and integer scaling work together. Automatic
+  fills the screen in the 16:9 games that kept black bars, Burnout 3 among
+  them, and what's left after a crop grows to use the free space (#625).
+- Automatic also shows ToeJam & Earl III, Colin McRae Rally 3 and World Racing
+  in 16:9.
+- Games that draw many small pieces run faster, among them Dynasty Warriors 3
+  with a crowd on screen and Tomb Raider: Legend (#384).
+- The round shape of the sticks reaches as far on the diagonals as the
+  controller does, so characters run that way too in games like Ed, Edd n Eddy
+  (#917).
+- A game sold in several regions gets the cover of its own (#921).
+- A device that isn't a controller doesn't take a player any more (#778), and
+  generic controllers plugged in before opening xbased work again.
+- Turning off the transitions in and out of games turns off their sound too
+  (#933).
+- Savestates keep the console's sound and video settings (#85). The ones made
+  with this version don't load in older ones.
+
+### Fixes
+- After an update xbased could open to a black screen on AMD graphics in
+  Windows (#884, #920, #927).
+- NFL 2K3 stayed on a black screen (#507).
+- MechAssault 2 stopped at its fifth mission (#363).
+- RalliSport Challenge 2 froze at loading a stage on Android, Mac and the other
+  ARM versions (#935).
+- Tork: Prehistoric Punk could go black at its first scene (#764).
+- Shrek had rectangles around the leaves and their shadows (#919).
+- In Morrowind the character went missing from the inventory after changing
+  equipment, and the pictures of the saves came out black (#774).
+- Superman Returns showed straight cuts across the picture when flying fast on
+  AMD graphics (#473), and specks on the walls on NVIDIA.
+- Small square holes that flickered in the distance on phones in Fable: The
+  Lost Chapters (#925).
+- Soldier of Fortune II ran at less than half its speed (#923).
+- The picture of Double-S.T.E.A.L.: The Second Clash stopped after the first
+  mission (#782). Ninja Gaiden Black, Grand Theft Auto III and other games show
+  each picture a frame sooner with the same change.
+- V-Rally 3 and Colin McRae Rally 3 could freeze (#908). V-Rally 3 also ran
+  unevenly with V-Sync off or after opening the menu (#882).
+- The Thing froze soon after loading a savestate (#922).
+- Tony Hawk's Underground never finished loading with saves brought from
+  another console (#646).
+- The missile alert and the radio voices of Deadly Skies weren't heard, and the
+  game could freeze (#212, #233).
+- Sounds that only came out of the left speaker, or not at all, in Knockout
+  Kings 2002, Fight Night Round 3, 007: Agent Under Fire and 2002 FIFA World
+  Cup (#142, #190, #873, #931).
+- Loose black pieces around the characters of Ed, Edd n Eddy (#916).
+- The logo of Legacy of Kain: Defiance was white, and the picture broke up with
+  each blow (#832).
+- The mirror, the metal hand and the mouths of The Matrix: Path of Neo (#924).
+- Sega Soccer Slam looked the same at every resolution (#497).
+- Light lines across the walls of Urban Chaos (#865).
+- Lines through the fighters of Capcom Fighting Evolution with a CRT filter or
+  a shader preset (#928).
+- A thin dark line in the battle menu of Dynasty Warriors 3 (#384).
+- The glow of the night vision goggles in Splinter Cell: Pandora Tomorrow was
+  off its centre.
+- Downloaded content copied to the hard disk was refused by some games, such as
+  ToeJam & Earl III (#633).
+- Baldur's Gate: Dark Alliance and other games crawled on Mac (#914).
+- A savestate made on a still screen came back black, and the fights of Kung Fu
+  Chaos came back squeezed into the top half.
+- Leaving a game after playing for a while could close xbased on Xbox Series.
+- A game that didn't stop left xbased stuck on Mac.
+- xbased closed without a word when it was opened from inside the zip. It says
+  which files are missing now.
+
+## 1.4.8 (2026-12)
+
+### New
+- A first version for Windows on ARM64, still experimental.
+- Games can load from a folder shared on your home network on Linux, Mac and
+  Android too. It's Network folder in Add games.
+- Gundam Battle Operating Simulator has its card reader. The card goes in
+  from the menu inside the game (#904).
+- The speed of fast forward goes from 2x to 10x, in Settings > Shortcuts
+  (#910).
+- The library shows each game's full name, also when its disc holds only a
+  short one. A name you've set yourself stays (#825). More games find their
+  cover with it.
+- Original Xbox discs in an LG GP63EX70 drive with the RF01 firmware
+  (experimental), with GDOX 0.4.1 (#872).
+
+### Changes
+- Steadier frame pacing with V-Sync, also on graphics cards whose driver
+  doesn't tell when each picture is shown (#882, #858).
+- Going back to the menu from a game takes the same short moment whatever the
+  game had loaded.
+- The sound's delay on Linux and Android is down to about a third (#897).
+- On Android, L3 and R3 are buttons of their own. Settings > Controls has the
+  option to press the sticks instead.
+- New default keys for playing with the keyboard (#893).
+- Videos keep their own shape with a widescreen patch on (#898).
+- The widescreen database's option only appears in the games it works with.
+- Saves from another console or from xemu load in more games, among them the
+  NCAA Football and MVP Baseball series (#646, #806, #46).
+- The library keeps a small copy of every cover, so they're there right away
+  when you scroll back (#891).
+- The 60 FPS patch of Grand Theft Auto: Vice City is out of the collection,
+  since the game could close with it. The frame rate option gives the same 60
+  (#903).
+- When the graphics card stops responding in the middle of a game, xbased says so
+  and starts again by itself. Until now the picture just stayed still.
+- The log of the run before is kept too, as xbased.old.log.
+- The downloads for every system but the Xbox are now built on GitHub, from
+  the source code in this repository.
+
+### Fixes
+- White and black dots along the edges of see-through things on Intel graphics
+  in Windows (#899, #880).
+- Metal Slug 3 lost a frame every few seconds on slower processors (#846).
+- The text of Morrowind's menus broke after playing for a while (#774, #441).
+- Scaler closed xbased when leaving a level (#894).
+- Some discs with several games couldn't start them (#885, #472).
+- F1 2002 ran too fast (#857).
+- Far Cry Instincts was missing what's under the water (#840).
+- On Mac, the sky in Burnout 3 and the sea in Far Cry Instincts flickered
+  (#840), and in full screen the camera hid part of the picture (#887).
+- Prince of Persia: Warrior Within and Splinter Cell: Pandora Tomorrow didn't
+  start in German or Italian (#892).
+- Glows shimmered at higher resolutions in some games (#853).
+- Sounds that repeat had a small tick now and then.
+- A savestate given by a front end to an xbased already open wasn't loaded.
+- xbased didn't open again when Windows was still holding on to the one closed
+  before.
+- Top Spin and SNK vs. Capcom: SVC Chaos didn't reach their full speed.
+- Dynasty Warriors 3 and Crimson Sea could go down to half their speed with
+  many characters around (#384, #701).
+- The health bars you lose in Halo left their outline on the screen at higher
+  resolutions.
+- Thin lines between the pieces of the 2D pictures of Metal Slug 3, Crazy
+  Taxi 3 and Capcom Fighting Evolution at higher resolutions.
+- Jagged letters and logos at higher resolutions in Dynasty Warriors 3, NBA
+  2Night 2002, Rolling and other games.
+- Thin lines across the title of Dynasty Warriors 3 and the visor of Rainbow
+  Six: Lockdown at higher resolutions (#384).
+- The letters over the sleeping enemies of Sonic Heroes lost pieces (#564).
+- Pale smudges over the whole picture in Psychonauts (#758).
+- Dark patches that came and went on the far houses of Shenmue II (#562). The
+  far windows of Prince of Persia: The Sands of Time aren't shaded twice any
+  more.
+- Small squares of the picture, mostly of the HUD and the text, went missing on
+  AMD graphics in Windows, in Dead or Alive 2 Ultimate, Halo 2 and IndyCar
+  Series among others (#466, #288).
+- Purple stripes behind the cars in Burnout 3 when using the boost (#637).
+- Ghost copies around the characters of The Matrix: Path of Neo at higher
+  resolutions (#521).
+- Dark flashes across the picture in RalliSport Challenge 2 (#417).
+- Strips of another picture behind subtitles and loading bars in Advent Rising,
+  Unreal Championship 2 and Feeding Frenzy (#620, #529, #705).
+- Videos came in jerks with the frame rate limit lifted in Samurai Warriors,
+  Project Gotham Racing 2 and many other games (#454).
+- Splinter Cell: Pandora Tomorrow closed after going through several levels in
+  a row (#631).
+- FIFA 2005 and FIFA 06 could freeze when a match started (#328, #243).
+- Worms 3D had no music (#528).
+- Ed, Edd n Eddy: The Mis-Edventures went back to the dashboard instead of
+  starting (#539).
+- Savestates work again in Legacy of Kain: Defiance (#832).
+- The CRT filters did nothing on Windows computers without an old DirectX 9
+  component.
+- Now and then a game stayed frozen before its first picture on AMD graphics in
+  Windows.
+- A full graphics memory could leave the picture still for good. The game slows
+  down for a moment instead (#908).
+- Games whose saves have accents or other letters in their names couldn't
+  find them again in Windows (#906).
+- The waits and timers of the games last what they do on the console (#705).
+
+## 1.4.7 (2026-12)
+
+### New
+- Fast forward speeds up the whole console to four times its speed, so it
+  works in videos, menus and loading screens too (#871).
+- On Xbox Series, games can load from a folder shared on your home network.
+  It's Network folder in Add games, and the Xbox guide has the steps.
+
+### Changes
+- Smoother frame pacing with V-Sync on Windows, Linux and Xbox Series, on
+  variable refresh rate displays and on the rest.
+- The animations into a game and back take half the time (#869).
+- On Windows with AMD graphics, games start sooner and savestates load
+  faster.
+- Leaving a game or loading a savestate no longer waits for shaders that
+  are still compiling.
+- When xbased crashes on Linux, Android or Mac, the log says where (#876).
+
+### Fixes
+- 007 From Russia With Love ran at half its speed at higher resolutions on
+  slower graphics cards (#874).
+- Fireblade's thermal camera showed a still picture (#221).
+- The CRT filters had no scanlines in games that run at 720p or 1080i
+  (#869).
+- Loading a savestate stretched the picture for a moment (#860).
+- Import from xemu left the saves of Serious Sam II, NASCAR Thunder 2004,
+  Spy vs Spy and Gotcha! damaged (#646).
+- On Xbox Series, things could be missing from the picture while a game's
+  shaders compiled.
+- On Android, USB drives didn't show up until xbased was closed and opened
+  again (#851).
+
+## 1.4.6 (2026-12)
+
+### New
+- On Android, front ends can start a game directly (#843, #850).
+- Settings > Interface > Background has a third choice, Dark green, the
+  plain static background from before 1.4.0 (#862).
+- On Android, L3 and R3 can be two buttons of their own on the touch
+  controller instead of a double tap on the sticks. It's Stick clicks in
+  Settings > Controls (#854).
+- The update notice shows the percentage and a bar while it downloads
+  (#863).
+- Text fields have undo and redo, with Ctrl+Z and Ctrl+Shift+Z or Ctrl+Y
+  (#837).
+- On Android, custom graphics drivers work on Mali phones too.
+
+### Changes
+- The first time a game shows something new it stutters less. What draws
+  it while its shader builds is lighter and ready before the first game.
+- Steadier frame pacing on variable refresh rate displays, also when the
+  graphics card is near its limit.
+- On Android, games keep time with the phone's screen.
+- On Android, Mac and Linux ARM64, games play with their own sound mix
+  and effects, as on PC.
+- The window shows up right away and the dashboard's first picture comes
+  sooner (#831).
+- The dashboard needs less power, and so do games that keep the
+  processor waiting, like Unreal II. A handheld's battery lasts longer.
+- The games list keeps the covers of the whole library loaded, so they
+  don't come late when you scroll back (#838).
+- The Android icon fits every launcher's shape.
+
+### Fixes
+- Fireblade and Reign of Fire closed while the first mission loaded
+  (#221, #153).
+- Metal Slug 3 dropped to 30 fps in its busier scenes on slower computers
+  (#846).
+- In IndyCar Series a blurry copy of the track covered the road and the
+  walls (#803). Driver Parallel Lines had blurry buildings over the
+  streets and ground in the sky for the same reason (#704).
+- In Group S Challenge the harbour's water covered the road in Monaco and
+  the smoke came out in front of the car (#462).
+- In Thrillville models turned into spikes or weren't there (#217, #651).
+- In Silent Hill 2 the picture behind the pause menu shrank above 1x
+  (#167).
+- In Star Wars: Obi-Wan shadows left jagged marks on the characters (#49).
+- The intros of AFL Live 2003 couldn't be skipped. GTA III, Vice City and
+  Max Payne 2 wait for the controllers the same way (#194).
+- The black textures, missing text and invisible characters some Intel
+  graphics had with drivers from 2021 on should be gone. xbased no longer
+  uses the part of those drivers that caused them (#111, #333, #714, #745,
+  #762).
+- The black dots along the car's shadow in OutRun 2006 on some Intel
+  graphics should be gone too (#831).
+- Savestates of online games didn't load after clearing Xbox Live's
+  tickets in Insignia's Setup Assistant.
+- A savestate loaded from the menu could leave the game stopped once in a
+  while.
+- The dashboard stopped for a moment every second with some USB
+  controllers (#864).
+- The last picture of the boot animation came out stretched while the
+  game started (#860).
+- The in-game menu showed keyboard keys instead of the controller's
+  buttons as it closed (#839).
+- With the interface in 4:3, parts of the menus showed past its sides and
+  Android's touch controls were cut.
+- On Xbox Series, points like rain and glows weren't drawn in 1.4.5, and
+  sparks like Ninja Gaiden Black's were thinner than they should be
+  (#856).
+- On Xbox Series, Teenage Mutant Ninja Turtles had no backgrounds in its
+  menus (#849).
+- On Android, USB drives weren't listed in the file picker (#851).
+- On Android with Mali graphics, shapes stretched across the screen, like
+  the hint ring in Sonic Heroes, should be gone (#824).
+- On a Mac, Jet Set Radio Future, Conker and Fable could draw black
+  textures, and textures looked blurrier than they should on M1 to M4.
+- On a Mac, Far Cry stopped for a moment at each of its videos.
+
 ## 1.4.5 (2026-12)
 
 ### New

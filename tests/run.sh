@@ -53,6 +53,8 @@ is "patches for a wrong file" "$(patches "$work" "$work/discs/odd/text.txt" 'd["
 play() {
     local name=$1 path=$2 status=$3; shift 3
     local dir=$work/$name; mkdir -p "$dir"; sed "s#@#$dir/#g" > "$dir/script"
+    # (the shaders that all games share, from the first program on: a score of programs that build them at once take a minute)
+    [ -n "${DATA:-}" ] || [ -d "$dir/data/shaders" ] || [ ! -d "$work/warm/data/shaders" ] || { mkdir -p "$dir/data"; cp -r "$work/warm/data/shaders" "$dir/data/"; }
     # (a home of its own: the menu's screenshots go there, not among the player's pictures)
     echo "XDG_PICTURES_DIR=\"$dir\"" > "$dir/user-dirs.dirs"
     SDL_AUDIO_DRIVER=${AUDIO:-dummy} XBOX_POGUE_DATA="${DATA:-$dir/data}" HOME="$dir" XDG_CONFIG_HOME="$dir" XDG_CACHE_HOME="$work/cache" __GL_SHADER_DISK_CACHE_PATH="$work/cache" XBOX_POGUE_SCRIPT="$dir/script" \
@@ -419,12 +421,12 @@ play ends-state "$game" 0 <<< "1 slow 20000
 100 save 1
 101 quit"
 quick ends-state
-cache=$(stat -c %s "$work/ends-state/data/shaders/hle_pipeline_cache/54530001.bin")
+cache=$(stat -c %s "$work"/ends-state/data/shaders/hle_pipeline_cache/interpreters-*.bin)
 play ends-state "$game" 0 --state 1 <<< "60 shot @1.png
 90 quit"
 quick ends-state
 read -r red _ _ <<< "$(colour "$work/ends-state/1.png")"; [ "${red:-0}" -gt 240 ] && ok || bad "the picture of a state saved while quitting"
-log ends-state "54530001.bin: $cache bytes"
+log ends-state "interpreters' pipeline cache: $cache bytes"
 grep -q "cut off\|new console EEPROM" "$work/ends-state/data/log.txt" && bad "something wasn't kept whole" || ok
 is "the console's settings" "$(stat -c %s "$work/ends-state/data/hdd/eeprom.bin")" 256
 # told to end while a state is being loaded

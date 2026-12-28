@@ -5,6 +5,7 @@
  * length first so that a longer one still reads), the section table (tag,
  * version, offset, length, CRC-32 per section), then the sections.
  */
+#include "native/core/devenv.h"
 #include "native/state/state.h"
 
 #include <errno.h>
@@ -35,7 +36,7 @@ static int g_trace = -1;
 bool nc_state_trace(void)
 {
     if (g_trace < 0) {
-        const char *e = getenv("NC_STATE_TRACE");
+        const char *e = nc_devenv("NC_STATE_TRACE");
         g_trace = e && atoi(e) != 0;
     }
     return g_trace;
@@ -125,30 +126,6 @@ void nc_recs_put(NcBuf *b, const NcRecord *rec, const void *obj, size_t stride, 
     }
 }
 
-/* A field the version stored and this core dropped: its bytes, skipped. */
-static void skip_field(NcRd *r, const NcField *f, unsigned v);
-
-static void skip_rec(NcRd *r, const NcRecord *rec, unsigned v)
-{
-    for (unsigned i = 0; i < rec->nfields; i++) {
-        const NcField *f = &rec->fields[i];
-        if (v >= f->since && (!f->until || v < f->until)) {
-            skip_field(r, f, v);
-        }
-    }
-}
-
-static void skip_field(NcRd *r, const NcField *f, unsigned v)
-{
-    if (f->type == NC_FT_REC) {
-        for (unsigned k = 0; k < f->count; k++) {
-            skip_rec(r, f->rec, v);
-        }
-    } else {
-        nc_rd_ptr(r, (size_t)f->esize * f->count);
-    }
-}
-
 void nc_rec_get(NcRd *r, const NcRecord *rec, void *obj, unsigned v)
 {
     uint8_t *o = obj;
@@ -161,9 +138,7 @@ void nc_rec_get(NcRd *r, const NcRecord *rec, void *obj, unsigned v)
             }
             continue;
         }
-        if (f->until) {
-            skip_field(r, f, v);        /* stored then, dropped since */
-        } else if (f->type == NC_FT_REC) {
+        if (f->type == NC_FT_REC) {
             nc_recs_get(r, f->rec, o + f->offset, f->esize, f->count, v);
         } else {
             nc_rd_get(r, o + f->offset, (size_t)f->esize * f->count);
@@ -240,11 +215,13 @@ static bool get_info(NcRd *r, NcStateInfo *in)
     return !h.fail;
 }
 
+/* (in pieces, as g_file_set_contents: glib.c) */
+#define WRITE_PIECE ((size_t)1 << 20)
 static bool write_all(int fd, const void *p, size_t n)
 {
     const uint8_t *q = p;
     while (n) {
-        const ssize_t w = write(fd, q, n);
+        const ssize_t w = write(fd, q, n < WRITE_PIECE ? n : WRITE_PIECE);
         if (w < 0 && errno == EINTR) {
             continue;
         }
@@ -380,14 +357,6 @@ const char *nc_state_image_write(NcStateImage *img, const char *path)
     free(body);
     free(img);
     return err;
-}
-
-const char *nc_state_write(const char *path, const NcStateInfo *info, const NcStateSection *secs,
-                           unsigned nsecs)
-{
-    const char *err = NULL;
-    NcStateImage *img = nc_state_build(info, secs, nsecs, &err);
-    return img ? nc_state_image_write(img, path) : err;
 }
 
 /* The file mapped whole (NULL: can't). */

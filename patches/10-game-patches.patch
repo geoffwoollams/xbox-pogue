@@ -1,8 +1,8 @@
 diff --git a/native/app/mod_fit.c b/native/app/mod_fit.c
-index 5cbe132a46..de2dcbd25e 100644
+index a46c4a5657..7bdaa87d81 100644
 --- a/native/app/mod_fit.c
 +++ b/native/app/mod_fit.c
-@@ -48,7 +48,7 @@ bool fit_read_xbe(int disc_fd, FitXbe *x)
+@@ -50,7 +50,7 @@ bool fit_read_xbe(int disc_fd, FitXbe *x)
      bool ok = false;
      if (f.size >= sizeof(h) && nc_disc_read(&d, &f, 0, h, sizeof(h)) && !memcmp(h, "XBEH", 4)) {
          const uint32_t c = rd32(h + 0x118) - rd32(h + 0x104);
@@ -11,7 +11,7 @@ index 5cbe132a46..de2dcbd25e 100644
              x->title_id = rd32(h + c + 8);
              x->regions = rd32(h + c + 0xA0);
              x->version = rd32(h + c + 0xAC);
-@@ -195,7 +195,7 @@ int fit_cheat_builds(const uint8_t *b, uint32_t size, uint32_t *times, int max,
+@@ -197,7 +197,7 @@ int fit_cheat_builds(const uint8_t *b, uint32_t size, uint32_t *times, int max,
          }
          found = true;
          const uint32_t A = rd32(b + k + 7), B = rd32(b + k + 13), C = rd32(b + k + 19);
@@ -20,7 +20,7 @@ index 5cbe132a46..de2dcbd25e 100644
              continue;
          }
          bool have_k = false;
-@@ -394,14 +394,14 @@ bool fit_ips_code(int disc_fd, const uint8_t *ips, size_t len, char *why, size_t
+@@ -396,14 +396,14 @@ bool fit_ips_code(int disc_fd, const uint8_t *ips, size_t len, char *why, size_t
           * the headers and what no section loads are taken as they are */
          uint32_t raw = 0, rsize = 0;
          bool code = false;
@@ -60,10 +60,10 @@ index 78a0cfc6aa..f5b8d81189 100644
          const uint32_t sva = rd32(sh + 4), raw = rd32(sh + 0xC), rsize = rd32(sh + 0x10);
          if (o >= raw && o - raw < rsize) {
 diff --git a/native/app/win_mods.c b/native/app/win_mods.c
-index dc97aec7c0..9538abe3cd 100644
+index 2052e5b3d8..e3c48d69cd 100644
 --- a/native/app/win_mods.c
 +++ b/native/app/win_mods.c
-@@ -77,7 +77,7 @@ static bool game_key(int disc_fd, char *key, size_t n)
+@@ -79,7 +79,7 @@ static bool game_key(int disc_fd, char *key, size_t n)
          memcpy(&base, h + 0x104, 4);
          memcpy(&cert, h + 0x118, 4);
          const uint32_t c = cert - base;
@@ -72,7 +72,7 @@ index dc97aec7c0..9538abe3cd 100644
              uint32_t tid, ver;
              memcpy(&tid, h + c + 8, 4);
              memcpy(&ver, h + c + 0xAC, 4);
-@@ -282,7 +282,7 @@ static int ips_patches(FILE *out, int disc_fd, const char *path, const char *id,
+@@ -284,7 +284,7 @@ static int ips_patches(FILE *out, int disc_fd, const char *path, const char *id,
                      va = base + o;
                      mapped = true;
                  }
@@ -81,23 +81,19 @@ index dc97aec7c0..9538abe3cd 100644
                      const uint8_t *sh = hdr + secs + k * 0x38;
                      uint32_t sva, raw, rsize;
                      memcpy(&sva, sh + 4, 4);
-@@ -428,7 +428,7 @@ static int widescreen_patches(FILE *out, int disc_fd, const WsPatch *w, const ch
-     memcpy(&secs, x + 0x120, 4);
-     secs -= base;
+@@ -463,7 +463,7 @@ static int widescreen_patches(FILE *out, int disc_fd, const WsPatch *w, const ch
+     } hit[256];
      int hits = 0;
+     bool found[64] = {false};
 -    for (uint32_t k = 0; k < nsec && k < 256 && secs + (k + 1) * 0x38 <= len; k++) {
 +    for (uint32_t k = 0; k < nsec && k < 256 && secs <= len && (k + 1) * 0x38 <= len - secs; k++) {
          const uint8_t *sh = x + secs + k * 0x38;
          uint32_t sva, raw, rsize;
          memcpy(&sva, sh + 4, 4);
-@@ -599,7 +599,31 @@ static bool jmp_widescreen(const char *id)
-         low[i] = (char)tolower((unsigned char)id[i]);
-     }
-     low[i] = 0;
--    return strstr(low, "{widescreen}") != NULL;
-+    return strstr(low, "{widescreen}") != NULL || strstr(low, "widescreen 16-9") != NULL;
-+}
-+
+@@ -653,6 +653,26 @@ static bool names_widescreen(const char *id, const char *how)
+     return strstr(low, how) != NULL;
+ }
+ 
 +/* xbox-pogue: every pattern the database has for the title is in the disc's
 + * executable (with only some of them, a game may be half changed) */
 +bool nc_win_mods_widescreen_fits(const char *exe_dir, int disc_fd)
@@ -107,23 +103,21 @@ index dc97aec7c0..9538abe3cd 100644
 +    if (!fit_read_xbe(disc_fd, &x) || !widescreen_db(exe_dir, x.title_id, &all)) {
 +        return false;
 +    }
-+    FILE *out = fopen("/dev/null", "w");
-+    bool fits = out != NULL;
++    bool fits = true;
 +    for (int i = 0; fits && i < all.n; i++) {
 +        one.n = 1;
 +        one.len[0] = all.len[i];
 +        memcpy(one.find[0], all.find[i], WS_MAX);
 +        memcpy(one.repl[0], all.repl[i], WS_MAX);
-+        fits = widescreen_patches(out, disc_fd, &one, "", false) > 0;
-+    }
-+    if (out) {
-+        fclose(out);
++        fits = widescreen_patches(NULL, disc_fd, &one, "", false) > 0;
 +    }
 +    return fits;
- }
- 
++}
++
  bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopts)
-@@ -644,7 +668,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
+ {
+     g_ws_patch = false;
+@@ -695,7 +715,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
      qsort(mods, (size_t)n, sizeof(Mod), mod_cmp);
  
      char manifest[MAX_PATH + 32];
@@ -132,16 +126,8 @@ index dc97aec7c0..9538abe3cd 100644
      FILE *out = fopen(manifest, "w");
      if (!out) {
          return false;
-@@ -696,6 +720,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
-                 continue;
-             }
-             const int recs = ips_patches(out, disc_fd, path, mods[i].id, mods[i].on);
-+            g_ws_patch |= mods[i].on && recs > 0 && jmp_widescreen(mods[i].id);     /* (xbox-pogue: these too) */
-             nc_log("xbased-mods", "%s patch %s.ips (%d records): %s", key, mods[i].id, recs,
-                    mods[i].on ? "on" : "off (mod=<its name> turns it on)");
-             continue;
 diff --git a/native/app/win_mods.h b/native/app/win_mods.h
-index ff30d07da6..8c7c02bc18 100644
+index 2869e2bf92..f22e191dec 100644
 --- a/native/app/win_mods.h
 +++ b/native/app/win_mods.h
 @@ -13,6 +13,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
@@ -153,10 +139,10 @@ index ff30d07da6..8c7c02bc18 100644
   * deleted where they're still the database's copy; once a run. */
  void nc_win_mods_cleanup(const char *exe_dir);
 diff --git a/native/core/mods.c b/native/core/mods.c
-index 772cc48fb5..61a9a63a9c 100644
+index 7596fe8118..84d20ffc21 100644
 --- a/native/core/mods.c
 +++ b/native/core/mods.c
-@@ -77,13 +77,13 @@ static bool xbe_offset(const HleXbeInfo *x, uint32_t va, uint32_t len, uint32_t
+@@ -79,13 +79,13 @@ static bool xbe_offset(const HleXbeInfo *x, uint32_t va, uint32_t len, uint32_t
          hdr_end = MIN(hdr_end, x->sections[i].raw_off);
      }
      hdr_end = MAX(hdr_end, x->sizeof_headers);

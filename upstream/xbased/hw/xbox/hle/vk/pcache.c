@@ -8,8 +8,9 @@
  *   VkPipelineCache blob (the driver rejects a blob from another device or
  *   driver version), written by a worker thread: the blob is megabytes and
  *   the write syncs to flash (~110 ms), which on the render thread stalled a
- *   frame every 5 s. The cache is internally synchronized: the worker reads
- *   it while the render thread creates pipelines. Written when pipelines
+ *   frame every 5 s, and may take minutes (the writes, below). The cache is
+ *   internally synchronized: the worker reads it while the render thread
+ *   creates pipelines. Written when pipelines
  *   were compiled since (hle_pcache_compiled), at most once a minute, from a
  *   copy: the driver holds its cache's lock while it serializes, and a write
  *   of the live cache kept the render thread's pipeline lookups out for
@@ -30,6 +31,7 @@
 #include "hw/xbox/hle/vk/pcache.h"
 #include "hw/xbox/hle/vk/pipeasync.h"
 #include "hw/xbox/hle/vk/vkdev.h"
+#include "native/core/devenv.h"
 
 #define T (g_hvk.t)
 #define SPV_MAGIC   0x56505348u     /* "HSPV" */
@@ -41,14 +43,58 @@ static struct {
     uint64_t added, saved;          /* pipelines compiled / at the last write */
     int64_t last_save;
     uint64_t spv_hits, spv_misses;
-    HleThread th;
-    HleSem go;
-    HleMutex wmu;                   /* one write at a time: the worker's, the app's at the end */
-    bool started, busy, stop;       /* busy: a write in flight */
+    HleMutex live_mu;               /* cache and blob, against the run's end while they're read */
     bool inited;                    /* (hle_pcache_init) */
     bool on;                        /* the run's title reads and writes the disk caches */
 } g_pc;
 
+/* The builds a run's end left going (hle_pcache_orphans), and the caches of
+ * those runs, which they may be writing to */
+static struct {
+    HleMutex mu;
+    unsigned n;
+    VkPipelineCache cache[16];
+    unsigned ncache;
+} g_orphan;
+
+/* the interpreters' own (hle_pcache_own_open) */
+static struct {
+    bool opened, on;                /* on: read from the disk and written to it */
+    VkPipelineCache cache;
+    char *blob;
+    uint64_t added, saved;
+    HleMutex mu;                    /* one write at a time */
+} g_own;
+static _Thread_local bool t_own;    /* this thread builds for them */
+
+/* ---- the writes ----
+ * A cache's bytes go to their file on the worker alone, and nobody waits
+ * for the disk: the Xbox has held one write of 14 MB for over four minutes
+ * with the game at 60 fps and its own small writes going through, and the
+ * run's end waited for it till its watch closed xbased (leaving Ninja
+ * Gaiden Black after half an hour). A title started again with its cache
+ * still on its way takes it from here. Only the process's end waits, a few
+ * seconds (hle_pcache_writes_wait): what a write cut there loses, the next
+ * start's prebuild compiles again. */
+typedef struct CacheWrite {
+    struct CacheWrite *next;
+    char *path;
+    gchar *data;
+    size_t n;
+    int64_t merge_us, read_us;      /* (what taking it from the live cache took) */
+} CacheWrite;
+
+static struct {
+    HleMutex mu;                    /* (taken with live_mu or g_own.mu held, never the other way) */
+    HleCond cv;                     /* work for the worker, or a write over */
+    CacheWrite *q;                  /* the first is the one being written (writing) */
+    bool writing;
+    bool ask;                       /* the title's cache to be read by the worker (hle_pcache_save) */
+    bool started;
+    HleThread th;
+} g_wr;
+
+static void own_pack_open(const char *path);
 static void spv_packs_init(void);
 static void spv_packs_open(void);
 static void spv_title_pack_close(void);
@@ -70,10 +116,16 @@ void hle_pcache_init(void)
     if (g_pc.inited) {
         return;
     }
-    g_pc.inited = true;
-    hle_mutex_init(&g_pc.wmu);
+    hle_mutex_init(&g_pc.live_mu);
+    hle_mutex_init(&g_orphan.mu);
+    hle_mutex_init(&g_wr.mu);
+    hle_cond_init(&g_wr.cv);
+    __atomic_store_n(&g_pc.inited, true, __ATOMIC_RELEASE);     /* (hle_pcache_writes_wait: any thread, any time) */
     spv_packs_init();
 }
+
+static bool write_pending(const char *path, gchar **data, gsize *len);
+static void own_prune(const char *dir, const char *prefix, const char *keep);
 
 /* A run's title (hle_back_start, before its prebuild): its pipeline cache
  * from disk (empty if none or rejected) and its SPIR-V pack. */
@@ -93,7 +145,13 @@ void hle_pcache_title(void)
         g_pc.blob = g_strdup_printf("%s/%08x.bin", pdir, g_hle.title.xbe.title_id);
         g_mkdir_with_parents(g_pc.dir, 0700);
         g_mkdir_with_parents(pdir, 0700);
-        g_file_get_contents(g_pc.blob, &data, &len, NULL);
+        if (!write_pending(g_pc.blob, &data, &len)) {
+            g_file_get_contents(g_pc.blob, &data, &len, NULL);
+        }
+        /* what a write cut by its process's end left (g_file_set_contents') */
+        g_autofree char *cut = g_strdup_printf("%08x.bin.tmp", g_hle.title.xbe.title_id);
+        g_autofree char *mine = g_strdup_printf("%s%d", cut, (int)getpid());
+        own_prune(pdir, cut, mine);
         /* every title's, before: its pipelines come back by each title's
          * prebuild, compiled once into the title's own */
         g_autofree char *shared = g_strdup_printf("%shle_pipeline_cache.bin", base);
@@ -118,21 +176,43 @@ void hle_pcache_title(void)
     spv_packs_open();
 }
 
-/* The run's end (nc_hle_end: nothing builds pipelines or compiles shaders
- * any more): what the title's cache holds written, after any write of the
- * worker's, then the cache and the title's pack let go of. */
+void hle_pcache_orphans(unsigned n)
+{
+    hle_mutex_lock(&g_orphan.mu);
+    g_orphan.n += n;
+    hle_mutex_unlock(&g_orphan.mu);
+}
+
+void hle_pcache_orphan_done(void)
+{
+    hle_mutex_lock(&g_orphan.mu);
+    if (!--g_orphan.n) {                /* (the last) */
+        while (g_orphan.ncache) {
+            T.vkDestroyPipelineCache(g_hvk.dev, g_orphan.cache[--g_orphan.ncache], NULL);
+        }
+    }
+    hle_mutex_unlock(&g_orphan.mu);
+}
+
+/* The run's end (nc_hle_end: none of its builds going but the orphans): what
+ * the title's cache holds on its way to the disk, then the cache and the
+ * title's pack let go of. */
 void hle_pcache_title_end(void)
 {
-    while (hle_atomic_read(&g_pc.busy)) {
-        g_usleep(1000);                 /* (the worker's write of this title's blob) */
-    }
     hle_pcache_save(true);
-    if (g_pc.cache) {
-        T.vkDestroyPipelineCache(g_hvk.dev, g_pc.cache, NULL);
-        g_pc.cache = VK_NULL_HANDLE;
-    }
+    hle_mutex_lock(&g_pc.live_mu);      /* (the worker may be reading it) */
+    const VkPipelineCache cache = g_pc.cache;
+    g_pc.cache = VK_NULL_HANDLE;        /* (what a build that asks for it now gets: none) */
     g_free(g_pc.blob);
     g_pc.blob = NULL;
+    hle_mutex_unlock(&g_pc.live_mu);
+    hle_mutex_lock(&g_orphan.mu);
+    if (!g_orphan.n) {
+        T.vkDestroyPipelineCache(g_hvk.dev, cache, NULL);
+    } else if (cache && g_orphan.ncache < ARRAY_SIZE(g_orphan.cache)) {
+        g_orphan.cache[g_orphan.ncache++] = cache;
+    }
+    hle_mutex_unlock(&g_orphan.mu);
     g_pc.added = g_pc.saved = 0;
     g_pc.spv_hits = g_pc.spv_misses = 0;
     spv_title_pack_close();
@@ -140,27 +220,166 @@ void hle_pcache_title_end(void)
 
 VkPipelineCache hle_pcache_get(void)
 {
-    return g_pc.cache;
+    return t_own ? g_own.cache : g_pc.cache;
 }
 
 void hle_pcache_compiled(void)
 {
-    hle_atomic_inc(&g_pc.added);       /* the render thread and the pipeline workers */
+    hle_atomic_inc(t_own ? &g_own.added : &g_pc.added);     /* the render thread and the pipeline workers */
 }
 
-static void write_blob_locked(void);
-
-static void write_blob(void)
+/* The files <prefix>* of dir but keep: other versions' */
+static void own_prune(const char *dir, const char *prefix, const char *keep)
 {
-    if (!g_pc.blob) {
+    DIR *d = opendir(dir);
+    if (!d) {
         return;
     }
-    hle_mutex_lock(&g_pc.wmu);
-    write_blob_locked();
-    hle_mutex_unlock(&g_pc.wmu);
+    for (struct dirent *e; (e = readdir(d));) {
+        if (strncmp(e->d_name, prefix, strlen(prefix)) == 0 && strcmp(e->d_name, keep) != 0) {
+            g_autofree char *p = g_strdup_printf("%s/%s", dir, e->d_name);
+            remove(p);
+        }
+    }
+    closedir(d);
 }
 
-static void write_blob_locked(void)
+void hle_pcache_own_open(uint64_t key)
+{
+    if (g_own.opened) {
+        return;
+    }
+    g_own.opened = true;
+    hle_pcache_init();
+    hle_mutex_init(&g_own.mu);
+    gchar *data = NULL;
+    gsize len = 0;
+    g_own.on = !hle_pipe_nocache();
+#if XBASED_DIAG
+    g_own.on |= nc_devenv("XBASED_COLD_TITLE") != NULL;    /* (with NOCACHE: the title's alone not cached) */
+#endif
+    if (g_own.on) {
+        const char *base = hle_host_base_path();
+        g_autofree char *pdir = g_strdup_printf("%shle_pipeline_cache", base);
+        g_autofree char *sdir = g_strdup_printf("%shle_spirv%s", base, g_hle_glsl_vk11 ? "-vk11" : "");
+        g_autofree char *bin = g_strdup_printf("interpreters-%08x.bin", (unsigned)(key ^ key >> 32));
+        g_autofree char *pack = g_strdup_printf("interpreters-%08x.pack", (unsigned)(key ^ key >> 32));
+        g_mkdir_with_parents(pdir, 0700);
+        g_mkdir_with_parents(sdir, 0700);
+        own_prune(pdir, "interpreters-", bin);
+        own_prune(sdir, "interpreters-", pack);
+        g_own.blob = g_strdup_printf("%s/%s", pdir, bin);
+        g_file_get_contents(g_own.blob, &data, &len, NULL);
+        g_autofree char *path = g_strdup_printf("%s/%s", sdir, pack);
+        own_pack_open(path);
+    }
+    VkPipelineCacheCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+        .initialDataSize = data ? len : 0, .pInitialData = data };
+    if (T.vkCreatePipelineCache(g_hvk.dev, &ci, NULL, &g_own.cache) != VK_SUCCESS && data) {
+        ci.initialDataSize = 0;     /* (another driver's) */
+        ci.pInitialData = NULL;
+        T.vkCreatePipelineCache(g_hvk.dev, &ci, NULL, &g_own.cache);
+    }
+    hle_log("xbased-hle-pipe", "interpreters' pipeline cache: %zu bytes", data ? (size_t)len : 0);
+    g_free(data);
+}
+
+void hle_pcache_own(bool on)
+{
+    t_own = on && g_own.opened;
+}
+
+static void write_queue(VkPipelineCache live, const char *path);
+
+void hle_pcache_own_save(void)
+{
+    if (!g_own.opened || !g_own.blob || !g_own.cache) {
+        return;
+    }
+    hle_mutex_lock(&g_own.mu);
+    const uint64_t n = hle_atomic_read(&g_own.added);
+    if (n != g_own.saved) {
+        g_own.saved = n;
+        write_queue(g_own.cache, g_own.blob);
+    }
+    hle_mutex_unlock(&g_own.mu);
+}
+
+static void write_free(CacheWrite *w)
+{
+    g_free(w->path);
+    g_free(w->data);
+    g_free(w);
+}
+
+/* The bytes on their way to path (the newest), a copy of them; false: none */
+static bool write_pending(const char *path, gchar **data, gsize *len)
+{
+    const CacheWrite *last = NULL;
+    hle_mutex_lock(&g_wr.mu);
+    for (const CacheWrite *w = g_wr.q; w; w = w->next) {
+        if (strcmp(w->path, path) == 0) {
+            last = w;
+        }
+    }
+    if (last) {
+        *data = g_malloc(last->n);
+        memcpy(*data, last->data, last->n);
+        *len = last->n;
+    }
+    hle_mutex_unlock(&g_wr.mu);
+    return last != NULL;
+}
+
+static void *write_thread(void *opaque)
+{
+    hle_mutex_lock(&g_wr.mu);
+    for (;;) {
+        if (g_wr.ask) {                 /* the title's cache, off the render thread */
+            hle_mutex_unlock(&g_wr.mu);
+            hle_mutex_lock(&g_pc.live_mu);
+            if (g_pc.cache && g_pc.blob) {      /* (its run not over since) */
+                write_queue(g_pc.cache, g_pc.blob);
+            }
+            hle_mutex_unlock(&g_pc.live_mu);
+            hle_mutex_lock(&g_wr.mu);
+            g_wr.ask = false;
+            hle_cond_broadcast(&g_wr.cv);       /* (nothing to write, perhaps) */
+        } else if (g_wr.q) {
+            CacheWrite *w = g_wr.q;
+            g_wr.writing = true;
+            hle_mutex_unlock(&g_wr.mu);
+            const int64_t t0 = g_get_monotonic_time();
+            const bool ok = g_file_set_contents(w->path, w->data, (gssize)w->n, NULL);  /* temp file + rename */
+            hle_log("xbased-hle-pipe", "pipeline cache %s: %zu bytes (merged in %.1f ms, serialized in "
+                    "%.1f ms, written in %.1f ms), spirv hits=%llu misses=%llu", ok ? "saved" : "NOT saved", w->n,
+                    w->merge_us / 1000.0, w->read_us / 1000.0, (g_get_monotonic_time() - t0) / 1000.0,
+                    (unsigned long long)g_pc.spv_hits, (unsigned long long)g_pc.spv_misses);
+            hle_mutex_lock(&g_wr.mu);
+            g_wr.q = w->next;
+            g_wr.writing = false;
+            write_free(w);
+            hle_cond_broadcast(&g_wr.cv);
+        } else {
+            hle_cond_wait(&g_wr.cv, &g_wr.mu);
+        }
+    }
+    return NULL;
+}
+
+/* (g_wr.mu held) something for the worker */
+static void write_wake(void)
+{
+    if (!g_wr.started) {
+        g_wr.started = true;
+        hle_thread_create(&g_wr.th, "hle.pcache", write_thread, NULL, HLE_THREAD_DETACHED);
+    }
+    hle_cond_broadcast(&g_wr.cv);
+}
+
+/* What live holds, on its way to path (live's owner's lock held) */
+static void write_queue(VkPipelineCache live, const char *path)
 {
     /* a copy to serialize (Mesa's merge takes references to the entries):
      * the live cache is locked for the merge alone */
@@ -170,7 +389,7 @@ static void write_blob_locked(void)
     if (T.vkCreatePipelineCache(g_hvk.dev, &ci, NULL, &copy) != VK_SUCCESS) {
         return;
     }
-    const bool merged = T.vkMergePipelineCaches(g_hvk.dev, copy, 1, &g_pc.cache) == VK_SUCCESS;
+    const bool merged = T.vkMergePipelineCaches(g_hvk.dev, copy, 1, &live) == VK_SUCCESS;
     const int64_t t1 = g_get_monotonic_time();
     size_t n = 0;
     void *buf = NULL;
@@ -182,61 +401,76 @@ static void write_blob_locked(void)
         }
     }
     T.vkDestroyPipelineCache(g_hvk.dev, copy, NULL);
-    if (buf) {
-        const int64_t t2 = g_get_monotonic_time();
-        g_file_set_contents(g_pc.blob, buf, n, NULL);   /* temp file + rename */
-        hle_log("xbased-hle-pipe", "pipeline cache saved: %zu bytes (merged in %.1f ms, "
-                "serialized in %.1f ms, written in %.1f ms), spirv hits=%llu misses=%llu", n,
-                (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, (g_get_monotonic_time() - t2) / 1000.0,
-                (unsigned long long)g_pc.spv_hits, (unsigned long long)g_pc.spv_misses);
+    if (!buf) {
+        return;
     }
-    g_free(buf);
+    CacheWrite *w = g_new0(CacheWrite, 1);
+    w->path = g_strdup(path);
+    w->data = buf;
+    w->n = n;
+    w->merge_us = t1 - t0;
+    w->read_us = g_get_monotonic_time() - t1;
+    hle_mutex_lock(&g_wr.mu);
+    CacheWrite **at = g_wr.writing ? &g_wr.q->next : &g_wr.q;   /* (the one being written stays) */
+    while (*at && strcmp((*at)->path, path) != 0) {
+        at = &(*at)->next;
+    }
+    if (*at) {                          /* an older one of this file, not begun: this in its place */
+        w->next = (*at)->next;
+        write_free(*at);
+    }
+    *at = w;
+    write_wake();
+    hle_mutex_unlock(&g_wr.mu);
 }
 
-static void *save_thread(void *opaque)
+/* The process about to end: the writes queued done, or ms gone by */
+bool hle_pcache_writes_wait(int ms)
 {
-    for (;;) {
-        hle_sem_wait(&g_pc.go);
-        if (hle_atomic_read(&g_pc.stop)) {
-            return NULL;
-        }
-        write_blob();
-        hle_atomic_set(&g_pc.busy, false);
+    if (!__atomic_load_n(&g_pc.inited, __ATOMIC_ACQUIRE)) {
+        return true;
     }
+    const int64_t by = hle_now_ms() + ms;
+    hle_mutex_lock(&g_wr.mu);
+    for (int64_t left; (g_wr.ask || g_wr.q) && (left = by - hle_now_ms()) > 0;) {
+        hle_cond_timedwait(&g_wr.cv, &g_wr.mu, (int)left);
+    }
+    const bool done = !g_wr.ask && !g_wr.q;
+    hle_mutex_unlock(&g_wr.mu);
+    return done;
 }
 
 /* Render thread (swaps): a write when pipelines were added since the last
- * one, at most every SAVE_EVERY_US, on the worker; force: now, here, after
- * any write of the worker's (the process about to end, hle_back_save_caches). */
+ * one, at most every SAVE_EVERY_US, all of it on the worker; force: what the
+ * cache holds read here and queued (the run's end, the process's). */
 void hle_pcache_save(bool force)
 {
-    int64_t now = g_get_monotonic_time();
-    if (force && g_pc.cache && g_pc.blob) {
-        hle_mutex_lock(&g_pc.wmu);      /* (after the worker's write, if one is going) */
-        if (g_pc.added != g_pc.saved) {
-            g_pc.saved = g_pc.added;
-            write_blob_locked();
+    if (force) {
+        hle_mutex_lock(&g_pc.live_mu);
+        const uint64_t n = hle_atomic_read(&g_pc.added);
+        if (g_pc.cache && g_pc.blob && n != g_pc.saved) {
+            g_pc.saved = n;
+            write_queue(g_pc.cache, g_pc.blob);
         }
-        hle_mutex_unlock(&g_pc.wmu);
+        hle_mutex_unlock(&g_pc.live_mu);
         return;
     }
-    if (!g_pc.cache || g_pc.added == g_pc.saved || force ||
-        now - g_pc.last_save < SAVE_EVERY_US) {
+    const uint64_t n = hle_atomic_read(&g_pc.added);
+    const int64_t now = g_get_monotonic_time();
+    if (!g_pc.cache || !g_pc.blob || n == g_pc.saved || now - g_pc.last_save < SAVE_EVERY_US) {
         return;
     }
-    if (hle_atomic_read(&g_pc.busy)) {
-        return;                         /* the previous write is still going */
+    hle_mutex_lock(&g_wr.mu);
+    const bool going = g_wr.ask || g_wr.q;      /* the previous write: this one waits for it */
+    if (!going) {
+        g_wr.ask = true;
+        write_wake();
     }
-    if (!g_pc.started) {
-        hle_sem_init(&g_pc.go, 0);
-        hle_thread_create(&g_pc.th, "hle.pcache", save_thread, NULL,
-                           HLE_THREAD_JOINABLE);
-        g_pc.started = true;
+    hle_mutex_unlock(&g_wr.mu);
+    if (!going) {
+        g_pc.saved = n;
+        g_pc.last_save = now;
     }
-    hle_atomic_set(&g_pc.busy, true);
-    hle_sem_post(&g_pc.go);
-    g_pc.saved = g_pc.added;
-    g_pc.last_save = now;
 }
 
 /* ---- SPIR-V packs ----
@@ -457,6 +691,15 @@ static void pack_close(Pack *p)
     memset(p, 0, sizeof(*p));
 }
 
+static Pack g_own_pack;                 /* the interpreters' (hle_pcache_own_open) */
+
+static void own_pack_open(const char *path)
+{
+    hle_mutex_lock(&g_pack_mx);
+    pack_open(&g_own_pack, path);
+    hle_mutex_unlock(&g_pack_mx);
+}
+
 static void spv_packs_init(void)
 {
     hle_mutex_init(&g_pack_mx);
@@ -499,8 +742,8 @@ static uint32_t *spv_read(HleShaderStage stage, const char *src, size_t *nwords,
     *check_out = check;
     uint32_t *spv = NULL;
     hle_mutex_lock(&g_pack_mx);
-    const Pack *packs[2] = { &g_title_pack, &g_legacy_pack };
-    for (unsigned i = 0; i < 2 && !spv && g_pc.on; i++) {
+    const Pack *packs[2] = { t_own ? &g_own_pack : &g_title_pack, &g_legacy_pack };
+    for (unsigned i = 0; i < (t_own ? 1u : 2u) && !spv && (t_own ? g_own.on : g_pc.on); i++) {
         const PackRec *r = pack_find(packs[i], key);
         if (r && r->src_len == len && r->check == check) {   /* else a collision: a miss */
             spv = g_malloc(4ull * r->nwords);
@@ -536,8 +779,9 @@ uint32_t *hle_spirv_get(HleShaderStage stage, const char *src, size_t *nwords)
     hle_atomic_inc(&g_pc.spv_misses);
     if (spv && *nwords) {
         hle_mutex_lock(&g_pack_mx);
-        if (g_title_pack.path) {
-            pack_add(&g_title_pack, key, check, (uint32_t)strlen(src), spv, (uint32_t)*nwords);
+        Pack *to = t_own ? &g_own_pack : &g_title_pack;
+        if (to->path) {
+            pack_add(to, key, check, (uint32_t)strlen(src), spv, (uint32_t)*nwords);
         }
         hle_mutex_unlock(&g_pack_mx);
     }

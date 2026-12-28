@@ -77,7 +77,7 @@ add_library(xbased STATIC)
 if(ARM64)
   set(processor core/fault_a64.c core/jmp_a64.c cpu/cpu_common.c cpu/interp/interp.cpp cpu/interp/interp_int.cpp
     cpu/interp/interp_x87.cpp cpu/interp/interp_simd.cpp cpu/interp/interp_mem.c cpu/a64/jit.cpp cpu/a64/translate.cpp
-    cpu/a64/translate_fp.cpp dev/apu/dsp/dsp_rec_none.c)
+    cpu/a64/translate_fp.cpp dev/apu/dsp/dsp_rec_a64.cpp)
 else()
   set(processor core/fault_win.c core/jmp_x64.c cpu/x64emu.cpp compat/linux/seh.c cpu/cpu_x86.cpp dev/apu/dsp/dsp_rec.cpp)
 endif()
@@ -92,11 +92,11 @@ foreach(f ${processor} core/vm.c compat/linux/linux.c cpu/spin.c core/log.c core
     # its kernel
     kernel/kernel.c kernel/pool.c kernel/ob.c kernel/ps.c kernel/ke.c kernel/mm.c kernel/paging.c kernel/ex.c kernel/rtl.c
     kernel/seh.c kernel/fixups.c kernel/x86mmio.c kernel/timer.c kernel/intr.c kernel/apc.c kernel/io.c kernel/xc.c
-    kernel/xc_crypto.c kernel/save_mac.c kernel/kstate.c
+    kernel/xc_crypto.c kernel/save_mac.c kernel/save_sig.c kernel/kstate.c
     # save states
     state/state.c state/vm_state.c state/save.c state/cache.c
     # sound
-    dev/apu/apu.c dev/apu/out.c dev/apu/state.c dev/apu/dsp/debug.c dev/apu/dsp/dsp.c dev/apu/dsp/dsp_cpu.c
+    dev/apu/apu.c dev/apu/out.c dev/apu/state.c dev/apu/dsp/dsp.c dev/apu/dsp/dsp_cpu.c
     dev/apu/dsp/dsp_dma.c dev/apu/dsp/gp_ep.c dev/apu/vp/resample.c dev/apu/vp/vp.c
     # GLib's names, and the graphics' way to the rest
     compat/glib/glib.c hle/glue.c hle/host_native.c hle/dirty.c
@@ -109,8 +109,8 @@ foreach(f core/xbe.c hle.c hitch.c core/title.c core/probe.c core/xbe_guest.c fr
     mem/barrier.c mem/guestmem.c mem/pageuse.c pb/kelvin.c pb/pbdraw.c pb/pbmode.c pb/pbres.c pb/pbstate.c pb/pusher.c
     pb/vimm.c pb/kvfmt.c shader/ff_gen.c shader/ffhw.c shader/glsl_compile.c shader/psh.c shader/uber.c shader/vsh.c
     tex/xdk_res.c tex/xg_swizzle.c util/thread.c vk/back.c vk/display.c vk/swapchain.c vk/batch.c vk/compat.c vk/draw.c
-    vk/drvcrash.c vk/gpl.c vk/quirks.c vk/retire.c vk/gamma.c vk/guest_ram.c vk/pcache.c vk/pipeasync.c vk/surf.c
-    vk/timeline.c vk/vkdev.c vk/zread.c)
+    vk/drvcrash.c vk/fit.c vk/gpl.c vk/quirks.c vk/retire.c vk/gamma.c vk/guest_ram.c vk/pcache.c vk/pipeasync.c vk/surf.c
+    vk/timeline.c vk/vkdev.c vk/zcheck.c vk/zread.c)
   target_sources(xbased PRIVATE ${XBASED}/hw/xbox/hle/${f})
 endforeach()
 foreach(f nv2a_vsh_disassembler nv2a_vsh_cpu nv2a_vsh_emulator nv2a_vsh_emulator_execution_state)

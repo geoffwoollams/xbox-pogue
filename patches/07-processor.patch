@@ -56,10 +56,10 @@ index 63f8a7bd68..88a8b76ce4 100644
      }
      pthread_mutex_unlock(&g_mu);
 diff --git a/native/core/core.c b/native/core/core.c
-index 8aa55246fc..df556f2851 100644
+index dcbc757340..328c2dbe7d 100644
 --- a/native/core/core.c
 +++ b/native/core/core.c
-@@ -32,7 +32,7 @@ static NcThread *g_boot;
+@@ -34,7 +34,7 @@ static NcThread *g_boot;
  static bool g_relaunch;
  static bool g_dashboard;        /* boot the dashboard (nc_core_set_dashboard) */
  static char g_hdd_xbe[512];     /* or this hard disk program, the tray empty too (nc_core_set_hdd_xbe) */
@@ -68,7 +68,7 @@ index 8aa55246fc..df556f2851 100644
  static char g_boot_xbe[NC_LAUNCH_PAGE]; /* the disc's program to boot (nc_core_set_xbe; "": default.xbe) */
  static bool g_loaded;
  
-@@ -75,6 +75,12 @@ void nc_core_set_loadstate(const char *path)
+@@ -77,6 +77,12 @@ void nc_core_set_loadstate(const char *path)
  }
  static bool core_hook_query(void *opaque, uint32_t eip);
  
@@ -81,7 +81,7 @@ index 8aa55246fc..df556f2851 100644
  /* Spin-waits wait for interrupts on the host (kernel/ke.c nc_ke_spin);
   * debug.xbased.spinwait=0 leaves them spinning (A/B). */
  static bool spin_waits_on(void)
-@@ -401,6 +407,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
+@@ -407,6 +413,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
          .opaque = &c->kernel,
          .hook_query = core_hook_query,
          .code_page = core_code_page,
@@ -90,18 +90,18 @@ index 8aa55246fc..df556f2851 100644
          .idt_limit = 0x7FF,
          .gdt_base = c->kernel.gdt_va,
 diff --git a/native/core/fault_win.c b/native/core/fault_win.c
-index 46f9d780bb..702a436aa8 100644
+index 3893074020..bf43e9eeeb 100644
 --- a/native/core/fault_win.c
 +++ b/native/core/fault_win.c
-@@ -28,7 +28,6 @@ static LONG CALLBACK on_exception(PEXCEPTION_POINTERS ep)
-     NcCore *const core = __atomic_load_n(&g_fault_core, __ATOMIC_ACQUIRE);
+@@ -64,7 +64,6 @@ static LONG CALLBACK on_exception(PEXCEPTION_POINTERS ep)
+ #endif
      siginfo_t info;
      memset(&info, 0, sizeof(info));
 -#ifdef _WIN32
      if (core && (er->ExceptionCode == EXCEPTION_INT_DIVIDE_BY_ZERO || er->ExceptionCode == EXCEPTION_INT_OVERFLOW)) {
          /* a guest DIV/IDIV's #DE in translated code */
          info.si_signo = SIGFPE;
-@@ -44,7 +43,6 @@ static LONG CALLBACK on_exception(PEXCEPTION_POINTERS ep)
+@@ -80,7 +79,6 @@ static LONG CALLBACK on_exception(PEXCEPTION_POINTERS ep)
                                                                       : EXCEPTION_CONTINUE_SEARCH;
  #endif
      }
@@ -110,10 +110,10 @@ index 46f9d780bb..702a436aa8 100644
          return EXCEPTION_CONTINUE_SEARCH;
      }
 diff --git a/native/core/xdvdfs.c b/native/core/xdvdfs.c
-index 3c23763766..63fd18f4df 100644
+index a28fa5e11e..eb8e7fa427 100644
 --- a/native/core/xdvdfs.c
 +++ b/native/core/xdvdfs.c
-@@ -143,6 +143,7 @@ bool nc_disc_open(NcDisc *d, int fd)
+@@ -229,6 +229,7 @@ bool nc_disc_open(NcDisc *d, int fd)
      nc_nbd_detach(fd);
      nc_gdox_detach(fd);
      nc_fold_detach(fd);
@@ -122,23 +122,23 @@ index 3c23763766..63fd18f4df 100644
  }
  
 diff --git a/native/cpu/cpu.h b/native/cpu/cpu.h
-index 63d092332f..5568752bf3 100644
+index 49b29c846b..b86749e60f 100644
 --- a/native/cpu/cpu.h
 +++ b/native/cpu/cpu.h
-@@ -123,6 +123,8 @@ typedef struct NcCpuConfig {
-     /* A guest page that got its first translated block (optional): the core
-      * may watch it for stores, and invalidate it when one comes (core.c). */
-     void (*code_page)(void *opaque, uint32_t page_va);
+@@ -126,6 +126,8 @@ typedef struct NcCpuConfig {
+      * time: a block there looks whether its code is still what it was made
+      * from each time it runs, and is made again where it isn't. */
+     bool (*code_page)(void *opaque, uint32_t page_va);
 +    /* Whether the guest has memory mapped at va (optional). */
 +    bool (*mapped)(void *opaque, uint32_t va);
      uint32_t idt_base; /* what SIDT reports */
      uint16_t idt_limit;
      uint32_t gdt_base; /* what SGDT reports */
 diff --git a/native/cpu/cpu_x86.cpp b/native/cpu/cpu_x86.cpp
-index 79be03ef3d..6477c6b10e 100644
+index 1ade64e151..620f2d94ed 100644
 --- a/native/cpu/cpu_x86.cpp
 +++ b/native/cpu/cpu_x86.cpp
-@@ -39,6 +39,11 @@
+@@ -41,6 +41,11 @@
  #include "nc_winapi.h"  /* compat/linux: the Windows APIs used here, over POSIX */
  #endif
  
@@ -150,7 +150,7 @@ index 79be03ef3d..6477c6b10e 100644
  #include <Zydis/Zydis.h>
  #include <xmmintrin.h>
  
-@@ -579,6 +584,26 @@ static void l1_clear(NcCpu *cpu)
+@@ -582,6 +587,26 @@ static void l1_clear(NcCpu *cpu)
   * forgets it as it starts), since the guest may unmap it afterwards. */
  static thread_local uint64_t g_ok_page = UINT64_MAX;
  
@@ -177,7 +177,7 @@ index 79be03ef3d..6477c6b10e 100644
  static bool guest_readable(uint32_t va, uint32_t n)
  {
      /* 64-bit: the last bytes under 4 GiB don't wrap to a range never checked */
-@@ -587,7 +612,7 @@ static bool guest_readable(uint32_t va, uint32_t n)
+@@ -590,7 +615,7 @@ static bool guest_readable(uint32_t va, uint32_t n)
              continue;
          }
          MEMORY_BASIC_INFORMATION mbi;
@@ -186,7 +186,7 @@ index 79be03ef3d..6477c6b10e 100644
              return false;
          }
          g_ok_page = p;
-@@ -2527,6 +2552,8 @@ static void release_region(NcCpu *cpu)
+@@ -2611,6 +2636,8 @@ static void release_region(NcCpu *cpu)
  
  extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
  {
@@ -195,39 +195,3 @@ index 79be03ef3d..6477c6b10e 100644
      if (cfg->membase != nullptr) {
          nc_log("xbased-native", "cpu: guest memory must be at host address 0 (it is at %p)", (void *)cfg->membase);
          return nullptr;
-diff --git a/native/hle/dirty.c b/native/hle/dirty.c
-index fcae819f84..20d133af36 100644
---- a/native/hle/dirty.c
-+++ b/native/hle/dirty.c
-@@ -253,6 +253,15 @@ static void dev_watch(uint32_t start, uint32_t length, void *ra0, void *ra1)
-            (unsigned long)((uintptr_t)ra1 - base));
- }
- 
-+/* xbox-pogue: code the host writes over (a file read into it, a page moved):
-+ * its translations go as at a guest's store, and the next ones watch it again */
-+static void code_written(uint32_t pa, uint32_t len)
-+{
-+    for (uint64_t a = pa & ~(NC_PAGE - 1); a < (uint64_t)pa + len && a < g_vm->ram_size; a += NC_PAGE) {
-+        nc_core_code_written((uint32_t)a);
-+    }
-+}
-+
- void hle_host_mem_set_dirty(uint32_t pa, uint32_t len)
- {
-     if (dev_watch_on()) {
-@@ -263,6 +272,7 @@ void hle_host_mem_set_dirty(uint32_t pa, uint32_t len)
-     }
-     hle_mem_host_wrote(pa, len);        /* counted as its pages' writes */
-     unguard_written(pa, len);
-+    code_written(pa, len);
-     protect_runs(pa, len, false);
-     nc_irq_ram_written(pa, len);        /* (a spin-wait reading it ends its wait) */
- }
-@@ -421,6 +431,7 @@ void hle_va_store(uint32_t va, uint32_t len)
-          * bitmaps from its map cache into an old frame buffer's memory; the
-          * reads failed and its scope reticle sampled the frame buffer's
-          * leftover bytes. */
-+        nc_core_code_written(pa);
-         stale_open(pa, true);
-         if (g_vm->wp[pa / NC_PAGE] == NC_WP_CLEAN) {
-             first_write(pa, len);

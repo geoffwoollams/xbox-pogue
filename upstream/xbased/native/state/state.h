@@ -97,7 +97,8 @@ static inline uint64_t nc_rd_u64(NcRd *r) { uint64_t v = 0; nc_rd_get(r, &v, 8);
 void nc_rec_put(NcBuf *b, const NcRecord *rec, const void *obj);
 /* A record stored by a section of version v into obj: the fields v didn't
  * have yet keep obj's values (the caller's defaults); the ones it had and
- * this core dropped are read and dropped. */
+ * this core dropped go to their members like the rest, for the loader to
+ * make of them what took their place. */
 void nc_rec_get(NcRd *r, const NcRecord *rec, void *obj, unsigned v);
 /* n records of rec at obj, stride bytes apart */
 void nc_recs_put(NcBuf *b, const NcRecord *rec, const void *obj, size_t stride, unsigned n);
@@ -148,15 +149,12 @@ typedef struct NcStateInfo {
 
 enum { NC_STATE_AT_ENTRY = 1, NC_STATE_AT_IDLE = 2 };
 
-/* Writes a state of the running emulation to path (atomically: a failure
- * keeps the file there). Only on the guest CPU's thread at a pause point,
- * with every device quiesced (save.c). NULL: saved; else why not. */
-const char *nc_state_write(const char *path, const NcStateInfo *info, const NcStateSection *secs,
-                           unsigned nsecs);
-/* nc_state_write in two steps (#401): the sections saved into memory (at
- * the pause point, as nc_state_write's), then the file written from them
- * on any thread, the emulation going on meanwhile; the same bytes. build:
- * NULL and *err on a failure; write: NULL or why not, the image freed. */
+/* A state of the running emulation, in two steps (#401): the sections saved
+ * into memory, only on the guest CPU's thread at a pause point, with every
+ * device quiesced (save.c); then the file written from them on any thread,
+ * the emulation going on meanwhile (atomically: a failure keeps the file
+ * there). build: NULL and *err on a failure; write: NULL or why not, the
+ * image freed. */
 typedef struct NcStateImage NcStateImage;
 NcStateImage *nc_state_build(const NcStateInfo *info, const NcStateSection *secs, unsigned nsecs,
                              const char **err);

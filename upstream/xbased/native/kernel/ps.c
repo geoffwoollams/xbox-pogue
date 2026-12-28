@@ -19,6 +19,7 @@
  *     PRCB at 0x28 starting with CurrentThread
  */
 #include <stdlib.h>
+#include "native/core/devenv.h"
 #include "native/kernel/kernel.h"
 
 #include <stdio.h>
@@ -392,7 +393,7 @@ static int g_quantum_over = -1;     /* debug: NC_QUANTUM_US=<us> for every threa
 static uint64_t quantum_ns(NcKernel *k)
 {
     if (g_quantum_over < 0) {
-        const char *e = getenv("NC_QUANTUM_US");
+        const char *e = nc_devenv("NC_QUANTUM_US");
         g_quantum_over = e ? atoi(e) : 0;
     }
     if (g_quantum_over > 0) {
@@ -400,6 +401,25 @@ static uint64_t quantum_ns(NcKernel *k)
     }
     const uint32_t q = k->kprocess ? nc_vm_rd32(k->vm, k->kprocess + KP_QUANTUM) : 0;
     return (uint64_t)(q ? q : 60) * 1000000u / 3;
+}
+
+/* The console's kernel charges a thread's quantum for its waits too, a sixth
+ * of it each (10 of its 60 units), so a boost is gone after six waits however
+ * little the thread runs. Here each wait gives a new quantum, and the boost
+ * of one that only sleeps and looks never ended: Tork's loading picture is
+ * painted by a thread that sleeps between frames, and once it had waited for
+ * a lock it stayed a step up for good. The game's main thread raises itself
+ * that one step to move its heap's blocks with nobody in the middle: where
+ * that took longer than its quantum, the painter ran, used a block already
+ * moved and the game stopped at the door of each world (#764). A signal that
+ * boosts the thread again starts the count again: the game's own wakes keep
+ * theirs. From priority 14 on waits cost nothing, as on the console. */
+void nc_ps_boost_spend(NcKernel *k, NcThread *t, uint64_t ns)
+{
+    if (t->boost && t->priority < 14 && (t->boost_ns += ns) >= quantum_ns(k)) {
+        t->boost--;
+        t->boost_ns = 0;
+    }
 }
 
 /* Threads of one priority share the CPU in slices. Without them a thread
@@ -414,6 +434,7 @@ void nc_ps_slice_end(NcKernel *k, uint64_t now)
     }
     if (cur->boost) {
         cur->boost--;   /* NT's quantum end: a step of its wait boost */
+        cur->boost_ns = 0;
     }
     for (unsigned i = 0; i < k->threads_hi; i++) {
         const NcThread *t = &k->threads[i];
@@ -458,6 +479,7 @@ bool nc_ps_yield(NcKernel *k)
          * second, and the game's load never ended. */
         if (k->current->boost) {
             k->current->boost--;
+            k->current->boost_ns = 0;
         }
         /* With none of its priority or above ready, NT's NtYieldExecution
          * gives the CPU to the highest priority ready thread below it
@@ -531,6 +553,8 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
         cur->slice_expired = false;
         cur->state = NC_T_READY;
     } else if (cur) {
+        nc_ps_boost_spend(k, cur, cur->slice_used_ns +
+                                      (cur == k->slice_thread && cur->slice_start_ns ? now - cur->slice_start_ns : 0));
         cur->slice_used_ns = 0;         /* it waits or ends: a new quantum when it runs again */
         cur->slice_expired = false;
         cur->ready_seq = 0;

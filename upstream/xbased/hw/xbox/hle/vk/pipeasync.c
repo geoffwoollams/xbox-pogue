@@ -16,9 +16,11 @@
 #include "hw/xbox/hle/base.h"
 #include "hw/xbox/hle/hle.h"
 
+#include "hw/xbox/hle/vk/pcache.h"
 #include "hw/xbox/hle/vk/pipeasync.h"
 #include "hw/xbox/hle/vk/vkdev.h"
 
+#include "native/core/devenv.h"
 #include "native/core/props.h"
 #include "native/core/debugopts.h"
 #include "hw/xbox/hle/prop.h"
@@ -46,6 +48,7 @@ typedef struct Job {
     uint32_t nslots;
     VkPipeline pipe;
     HlePbResult r;
+    uint32_t run;                   /* g_pa.run as it was queued: another's now, an orphan's */
 } Job;
 
 typedef struct Buf {
@@ -91,6 +94,7 @@ static struct {
     Job **done;
     unsigned ndone, done_cap;
     uint32_t inflight, ready;       /* atomics */
+    uint32_t run;                   /* the runs ended with builds going (hle_pipe_abandon) */
 
     char *path;                     /* the record, NULL: none */
 #ifdef XBASED_UWP
@@ -109,7 +113,7 @@ static struct {
 /* -1 unset, else the value of XBASED_HLE_<env> or debug.xbased.<prop> (0 / 1) */
 static int debug_switch(const char *env, const char *ini, const char *prop)
 {
-    const char *e = getenv(env);
+    const char *e = nc_devenv(env);
     if (e && *e) {
         return atoi(e) != 0;
     }
@@ -144,6 +148,16 @@ void hle_pipe_no_interpreters(void)
     g_no_interp = true;
 }
 
+/* A device whose builds are slow, one after another (HLE_QUIRK_NO_INTERP, a
+ * phone that would build the interpreters whole): the draws of a new shader
+ * don't wait either */
+static bool g_no_wait;
+
+void hle_pipe_no_waits(void)
+{
+    g_no_wait = true;
+}
+
 /* Interpreters built whole (no pipeline libraries): the workers build the
  * draws' own pipelines, the interpreters draw a key meanwhile where theirs
  * for its state is built, else it waits as without them (draw.c) */
@@ -175,6 +189,7 @@ void hle_pipe_init(size_t key_size, HlePipeBuildFn build, const char *variant)
 void hle_pipe_title_reset(void)
 {
     g_no_interp = false;
+    g_no_wait = false;
     g_whole_interp = false;
     g_pa.async = false;
 }
@@ -250,10 +265,15 @@ unsigned hle_pipe_build_threads(bool in_game, unsigned least)
     static long ncpu, forced = -1;
     if (!ncpu) {
         ncpu = MAX(sysconf(_SC_NPROCESSORS_ONLN), 1L);
-        const char *e = getenv("XBASED_HLE_BUILD_THREADS");
+        const char *e = nc_devenv("XBASED_HLE_BUILD_THREADS");
         forced = e && *e ? atol(e) : 0;
     }
-    const long n = forced > 0 ? forced : in_game ? ncpu - 2 : ncpu;
+    long n = forced > 0 ? forced : in_game ? ncpu - 2 : ncpu;
+#ifdef __ANDROID__
+    /* (a phone's 8 cores are 2 to 4 fast ones, which the emulation has, and its
+     * heat takes the clocks down) */
+    n = forced > 0 ? n : in_game ? MIN(n, g_no_wait ? 2 : 4) : MIN(n, 6);
+#endif
     return (unsigned)MIN(MAX(n, (long)least), (long)HLE_BUILD_THREADS_MAX);
 }
 
@@ -278,6 +298,16 @@ static void *worker(void *opaque)
         hle_mutex_unlock(&g_pa.mu);
         j->r = g_pa.build(j->key, j->tok, j->nslots, false, &j->pipe);
         hle_mutex_lock(&g_pa.mu);
+        if (j->run != g_pa.run) {       /* (its run is over) */
+            hle_mutex_unlock(&g_pa.mu);
+            g_hvk.t.vkDestroyPipeline(g_hvk.dev, j->pipe, NULL);
+            hle_pcache_orphan_done();
+            g_free(j->key);
+            g_free(j->tok);
+            g_free(j);
+            hle_mutex_lock(&g_pa.mu);
+            continue;
+        }
         if (g_pa.ndone == g_pa.done_cap) {
             g_pa.done_cap = g_pa.done_cap ? 2 * g_pa.done_cap : 64;
             g_pa.done = g_renew(Job *, g_pa.done, g_pa.done_cap);
@@ -307,6 +337,7 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
     j->nslots = nslots;
     hle_mutex_lock(&g_pa.mu);
     bool ok = g_pa.qn < QUEUE_MAX;
+    j->run = g_pa.run;
     if (ok) {
         g_pa.queue[(g_pa.qhead + g_pa.qn++) % QUEUE_MAX] = j;
         hle_atomic_inc(&g_pa.inflight);
@@ -356,7 +387,7 @@ uint32_t hle_pipe_inflight(void)
 
 bool hle_pipe_wait_on(void)
 {
-    return g_pa.async && g_pa.opt_hybrid && (g_no_interp || g_whole_interp);
+    return g_pa.async && g_pa.opt_hybrid && !g_no_wait && (g_no_interp || g_whole_interp);
 }
 
 /* Spun, not slept: a wait's timeout ends on the scheduler's tick, 15.6 ms on
@@ -684,6 +715,25 @@ void hle_pipe_drop_queued(void)
         g_free(j->key);
         g_free(j->tok);
         g_free(j);
+    }
+    hle_mutex_unlock(&g_pa.mu);
+}
+
+/* The run's end, its queue dropped: a shader's compile takes AMD's driver up
+ * to 2 seconds with every core at one, and leaving a game or loading a state
+ * waited for the last. The driver keeps what they compile. */
+void hle_pipe_abandon(void)
+{
+    hle_mutex_lock(&g_pa.mu);
+    const uint32_t going = hle_atomic_read(&g_pa.inflight) - g_pa.ndone;
+    if (going) {
+        g_pa.run++;
+        hle_atomic_set(&g_pa.inflight, g_pa.ndone);
+        for (unsigned i = 0; i < g_pa.ndone; i++) {
+            g_pa.done[i]->run = g_pa.run;
+        }
+        hle_pcache_orphans(going);
+        hle_log("xbased-hle-pipe", "pipelines: %u still being built at the run's end, let go of", going);
     }
     hle_mutex_unlock(&g_pa.mu);
 }

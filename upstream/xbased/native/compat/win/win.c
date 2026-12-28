@@ -30,9 +30,15 @@ static uint64_t g_tsc_base, g_ns_base, g_tsc_mult; /* ns = base + (tsc - base) *
 
 static uint64_t rdtsc_now(void)
 {
+#if defined(__aarch64__)
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
     unsigned lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return (uint64_t)hi << 32 | lo;
+#endif
 }
 
 static uint64_t qpc_ns(void)
@@ -46,6 +52,21 @@ static uint64_t qpc_ns(void)
     return (uint64_t)((unsigned __int128)c.QuadPart * 1000000000u / (uint64_t)f.QuadPart);
 }
 
+#if defined(__aarch64__)
+/* The processor's generic timer: one count for every core, its rate told */
+static void clock_init(void)
+{
+    uint64_t hz;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    if (!hz) {
+        return;
+    }
+    g_tsc_mult = (uint64_t)(((unsigned __int128)1000000000u << 32) / hz);
+    g_ns_base = qpc_ns();
+    g_tsc_base = rdtsc_now();
+    g_tsc_ok = true;
+}
+#else
 /* The TSC is used when it is invariant (CPUID 8000_0007h EDX bit 8: the
  * same rate in every power state, on every core), its rate measured against
  * QPC over 50 ms. */
@@ -74,6 +95,31 @@ static void clock_init(void)
     g_ns_base = n1;
     g_tsc_ok = true;
 }
+#endif
+
+/* KUSER_SHARED_DATA's InterruptTime (100 ns, since boot), stepped at the
+ * clock interrupt (1 ms with timeBeginPeriod(1)), as Linux's coarse clock
+ * steps at the tick: what the kernel caches its time by (ke.c nc_ke_now_ns)
+ * changes no oftener than that. */
+uint64_t nc_coarse_ns(void)
+{
+    volatile const uint32_t *it = (volatile const uint32_t *)(uintptr_t)0x7FFE0008u;
+    uint32_t hi1, lo, hi2;
+    do {
+        hi1 = it[1];
+        lo = it[0];
+        hi2 = it[2];
+    } while (hi1 != hi2);
+    return ((uint64_t)hi1 << 32 | lo) * 100;
+}
+
+uint64_t nc_monotonic_ns(void)
+{
+    if (g_tsc_ok) {
+        return g_ns_base + (uint64_t)(((unsigned __int128)(rdtsc_now() - g_tsc_base) * g_tsc_mult) >> 32);
+    }
+    return qpc_ns();
+}
 
 int nc_clock_gettime(clockid_t clk, struct timespec *ts)
 {
@@ -87,18 +133,7 @@ int nc_clock_gettime(clockid_t clk, struct timespec *ts)
         return 0;
     }
     if (clk == CLOCK_MONOTONIC_COARSE) {
-        /* KUSER_SHARED_DATA's InterruptTime (100 ns, since boot), stepped at
-         * the clock interrupt (1 ms with timeBeginPeriod(1)), as Linux's
-         * coarse clock steps at the tick: what the kernel caches its time
-         * by (ke.c nc_ke_now_ns) changes no oftener than that. */
-        volatile const uint32_t *it = (volatile const uint32_t *)(uintptr_t)0x7FFE0008u;
-        uint32_t hi1, lo, hi2;
-        do {
-            hi1 = it[1];
-            lo = it[0];
-            hi2 = it[2];
-        } while (hi1 != hi2);
-        ns = ((uint64_t)hi1 << 32 | lo) * 100;
+        ns = nc_coarse_ns();
         ts->tv_sec = (time_t)(ns / 1000000000ull);
         ts->tv_nsec = (long)(ns % 1000000000ull);
         return 0;
@@ -106,11 +141,7 @@ int nc_clock_gettime(clockid_t clk, struct timespec *ts)
     if (clk != CLOCK_MONOTONIC) {
         return clock_gettime64(clk, (struct _timespec64 *)ts);
     }
-    if (g_tsc_ok) {
-        ns = g_ns_base + (uint64_t)(((unsigned __int128)(rdtsc_now() - g_tsc_base) * g_tsc_mult) >> 32);
-    } else {
-        ns = qpc_ns();
-    }
+    ns = nc_monotonic_ns();
     ts->tv_sec = (time_t)(ns / 1000000000ull);
     ts->tv_nsec = (long)(ns % 1000000000ull);
     return 0;

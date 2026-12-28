@@ -82,6 +82,7 @@ add_library(xbased_hle STATIC
   ${NC_HLE}/vk/batch.c
   ${NC_HLE}/vk/compat.c
   ${NC_HLE}/vk/draw.c
+  ${NC_HLE}/vk/fit.c
   ${NC_HLE}/vk/drvcrash.c
   ${NC_HLE}/vk/gpl.c
   ${NC_HLE}/vk/quirks.c
@@ -93,6 +94,7 @@ add_library(xbased_hle STATIC
   ${NC_HLE}/vk/surf.c
   ${NC_HLE}/vk/timeline.c
   ${NC_HLE}/vk/vkdev.c
+  ${NC_HLE}/vk/zcheck.c
   ${NC_HLE}/vk/zread.c
   ${NC_VSH}/nv2a_vsh_disassembler.c
   ${NC_VSH}/nv2a_vsh_cpu.c
@@ -116,7 +118,6 @@ add_library(xbased_apu STATIC
   ${NC_APU}/apu.c
   ${NC_APU}/out.c
   ${NC_APU}/state.c
-  ${NC_APU}/dsp/debug.c
   ${NC_APU}/dsp/dsp.c
   ${NC_APU}/dsp/dsp_cpu.c
   ${NC_APU}/dsp/dsp_dma.c
@@ -128,8 +129,8 @@ target_include_directories(xbased_apu PRIVATE "${NC_REPO}")
 target_compile_options(xbased_apu PRIVATE -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare
                        -Wno-unused-variable)
 if(NC_A64)
-  # no recompiler: the GP's program on the interpreter (dsp/dsp_cpu.c)
-  target_sources(xbased_apu PRIVATE ${NC_APU}/dsp/dsp_rec_none.c)
+  # the GP's program compiled to AArch64
+  target_sources(xbased_apu PRIVATE ${NC_APU}/dsp/dsp_rec_a64.cpp)
 else()
   # the GP's program compiled to x86-64 (dsp/dsp_rec.cpp) with Zydis's encoder
   target_sources(xbased_apu PRIVATE ${NC_APU}/dsp/dsp_rec.cpp)

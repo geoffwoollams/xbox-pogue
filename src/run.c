@@ -79,7 +79,7 @@ bool run_open_graphics(const char *cache_folder, char *why, size_t size)
         return false;
     }
     nc_present_init();
-    nc_vsync_start();
+    nc_vsync_start(NULL);
     return true;
 }
 
@@ -121,6 +121,7 @@ const char *cfg_data_dir(void)
 static void *run_thread(void *arg)
 {
     pthread_setname_np(pthread_self(), "console");
+    nc_disc_run_thread();
     if (nc_core_boot(&s_core, s_disc)) {
         SDL_SetAtomicInt(&s_state, RUN_GOING);
         nc_core_run(&s_core);
@@ -137,6 +138,8 @@ bool run_start(const RunStart *start, const char **bad_option)
 {
     *bad_option = NULL;
     hle_pipe_stop(false);
+    nc_io_closes_wait(-1);          /* (the last run's files, on the disk) */
+    nc_core_left_wait();            /* (and its memory, let go) */
     nc_present_run_reset();
     hle_present_set_vsync(1);
     s_disc = open(start->disc, O_RDONLY | O_CLOEXEC);
@@ -254,6 +257,7 @@ void run_quit(void)
     }
     nc_core_end_step = "the game's files";
     nc_kernel_stop(&s_core.kernel);
+    nc_io_closes_wait(-1);
     nc_core_end_step = "the shader cache";
     nc_hle_save_caches();
 }
@@ -361,8 +365,8 @@ void run_set_window(SDL_Window *window, int width, int height, int top)
 {
     s_window.sdl_window = window;
     s_window.width = width;
-    s_window.height = height;
-    hle_present_set_inset((uint32_t)(top > 0 ? top : 0));
+    s_window.top = top > 0 && top < height ? top : 0;
+    s_window.height = height - s_window.top;
 }
 
 void run_set_refresh(uint64_t nanoseconds)

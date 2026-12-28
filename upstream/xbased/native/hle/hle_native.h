@@ -35,6 +35,11 @@ void nc_hle_end(void);
  * HLE GPU needs, or it was lost): why (n bytes) says so, for the app's
  * fallback to its own renderer. */
 bool nc_hle_gpu_init(char *why, size_t n);
+/* The app's first screen up, no run: the shaders every title draws by while
+ * its own are built, made in the background (their first build takes a driver
+ * seconds; later starts have them from their cache). Any thread, more than
+ * once is fine. */
+void nc_hle_warm(void);
 /* The device lost in this process (it stays lost): why, else NULL. */
 const char *nc_hle_gpu_lost_why(void);
 
@@ -88,10 +93,13 @@ void nc_hle_after_sysop(NcKernel *k);
 /* Guest-write tracking (dirty.c), from any thread's SIGSEGV/SIGBUS: a write
  * to a page protected for tracking. Returns false if it isn't one. */
 bool nc_hle_dirty_fault(const siginfo_t *info, void *ucontext);
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
 /* A guest store the host made into [pa, pa + len) on a tracked page (vm.c's
  * large host pages): counted as the guest's own would be. */
 void nc_hle_guest_stored(uint32_t pa, uint32_t len);
+/* ... a page beside it, not stored to, counted written so that their host
+ * page opens (nc_vm_grp_stored): not one of hle_mem_inner's. */
+void nc_hle_beside_stored(uint32_t pa, uint32_t len);
 #endif
 /* A watched code page's first store (core.c): its translations go. */
 void nc_core_code_written(uint32_t pa);

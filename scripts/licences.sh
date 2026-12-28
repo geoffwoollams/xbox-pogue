@@ -15,7 +15,7 @@ program is xbox-pogue-$1-source.tar.xz in the same release: its own, xbased's, a
 the scripts that build it.
 
 The first text is xbased's own list of what in it came from elsewhere. Some of what it names isn't in xbox-pogue: the
-filter in vp/svf.h (xbox-pogue has one of its own), the shaders in shaders/, librashader, libslirp, gdox, libusb, and what
+filter in vp/svf.h (xbox-pogue has one of its own), the shaders in shaders/, librashader, libslirp, gdox, libusb, libsmb2, and what
 is only for Windows or Android.
 
 The small x86 routines that cheat files call (native/core/xcheat_toys.h) are XBMC4Xbox's, GPL 2.0 or later: Team XBMC, and
