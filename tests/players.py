@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -12,10 +13,13 @@ import sys
 import threading
 import time
 
+# With no processes but its own, so that it is the same whether Steam runs or not
+if os.getpid() != 1:
+    sys.exit(subprocess.run(["unshare", "-p", "-f", "--kill-child", "--mount-proc", sys.executable, "-I", *sys.argv]).returncode)
 program, game, work, library = sys.argv[1:]
 passed = failed = 0
 KEY, ABS, FF = 1, 3, 0x15
-SOUTH, EAST, SELECT = 0x130, 0x131, 0x13A
+SOUTH, EAST, SELECT, HOME = 0x130, 0x131, 0x13A, 0x13C
 A, B = "0x1", "0x2"  # as `held` has the console's
 
 
@@ -79,20 +83,27 @@ class Pad:
         caller.close()
 
     def button(self, code, down):
-        data = struct.pack("qqHHi", 0, 0, KEY, code, down) + struct.pack("qqHHi", 0, 0, 0, 0, 0)
+        now = divmod(time.time_ns() // 1000, 1000000)
+        data = struct.pack("qqHHi", *now, KEY, code, down) + struct.pack("qqHHi", *now, 0, 0, 0)
         for each in list(self.open):
             try: each.sendall(data)
             except BrokenPipeError: pass  # (its program is just ending)
 
 
 class Copy:
-    def __init__(self, name, *options):
+    def __init__(self, name, *options, **variables):
         self.name, folder = name, f"{work}/{name}"
         os.makedirs(folder)
         self.script, self.log, self.asked = f"{folder}/script", f"{folder}/data/log.txt", 0
         with open(self.script, "w") as file: file.write("pads 0\n")
         env = dict(os.environ, HOME=folder, XBOX_POGUE_DATA=f"{folder}/data", XBOX_POGUE_SCRIPT=self.script, SDL_AUDIO_DRIVER="dummy",
-                   XDG_CACHE_HOME=f"{work}/cache", XDG_CONFIG_HOME=folder, SDL_JOYSTICK_DISABLE_UDEV="1", LD_PRELOAD=library)
+                   XDG_CACHE_HOME=f"{work}/cache", XDG_CONFIG_HOME=folder, SDL_JOYSTICK_DISABLE_UDEV="1", LD_PRELOAD=library, PADS_SEES_ALL="1")
+        for name, value in variables.items():
+            if value: env[name] = value
+            else: del env[name]
+        # Steam ended without taking this away, and the number is another program's now
+        os.makedirs(f"{folder}/.steam")
+        with open(f"{folder}/.steam/steam.pid", "w") as file: file.write(f"{os.getpid()}\n")
         with open(f"{folder}/out", "w") as out:
             self.process = subprocess.Popen([program, "launch", game, "--windowed", *options], env=env, stdout=out, stderr=out)
 
@@ -153,7 +164,7 @@ listed = [c["id"] for c in json.loads(subprocess.run([program, "controllers"], e
 check(len(listed) == 3 and listed[1] == listed[0] + "#2" and listed[2][:32] != listed[0], f"controllers: {listed}")
 first, second = listed[0], listed[1]
 
-copies = [Copy("second", "--only-players", "--player", second + "=1")]
+copies = [Copy("second", "--only-players", "--player", second + "=1", POGUE_OVERLAY_HOME_WITH_STEAM="1")]
 until(lambda: "first picture" in copies[0].text())
 copies += [Copy("first", "--only-players", "--player", first + "=1"), Copy("keys", "--only-players", "--player", "keyboard=1"),
            Copy("fourth", "--only-players", "--player", listed[2] + "=1")]
@@ -192,6 +203,56 @@ for step, expected in ("opens", ["closed", "open", "closed", "closed"]), ("close
     if step == "opens": two.button(SELECT, 1); time.sleep(0.2)
     two.button(EAST, 1); time.sleep(0.2); two.button(EAST, 0); two.button(SELECT, 0); time.sleep(0.6)
     menus(f"the menu {step}", expected)
+
+# the Xbox or PS button does so too while Steam doesn't run, or for one that is told that it doesn't matter
+def heard_all(copies):
+    """What was pressed has come to them, also where a picture takes long. (SDL lets no press of that button be shorter than a quarter second)"""
+    for wait in 0.1, 0.4, 0:
+        for copy in copies: copy.ask()
+        time.sleep(wait)
+
+def home(pad, copies, lasts=0.1, other=None):
+    if other: pad.button(other, 1); time.sleep(0.1)
+    pad.button(HOME, 1); time.sleep(lasts); pad.button(HOME, 0)
+    heard_all(copies)
+    if other: pad.button(other, 0); heard_all(copies)
+
+class Steam:
+    """A program of that name"""
+    def __enter__(self):
+        if not os.path.lexists(f"{work}/steam"): os.symlink(sys.executable, f"{work}/steam")
+        self.process = subprocess.Popen([f"{work}/steam", "-I", "-c", "import time; print(flush=True); time.sleep(600)"], stdout=subprocess.PIPE)
+        self.process.stdout.readline()
+        with open(f"/proc/{self.process.pid}/comm") as file: check(file.read() == "steam\n", "a made-up Steam")
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.wait()
+
+none, firsts, seconds = ["closed"] * 4, ["open"] + ["closed"] * 3, ["closed", "open", "closed", "closed"]
+home(one, [a]); menus("the Xbox button opens", firsts)
+home(one, [a]); menus("the Xbox button closes", none)
+home(one, [a], 1.2); menus("the Xbox button held for long", none)
+home(one, [a], other=SOUTH); menus("the Xbox button with another", none)
+home(one, [a]); menus("the Xbox button after those", firsts)
+home(one, [a], 1.2); menus("the Xbox button held for long in the menu", firsts)
+with Steam():
+    home(one, [a]); menus("the Xbox button with Steam, in the menu", firsts)
+    for down in 1, 0: one.button(EAST, down); time.sleep(0.4)
+    heard_all([a])
+    home(one, [a]); menus("the Xbox button with Steam", none)
+    home(two, [b]); menus("the Xbox button where Steam doesn't matter", seconds)
+    home(two, [b]); menus("the Xbox button where Steam doesn't matter, again", none)
+home(one, [a]); menus("the Xbox button after Steam has ended", firsts)
+home(one, [a]); menus("the Xbox button after Steam has ended, again", none)
+# (a copy that hangs for a moment, as for a slow picture)
+for lasts, expected in (0.1, firsts), (1.2, firsts), (0.1, none), (1.2, none):
+    a.process.send_signal(signal.SIGSTOP)
+    one.button(HOME, 1); time.sleep(lasts); one.button(HOME, 0)
+    time.sleep(1)
+    a.process.send_signal(signal.SIGCONT)
+    heard_all([a])
+    menus(f"the Xbox button for {lasts} s while the copy hangs", expected)
+press(one, copies, "the first controller after the menu", ["first"])
 
 shaken = one.shaken, two.shaken, other.shaken
 a.do("shake 1")
@@ -284,7 +345,7 @@ other_window = X.XCreateSimpleWindow(display, root, 0, 0, 200, 200, 0, 0, 0)
 # without the option every controller is player 1's, and heard by the copy that was used last
 plain = [Copy("behind")]
 check(until(lambda: "first picture" in plain[0].text(), 60), "one without the option starts")
-plain.append(Copy("in-front"))
+plain.append(Copy("in-front", PADS_SEES_ALL=None))
 check(until(lambda: "first picture" in plain[1].text(), 60), "another starts")
 opened([one, two, other], "without the option", [2, 2, 2])
 press(one, plain, "without the option", ["in-front"])
@@ -299,6 +360,19 @@ one.button(SOUTH, 0); time.sleep(0.2)
 press(one, plain, "the first, in front again", ["behind"])
 front(None)
 press(two, plain, "the first is the one used last", ["behind"])
+# the button too is for the one used last, and does nothing in one that can't know whether Steam runs
+def plain_menus(what, expected):
+    found = [copy.ask()[1] for copy in plain]
+    check(found == expected, f"{what}: {found}, not {expected}")
+home(two, plain); plain_menus("the Xbox button, another program's window in front", ["open", "closed"])
+home(two, plain); plain_menus("the Xbox button, again", ["closed", "closed"])
+one.button(HOME, 1); time.sleep(0.2)
+front(plain[1])
+time.sleep(0.3); one.button(HOME, 0); heard_all(plain)
+plain_menus("the Xbox button held while another copy comes to the front", ["closed", "closed"])
+home(one, plain); plain_menus("the Xbox button in one that doesn't see all processes", ["closed", "closed"])
+front(plain[0])
+front(None)
 shaken = one.shaken
 plain[1].do("shake 1"); time.sleep(1)
 check(one.shaken == shaken, "the one that isn't heard shakes nothing")

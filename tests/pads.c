@@ -62,6 +62,20 @@ OPEN(open64)
 STAT(fstat, stat)
 STAT(fstat64, stat64)
 
+// To a program with PADS_SEES_ALL the processes of the test are all there are: the computer's own, a Steam's too, aren't seen
+#define STAT_PATH(name, type)                                           \
+    int name(const char *path, struct type *info)                       \
+    {                                                                   \
+        static int (*real)(const char *, struct type *);                \
+        int result;                                                     \
+        if (!real) *(void **)&real = dlsym(RTLD_NEXT, #name);           \
+        result = real(path, info);                                      \
+        if (!result && !strcmp(path, "/proc/self/ns/pid") && getenv("PADS_SEES_ALL")) info->st_ino = 0xEFFFFFFC; \
+        return result;                                                  \
+    }
+STAT_PATH(stat, stat)
+STAT_PATH(stat64, stat64)
+
 int close(int file)
 {
     static int (*real)(int);
