@@ -313,6 +313,7 @@ static bool leads_out(const char *link, int depth)
 /* What is in a folder is given to `look`, with its path from the top, until that is false. */
 typedef struct Walk {
     const char *top, *other;    /* `other`: the release to compare with */
+    const char *listed;         /* the files that came with this one, each between two line ends; or null */
     char found[PATH_MAX];
 } Walk;
 static bool walk(Walk *w, const char *inside, int depth, bool (*look)(Walk *, const char *, const struct stat *, int))
@@ -347,14 +348,32 @@ static bool is_plain(Walk *w, const char *inside, const struct stat *s, int dept
 }
 
 /* Of the folder that is there: from a release. Either the new one has it too, or it is of an older one: all that is in a release
- * has the time 0. The rest is the player's. */
+ * has the time 0, or is in its list. The rest is the player's, but for what Python makes of a script beside it. */
 static bool is_ours(Walk *w, const char *inside, const struct stat *s, int depth)
 {
     (void)depth;
     struct stat other;
     char path[PATH_MAX];
     if (S_ISDIR(s->st_mode) || s->st_mtime == 0) return true;
-    return put(path, sizeof path, "%s/%s", w->other, inside) && !lstat(path, &other) && !S_ISDIR(other.st_mode);
+    if (put(path, sizeof path, "%s/%s", w->other, inside) && !lstat(path, &other) && !S_ISDIR(other.st_mode)) return true;
+    const char *folder = strstr(inside, "__pycache__/");
+    if (folder && (folder == inside || folder[-1] == '/') && !strchr(folder + strlen("__pycache__/"), '/') && ends_with(inside, ".pyc")) return true;
+    return w->listed && put(path, sizeof path, "\n%s\n", inside) && strstr(w->listed, path);
+}
+
+/* A release's list, with a line end before it too; null if it has none. */
+static char *read_list(const char *top, const char *list)
+{
+    char path[PATH_MAX], *all = NULL;
+    struct stat s;
+    FILE *f = put(path, sizeof path, "%s/%s", top, list) ? fopen(path, "re") : NULL;
+    if (f && !fstat(fileno(f), &s) && S_ISREG(s.st_mode) && s.st_size < 16 << 20 && (all = malloc((size_t)s.st_size + 3))) {
+        size_t length = fread(all + 1, 1, (size_t)s.st_size, f);
+        all[0] = '\n';
+        memcpy(all + 1 + length, "\n", 2);
+    }
+    if (f) fclose(f);
+    return all;
 }
 
 /* ---- the program that is there */
@@ -386,15 +405,17 @@ static bool is_running(const Work *w, const char *program)
     return found;
 }
 
-/* The copies that Pogue unpacks: CONSOLE/runtime in its folder, with installed.json beside it, and runners/wine-pogue. */
-static bool is_pogues(const Work *w)
+/* Whose copy it is, if not the player's. Pogue unpacks CONSOLE/runtime in its folder, with installed.json beside it, and
+ * runners/wine-pogue; wine-pogue its dosbox-x, with its release in .release. */
+static const char *whose(const Work *w)
 {
     char path[PATH_MAX];
     const char *base = strrchr(w->folder, '/') + 1;
     bool in_pogues = strstr(w->folder, "/pogue/");
-    if (put(path, sizeof path, "%s/INSTALLED_TAG", w->folder) && !access(path, F_OK)) return true;
-    if (!strcmp(base, "runtime")) return in_pogues || (put(path, sizeof path, "%s/installed.json", w->parent) && !access(path, F_OK));
-    return in_pogues && ends_with(w->parent, "/runners");
+    if (put(path, sizeof path, "%s/INSTALLED_TAG", w->folder) && !access(path, F_OK)) return "Pogue";
+    if (put(path, sizeof path, "%s/.release", w->folder) && !access(path, F_OK)) return "wine-pogue";
+    if (!strcmp(base, "runtime")) return in_pogues || (put(path, sizeof path, "%s/installed.json", w->parent) && !access(path, F_OK)) ? "Pogue" : NULL;
+    return in_pogues && ends_with(w->parent, "/runners") ? "Pogue" : NULL;
 }
 
 static bool is_packaged(const char *folder)
@@ -514,9 +535,12 @@ static bool replace(const Work *w, const PogueUpdate *u, const char *program, co
 {
     char new[PATH_MAX], own[PATH_MAX], here[PATH_MAX];
     if (!get(w, u, program, tag, new)) return false;
-    Walk found = {.top = w->folder, .other = new};
-    if (!walk(&found, "", 0, is_ours))
-        return FAIL(w, "%s has something in it that didn't come with %s: %s. Nothing was changed: give %s a folder of its own first", w->folder, w->name, found.found, w->name);
+    char *listed = u->list ? read_list(w->folder, u->list) : NULL;
+    Walk found = {.top = w->folder, .other = new, .listed = listed};
+    bool ours = walk(&found, "", 0, is_ours);
+    free(listed);
+    if (!ours)
+        return FAIL(w, "%s has something in it that didn't come with %s: %s. Nothing was changed. Move it out of there, then update again", w->folder, w->name, found.found);
     put(own, sizeof own, "%s/%s", w->folder, program);
     if (is_running(w, own)) return FAIL(w, "%s is running: close it first", w->name);
     size_t length = strlen(w->folder);
@@ -549,7 +573,8 @@ int pogue_update(const PogueUpdate *u)
     if (top != strlen(own) && base) snprintf(w.parent, sizeof w.parent, "%.*s", base == w.folder ? 1 : (int)(base - w.folder), w.folder);
     if (is_packaged(own)) return say(&w, "this one came with the system's packages, which update it"), 1;
     if (!w.parent[0]) return say(&w, "%s isn't as it was in the release, where it is %s in a folder of its own", own, program), 1;
-    if (is_pogues(&w)) return say(&w, "this one belongs to Pogue, which updates it"), 1;
+    const char *owner = whose(&w);
+    if (owner) return say(&w, "this one belongs to %s, which updates it", owner), 1;
     if (!put(w.beside, sizeof w.beside, "%s/.%s.update", w.parent, base + 1)) return say(&w, "the path of %s is too long", own), 1;
     static const char *const tools[] = {"tar", "xz", "sha256sum"};
     if (!have("curl") && !have("wget")) return say(&w, "curl is missing: install it first"), 1;
