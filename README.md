@@ -6,8 +6,8 @@
 
 Runs games for the original Xbox (2001) for [Pogue](https://github.com/geoffwoollams/pogue). It is
 [xbased](https://github.com/crazyriddler/xbased) without its interface: no dashboard, library or settings screens, and no
-connections to the internet. The game opens in a window of its own, with its own name, and the program ends when the game
-does.
+connections to the internet, except by `xbox-pogue update`. The game opens in a window of its own, with its own name, and the
+program ends when the game does.
 
 It has the same title bar and in-game menu as Pogue's other runners. View+B on a controller, Shift+Esc or the title bar's
 menu button opens the menu: pause, save and load states, volume, screenshot and quit. In full screen the title bar slides
@@ -24,6 +24,9 @@ xbox-pogue launch "My Game.iso"
 
 It takes a disc image (`.iso`, `.xiso`, `.cci`, `.chd`) or a folder with a `default.xbe` in it. Games are never written to.
 F11 or Alt+Enter goes in and out of full screen.
+
+`xbox-pogue update` gets the newest release and puts it in place of this one; saves, states and settings stay. Pogue updates
+the copy it has by itself.
 
 The [wiki](https://github.com/geoffwoollams/xbox-pogue/wiki) has the rest:
 
@@ -43,7 +46,7 @@ each, and choose System Link in its menu. A firewall has to let UDP ports 3075 t
 - A game starts from Pogue or with one command, without a dashboard or library, and has the same title bar and menu as Pogue's other games.
 - System Link finds other computers on every network this one is on, VPNs such as Tailscale among them. Several copies can play on one
   computer, and each player has a name.
-- No connections to the internet.
+- No connections to the internet, except by `xbox-pogue update`.
 - Repaired, among others: some pictures that turned white, looping sounds that played slightly off pitch, games left waiting for ever on a
   part of themselves that had ended, and a crash on desktops without a clipboard.
 - With System Link on, the network chip sleeps until there is something to do, instead of waking the processor 50 times a second.

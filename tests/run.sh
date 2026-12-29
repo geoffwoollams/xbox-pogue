@@ -46,6 +46,10 @@ is "patches for another game" "$(patches "$work" "$work/discs/quits.iso" d)" "[]
 is "patches with places that wrap around" "$(patches "$work" "$work/discs/wraps.iso" '[p["name"] for p in d]')" "['Check']"
 is "patches for a wrong file" "$(patches "$work" "$work/discs/odd/text.txt" 'd["error"]["code"]')" not-a-game
 "$program" controllers > "$work/controllers.json"; is controllers "$(json "$work/controllers.json" 'type(d).__name__')" list
+"$program" update now 2> /dev/null; is "update takes nothing else" $? 2
+mkdir -p "$work/pogue/xbox/runtime"; cp "$program" "$work/pogue/xbox/runtime/xbox-pogue"
+is "Pogue's own copy" "$("$work/pogue/xbox/runtime/xbox-pogue" update 2>&1; echo $?)" "xbox-pogue: this one belongs to Pogue, which updates it
+1"
 "$program" nonsense 2> /dev/null; is "a command that isn't one" $? 2
 "$program" launch 2> /dev/null; is "launch without a game" $? 2
 

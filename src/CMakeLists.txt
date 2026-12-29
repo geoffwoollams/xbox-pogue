@@ -138,7 +138,7 @@ target_compile_definitions(xbox-pogue PRIVATE XBOX_POGUE_VERSION="${XBOX_POGUE_V
 target_compile_options(xbox-pogue PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-unused-function
   -Wno-missing-field-initializers)
 target_include_directories(xbox-pogue PRIVATE ${DEPS}/xxhash)
-target_link_libraries(xbox-pogue PRIVATE xbased pogue-overlay-sdl3 SDL3::SDL3)
+target_link_libraries(xbox-pogue PRIVATE xbased pogue-overlay-sdl3 pogue-update SDL3::SDL3)
 # libgcc isn't linked in: with a copy of it inside, a thread that ends is unwound by two copies at once
 target_link_options(xbox-pogue PRIVATE -pie -static-libstdc++ -Wl,--gc-sections -Wl,-z,relro,-z,now
   -Wl,-Map=${CMAKE_BINARY_DIR}/xbox-pogue.map)
