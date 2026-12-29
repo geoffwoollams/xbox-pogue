@@ -1,5 +1,6 @@
 """Several copies side by side, one player each (--only-players): players.py PROGRAM GAME FOLDER PADS-LIBRARY
 To be run by hidden-desktop.sh x11, where the newest window is in front. The controllers are made up (pads.c) and nothing else sees them."""
+import ctypes
 import json
 import os
 import re
@@ -70,14 +71,18 @@ class Pad:
             threading.Thread(target=self.hear, args=(caller,), daemon=True).start()
 
     def hear(self, caller):
-        while data := caller.recv(24):
-            if len(data) == 24 and struct.unpack("qqHHi", data)[2] == FF: self.shaken += 1
+        try:
+            while data := caller.recv(24):
+                if len(data) == 24 and struct.unpack("qqHHi", data)[2] == FF: self.shaken += 1
+        except ConnectionResetError: pass  # (its program ended with something unread)
         self.open.remove(caller)
         caller.close()
 
     def button(self, code, down):
         data = struct.pack("qqHHi", 0, 0, KEY, code, down) + struct.pack("qqHHi", 0, 0, 0, 0, 0)
-        for each in list(self.open): each.sendall(data)
+        for each in list(self.open):
+            try: each.sendall(data)
+            except BrokenPipeError: pass  # (its program is just ending)
 
 
 class Copy:
@@ -235,7 +240,48 @@ opened([third, one, two], "a third of the model", [0, 1, 1])
 for copy in copies: copy.do("quit")
 for copy in copies: check(copy.process.wait(30) == 0, f"{copy.name} ends well")
 
-# without the option every controller is player 1's, and heard by the copy that is in front
+X = ctypes.CDLL("libX11.so.6")
+X.XOpenDisplay.restype = X.XDefaultRootWindow.restype = X.XCreateSimpleWindow.restype = X.XInternAtom.restype = ctypes.c_ulong
+ULONG, INT = ctypes.c_ulong, ctypes.c_int
+X.XDefaultRootWindow.argtypes = [ULONG]
+X.XCreateSimpleWindow.argtypes = [ULONG, ULONG, INT, INT, INT, INT, INT, ULONG, ULONG]
+X.XInternAtom.argtypes = [ULONG, ctypes.c_char_p, INT]
+X.XMapRaised.argtypes = [ULONG, ULONG]
+X.XSetInputFocus.argtypes = [ULONG, ULONG, INT, ULONG]
+X.XSync.argtypes = [ULONG, INT]
+X.XFree.argtypes = [ULONG]
+X.XQueryTree.argtypes = [ULONG, ULONG] + [ctypes.POINTER(ULONG)] * 3 + [ctypes.POINTER(ctypes.c_uint)]
+X.XGetWindowProperty.argtypes = [ULONG, ULONG, ULONG, ctypes.c_long, ctypes.c_long, INT, ULONG] + [ctypes.POINTER(ULONG), ctypes.POINTER(INT)] + [ctypes.POINTER(ULONG)] * 3
+display = X.XOpenDisplay(None)
+root = X.XDefaultRootWindow(display)
+
+
+def pid_of(window):
+    kind, count, left, data, form = ULONG(), ULONG(), ULONG(), ULONG(), INT()
+    X.XGetWindowProperty(display, window, X.XInternAtom(display, b"_NET_WM_PID", 0), 0, 1, 0, 0, kind, form, count, left, data)
+    if not data.value: return None
+    pid = ctypes.cast(data.value, ctypes.POINTER(ULONG))[0] if count.value else None
+    X.XFree(data)
+    return pid
+
+
+def front(copy):
+    """This copy's window, or that of another program"""
+    if copy:
+        above, over, all, count = ULONG(), ULONG(), ULONG(), ctypes.c_uint()
+        X.XQueryTree(display, root, above, over, all, count)
+        window = next(w for w in ctypes.cast(all.value, ctypes.POINTER(ULONG))[:count.value] if pid_of(w) == copy.process.pid)
+    else: window = other_window
+    X.XMapRaised(display, window)
+    X.XSync(display, 0)
+    time.sleep(0.2)
+    X.XSetInputFocus(display, window, 1, 0)
+    X.XSync(display, 0)
+    time.sleep(0.5)
+
+
+other_window = X.XCreateSimpleWindow(display, root, 0, 0, 200, 200, 0, 0, 0)
+# without the option every controller is player 1's, and heard by the copy that was used last
 plain = [Copy("behind")]
 check(until(lambda: "first picture" in plain[0].text(), 60), "one without the option starts")
 plain.append(Copy("in-front"))
@@ -243,6 +289,34 @@ check(until(lambda: "first picture" in plain[1].text(), 60), "another starts")
 opened([one, two, other], "without the option", [2, 2, 2])
 press(one, plain, "without the option", ["in-front"])
 press(other, plain, "without the option, the other model", ["in-front"])
+front(None)
+press(one, plain, "another program's window in front", ["in-front"])
+one.button(SOUTH, 1); time.sleep(0.3)
+heard(plain, "held", {"in-front": A})
+front(plain[0])
+heard(plain, "held while another copy comes to the front", {})
+one.button(SOUTH, 0); time.sleep(0.2)
+press(one, plain, "the first, in front again", ["behind"])
+front(None)
+press(two, plain, "the first is the one used last", ["behind"])
+shaken = one.shaken
+plain[1].do("shake 1"); time.sleep(1)
+check(one.shaken == shaken, "the one that isn't heard shakes nothing")
+# a copy that is given one takes it from them, and only that
+taker = Copy("taker", "--only-players", "--player", first + "=1")
+check(until(lambda: "first picture" in taker.text(), 60), "one with the option starts beside them")
+front(plain[1])
+press(third, [*plain, taker], "given to one copy", ["taker"])  # (the first of its kind now)
+press(one, [*plain, taker], "another of its kind", ["in-front"])
+press(other, [*plain, taker], "not given to any", ["in-front"])
+third.unplug(); time.sleep(0.5)
+press(one, [*plain, taker], "while the given one is away", ["in-front"])
+third.plug(26, "1-1"); time.sleep(1.5)
+press(third, [*plain, taker], "given, and plugged in again", ["taker"])
+taker.do("quit")
+check(taker.process.wait(30) == 0, "the taker ends well")
+time.sleep(0.5)  # (what is held while it changes hands isn't heard)
+press(third, plain, "free again", ["in-front"])
 for copy in plain: copy.do("quit")
 for copy in plain: check(copy.process.wait(30) == 0, f"{copy.name} ends well")
 print(passed, failed, flush=True)
