@@ -430,7 +430,7 @@ log ends-lostcrash "the graphics driver crashed"; log ends-lostcrashfreeze "with
 # the window's surface is lost and made again, and the window still ends in order (on Wayland, gamescope's layer is there)
 play ends-surface "$game" 0 <<< "100 lose surface
 200 window @1.png
-210 quit"
+260 quit"
 read -r red _ _ <<< "$(colour "$work/ends-surface/1.png")"; [ "${red:-0}" -gt 240 ] && ok || bad "no picture after the window's surface was lost"
 # what it left: a state saved the moment before, the shaders and the console's settings
 play ends-state "$game" 0 <<< "1 slow 20000
