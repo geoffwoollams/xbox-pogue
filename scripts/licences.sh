@@ -11,7 +11,7 @@ echo "What is in xbox-pogue besides its own code, and the licences it comes unde
 
 xbox-pogue is under the GPL 3.0 or later (LICENSE), as xbased is, which it is made from. Its own
 work has an attribution that must be kept (NOTICE). The complete source of this
-program is xbox-pogue-$1-source.tar.xz in the same release: its own, xbased's, and that of all the libraries below, with
+program is xbox-pogue-source.tar.xz in the same release: its own, xbased's, and that of all the libraries below, with
 the scripts that build it.
 
 The first text is xbased's own list of what in it came from elsewhere. Some of what it names isn't in xbox-pogue: the

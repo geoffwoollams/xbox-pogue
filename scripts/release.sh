@@ -29,7 +29,7 @@ fi
 # The source as it was built, all of it: the repository has everything but the container's packages
 git archive --prefix="xbox-pogue-$tag/" "$tag" | tar -C "$work/source" -xf -
 echo "$tag" > "$work/source/xbox-pogue-$tag/VERSION"
-pack "$work/source" "$out/xbox-pogue-$tag-source.tar.xz"
+pack "$work/source" "$out/xbox-pogue-source.tar.xz"
 {
     sed -n '1,/^# ---- entries/p' downloads_xbox.txt
     echo
