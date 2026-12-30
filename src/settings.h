@@ -11,9 +11,8 @@ const std::string& Get(const std::string& name);
 bool On(const std::string& name);
 int PrintSettings();
 
-// Times the console's resolution. `memory` is the graphics card's own, in MiB, 0 for a processor's graphics;
-// `height` of the display, in pixels
-int ResolutionScale(int memory, int height);
+// Times the console's resolution. `memory` is the graphics card's own, in MiB, 0 for a processor's graphics
+int ResolutionScale(int memory);
 // The console's number for the player's language
 int Language();
 // What xbased is told, as its own NAME=VALUE

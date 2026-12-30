@@ -24,7 +24,7 @@ const std::vector<const char*> SWITCH = {"on", "off"};
 
 const Setting SETTINGS[] = {
   {"resolution", "auto", {"auto", "1", "2", "3", "4", "5", "6", "7", "8"}, 0, 0,
-   "Times the console's resolution games are drawn at; auto goes by the graphics card and the display"},
+   "Times the console's resolution games are drawn at; auto goes by the graphics card"},
   {"widescreen", "off", SWITCH, 0, 0, "The console says the television is 16:9: games that know it fill the picture, others stay 4:3"},
   {"language", "auto", {"auto", "en", "ja", "de", "fr", "es", "it", "ko", "zh", "pt"}, 0, 0,
    "The console's language; auto: the desktop's. Games without it are in English"},
@@ -120,13 +120,12 @@ int PrintSettings()
   return 0;
 }
 
-int ResolutionScale(int memory, int height)
+int ResolutionScale(int memory)
 {
   const std::string& chosen = Get("resolution");
   if (chosen != "auto") return std::atoi(chosen.c_str());
-  if (memory < 3500) return 1;
-  // The console's picture has 480 lines. More than the display has can't be seen, only paid for
-  return std::clamp((height + 479) / 480, 2, 4);
+  // A card with 6 GB says a little less
+  return memory < 5600 ? 1 : 2;
 }
 
 int Language()

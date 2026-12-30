@@ -1142,10 +1142,7 @@ int Play(const Launch& launch)
     Fail("no-graphics", "the graphics card or the sound could not be used");
     End(1);
   }
-  const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(r.window));
-  int lines = mode ? int(float(mode->h) * mode->pixel_density) : 1080;
-  if (Parent()) SDL_GetWindowSizeInPixels(r.window, nullptr, &lines);
-  const int scale = ResolutionScale(run_graphics_memory(), lines);
+  const int scale = ResolutionScale(run_graphics_memory());
   Log("graphics: %s, %d MiB of its own, %d times the resolution", run_graphics_name(), run_graphics_memory(), scale);
   r.patch_folder = PatchFolder().string() + "/", r.shipped = ShippedFolder().string() + "/";
   for (const std::string& patch : r.patches.patches) Log("patch: %s", patch.c_str());
