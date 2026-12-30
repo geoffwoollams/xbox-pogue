@@ -25,6 +25,10 @@ struct Problem
 
 // The game at `path`, or all in a folder. None: `problem` says why
 std::vector<Game> FindGames(const std::string& path, Problem* problem);
+// The game at `path`, whose disc or default.xbe is `file`
+std::optional<Game> ReadGame(const fs::path& path, const std::string& file, Problem* problem);
+// The console's text, to its end or `most` letters
+std::string Utf8(const uint8_t* text, size_t most);
 int PrintGames(const std::string& path, const std::string& icons);
 
 } // namespace pogue

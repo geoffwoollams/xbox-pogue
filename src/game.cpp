@@ -1,5 +1,6 @@
 #include "game.h"
 
+#include "content.h"
 #include "discs.h"
 #include "input.h"
 #include "nickname.h"
@@ -1154,6 +1155,8 @@ int Play(const Launch& launch)
   nickname.title = r.game.title_id, nickname.log = [](const char* line) { Log("%s", line); };
   nickname_start(&nickname);
   r.options = CoreOptions(scale, run_disc_can_be_fast(r.game.title_id));
+  run_set_hard_disk(hard_disk.c_str());
+  UseContent(launch.content, r.game, r.hard_disk);
   run_show_fps(On("show_fps"));
   run_set_volume(StoredVolume());
 

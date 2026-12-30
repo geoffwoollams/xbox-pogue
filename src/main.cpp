@@ -1,5 +1,6 @@
 // xbox-pogue: xbased's original Xbox in a window of its own, for Pogue to run games with.
 #include "common.h"
+#include "content.h"
 #include "discs.h"
 #include "game.h"
 #include "input.h"
@@ -21,6 +22,8 @@ static constexpr char USAGE[] =
   "\n"
   "  xbox-pogue info PATH [--icons FOLDER]   the games at PATH, as JSON\n"
   "  xbox-pogue patches PATH                 the patches and cheats for the game at PATH, as JSON\n"
+  "  xbox-pogue content list PATH [--game GAME]   the downloadable content and updates at PATH, as JSON,\n"
+  "                                          and whether they fit the game at GAME\n"
   "  xbox-pogue settings                     what --set takes, as JSON\n"
   "  xbox-pogue controllers                  the controllers plugged in, as JSON\n"
   "  xbox-pogue launch PATH [OPTION...]      runs a game until it is closed\n"
@@ -28,6 +31,7 @@ static constexpr char USAGE[] =
   "      --player DEVICE=N    gives a controller's id, or keyboard, to player N; the rest are player 1's\n"
   "      --only-players       the rest are nobody's: this copy ignores them, the keyboard and mouse included\n"
   "      --patch NAME         turns a patch or cheat on; once for each\n"
+  "      --content PATH       downloadable content or an update, used where it is; once for each\n"
   "      --state N            goes on from the saved state N\n"
   "      --windowed           starts in a window rather than full screen\n"
   "      --set NAME=VALUE     a setting\n"
@@ -44,6 +48,11 @@ static int Main(int argc, char** argv)
 {
   if (argc < 2) return Usage();
   const std::string command = argv[1];
+  if (command == "content")
+  {
+    const int status = Content(std::vector<std::string>(argv + 2, argv + argc));
+    return status < 0 ? Usage() : status;
+  }
   Launch launch;
   std::vector<std::string> rest;
   std::string icons;
@@ -75,6 +84,7 @@ static int Main(int argc, char** argv)
       if (!AddPlayer(value)) return Fail("bad-player", "--player takes DEVICE=N, with N from 1 to 4, not " + value);
     }
     else if (arg == "--patch") launch.patches.push_back(value);
+    else if (arg == "--content") launch.content.push_back(value);
     else if (arg == "--state")
     {
       if (value.size() > 2 || value.find_first_not_of("0123456789") != value.npos || (launch.state = std::atoi(value.c_str())) < 1 ||

@@ -29,6 +29,12 @@ bool run_open_graphics(const char *cache_folder, char *why, size_t size);
 const char *run_graphics_name(void);
 int run_graphics_memory(void);
 
+/* The console's hard disk, a folder. */
+void run_set_hard_disk(const char *path);
+/* After it, before the first run: a folder of the first partition ("\\TDATA\\4d530064\\$u") is this one, which is only
+ * read. False: there are too many, or a path is too long. */
+bool run_add_content(const char *folder, const char *path);
+
 /* Whether this game is fine with a disc as fast as the computer's, and better for it. */
 bool run_disc_can_be_fast(uint32_t title_id);
 

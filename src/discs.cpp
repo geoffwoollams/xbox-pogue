@@ -1,5 +1,6 @@
 #include "discs.h"
 
+#include "content.h"
 #include "icon.h"
 #include "run.h"
 
@@ -90,6 +91,8 @@ private:
   bool good_ = false, image_ = true;
 };
 
+} // namespace
+
 std::string Utf8(const uint8_t* text, size_t most)
 {
   std::string out;
@@ -112,6 +115,8 @@ std::string Utf8(const uint8_t* text, size_t most)
   const size_t start = out.find_first_not_of(' ');
   return start == out.npos ? "" : out.substr(start, out.find_last_not_of(' ') + 1 - start);
 }
+
+namespace {
 
 // The program's certificate and picture. The places in it are addresses in memory, its headers' from its base on
 bool ReadProgram(const Disc& disc, const NcDiscFile& file, Game* game)
@@ -156,6 +161,8 @@ fs::path FileIn(const fs::path& folder, const char* name)
   return {};
 }
 
+} // namespace
+
 std::optional<Game> ReadGame(const fs::path& path, const std::string& file, Problem* problem)
 {
   const std::string shown = path.string();
@@ -185,6 +192,8 @@ std::optional<Game> ReadGame(const fs::path& path, const std::string& file, Prob
   return game;
 }
 
+namespace {
+
 bool LooksLikeImage(const fs::path& path)
 {
   const std::string name = Lower(path.filename().string());
@@ -196,6 +205,7 @@ bool LooksLikeImage(const fs::path& path)
 
 void Search(const fs::path& folder, int depth, std::vector<Game>* games, Problem* problem)
 {
+  if (IsContent(folder)) return;
   if (const fs::path program = FileIn(folder, "default.xbe"); !program.empty())
   {
     if (auto game = ReadGame(folder, program.string(), problem)) games->push_back(std::move(*game));

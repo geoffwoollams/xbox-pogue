@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <unistd.h>
 
 /* (dev/apu/out.c, which has no header for them) */
@@ -102,6 +103,16 @@ int run_graphics_memory(void)
         }
     }
     return (int)(most >> 20);
+}
+
+void run_set_hard_disk(const char *path)
+{
+    nc_io_set_hdd_root(path);
+}
+
+bool run_add_content(const char *folder, const char *path)
+{
+    return nc_io_content_add(folder, path);
 }
 
 bool run_disc_can_be_fast(uint32_t title_id)
@@ -357,6 +368,13 @@ const char *run_save_state(const char *path)
 
 const char *run_state_unfit(const char *path)
 {
+    /* a state goes on with the program it was made with, which can be an update's */
+    static NcStateInfo info;
+    char host[512];
+    if (nc_state_read_info(path, &info) && !strncasecmp(info.xbe_path, "\\Device\\Harddisk0\\", 18) &&
+        !nc_io_host_file(info.xbe_path, host, sizeof(host))) {
+        return "the update it was made with isn't there";
+    }
     return nc_state_compat(path);
 }
 

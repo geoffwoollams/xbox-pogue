@@ -13,6 +13,7 @@ struct Launch
   int state = 0; // from 1; 0: from the game's start
   bool windowed = false;
   std::vector<std::string> patches; // by name
+  std::vector<std::string> content; // paths of downloadable content and updates
 };
 
 int Play(const Launch& launch);

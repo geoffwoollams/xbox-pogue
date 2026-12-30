@@ -8,6 +8,7 @@ export LAN_TEST_TAILSCALE=/nonexistent # not this computer's
 python3 tests/images.py "$work/discs"
 command -v chdman > /dev/null && chdman createdvd -i "$work/discs/Test Game.iso" -o "$work/discs/packed.chd" > /dev/null 2>&1
 before=$(cd "$work/discs" && find . | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum)
+extras=$(cd "$work/extras" && find . -type f | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum)
 passed=0 failed=0
 ok() { passed=$((passed + 1)); }
 bad() { failed=$((failed + 1)); echo "FAILED: $1"; }
@@ -36,6 +37,30 @@ for each in 360.iso:xbox-360 360:xbox-360 360/default.xex:xbox-360 video.iso:not
     text.txt:not-a-game ../none:no-game nothing-here:no-file; do
     info "odd/${each%:*}" 'd["error"]["code"]' "${each#*:}"
 done
+# downloadable content and updates, which are no games
+content() { # PATH EXPRESSION EXPECTED [OPTION...]
+    "$program" content list "$work/extras/$1" "${@:4}" > "$work/content.json" 2> /dev/null
+    is "content $1: $2" "$(json "$work/content.json" "$2")" "$3"
+}
+reads=$work/discs/reads.iso
+content TDATA '[(x["kind"], x["title_id"], x["name"], x["game"], x["file"], x["whole"], x["fits"]) for x in d]' \
+    "[('dlc', '54530010', 'Neue Straßen', '', '5453001000000001', True, 'unknown'), ('update', '54530010', '', 'Reads', '\$u', True, 'unknown')]"
+content TDATA '[x["fits"] for x in d]' "['yes', 'yes']" --game "$reads"
+content 'TDATA/54530010/$u' '[(x["kind"], x["path"][-3:]) for x in d]' "[('update', '/\$u')]"
+content 'TDATA/54530010/$u/default.xbe' '[x["kind"] for x in d]' "['update']"
+content older '[(x["fits"], x["why"]) for x in d]' "[('no', 'not-newer')]" --game "$reads"
+content editions '[(x["fits"], x["why"], x["exact"]) for x in d]' "[('no', 'another-edition', False), ('yes', '', False)]" --game "$reads"
+content 'TDATA/54530010/$u' '[(x["fits"], x["exact"]) for x in d]' "[('yes', True)]" --game "$reads"
+content "By another name" '[(x["file"], x["name"], x["fits"], x["why"]) for x in d]' "[('5453000100000007', 'Elsewhere', 'no', 'another-game')]" --game "$reads"
+content Update '[(x["kind"], x["name"], x["game"], x["title_id"]) for x in d]' "[('update', 'Update 2', 'Test Game', '54530001')]"
+content damaged '[x["whole"] for x in d]' "[False, False]"
+content saved d "[]"; content nothing-here d "[]"
+content Reads '[x["file"] for x in d]' "['5453001000000005']"
+content TDATA 'd["error"]["code"]' not-a-game --game "$work/discs/odd/text.txt"
+"$program" content list 2> /dev/null; is "content without a path" $? 2
+info ../extras '[x["path"].split("/")[-1] for x in d]' "['Reads']"
+info '../extras/TDATA' 'd["error"]["code"]' no-game
+info '../extras/TDATA/54530010/$u/default.xbe' 'd["error"]["code"]' no-game
 "$program" settings > "$work/settings.json"; is settings "$(json "$work/settings.json" 'all("default" in x for x in d)')" True
 is "the option it says it has" "$(json "$work/settings.json" '[x["name"] for x in d if x.get("option")]')" "['--only-players']"
 patches() { XBOX_POGUE_DATA=$1 "$program" patches "$2" > "$work/patches.json" 2> /dev/null; json "$work/patches.json" "$3"; }
@@ -225,6 +250,38 @@ grep -q system-link "$work/patch-off/data/log.txt" && bad "a game without a repa
 [ -f "$(dirname "$program")/mods/4D530004/system-link/mod.txt" ] && ok || bad "no repair beside the program"
 mkdir -p "$work/patch-gone/data"; cp -r "$work/patch-mod/data/states" "$work/patch-gone/data/"; blue patch-gone "" --state
 part 3; } > "$work/3.log" 2>&1 &
+
+# content and updates, used from where they are
+{ passed=0 failed=0
+picture() { read -r red green blue <<< "$(colour "$work/$1.png")"; echo "$((${red:-0} > 240)) $((${green:-0} > 240)) $((${blue:-0} > 240))"; }
+told() { python3 -I tests/told.py "$work/$1/data/hdd/Partition1/told.bin" "$2" 2>&1 | tail -1; }
+e=$work/extras/TDATA/54530010
+play plain "$reads" 0 <<< "150 shot @1.png
+200 quit"
+is "without its content" "$(picture plain/1) $(told plain names)" "1 0 0 nothing"
+play content "$reads" 0 --content "$e/\$c" --content "$work/nothing-here" --content "$work/extras/By another name" --content "$work/extras/older" <<< "150 save 1
+200 shot @1.png
+300 load 1
+400 shot @2.png
+500 quit"
+is "with its content" "$(picture content/1), $(picture content/2)" "0 1 0, 0 1 0"
+is "its description, refused twice, its folder" "$(told content all)" "signed c0000022 c0000022 5453001000000001"
+is "nothing of it on the hard disk" "$(find "$work/content/data/hdd" -name '$c' -o -name '5453001000000001' | wc -l)" 0
+log content "nothing at"; log content "another game"; log content "the game is newer"
+play update "$reads" 0 --content "$work/extras/editions" --content "$e/\$u" --content "$e/\$c" <<< "150 save 1
+200 shot @1.png
+300 load 1
+400 shot @2.png
+500 quit"
+is "with its update" "$(picture update/1), $(picture update/2)" "0 0 1, 0 0 1"
+log update "it was made for another edition: .*japan"; log update "it is there already: .*part"
+# a state of the update's, and one of a game that had its content open, without them
+play update "$reads" 1 --state 1 <<< "200 quit"; code update bad-state
+play content "$reads" 1 --state 1 <<< "200 quit"; code content bad-state
+play content "$reads" 0 --state 1 --content "$work/extras/TDATA" <<< "150 shot @3.png
+200 quit"
+is "a state of before its update" "$(picture content/3)" "0 1 0"
+part 12; } > "$work/12.log" 2>&1 &
 
 { passed=0 failed=0
 play xbox360 "$work/discs/odd/360.iso" 1 <<< "1 quit"; code xbox360 xbox-360
@@ -484,7 +541,8 @@ wait
 
 after=$(cd "$work/discs" && find . | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum)
 is "nothing written beside the discs" "$after" "$before"
-for n in 1 2 3 4 5 6 7 8 9 10 11; do
+is "nor beside the content" "$(cd "$work/extras" && find . -type f | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum)" "$extras"
+for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
     cat "$work/$n.log"
     read -r p f < "$work/$n.count" || f=1
     passed=$((passed + p)) failed=$((failed + f))

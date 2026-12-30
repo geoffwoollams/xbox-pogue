@@ -25,6 +25,10 @@ xbox-pogue launch "My Game.iso"
 It takes a disc image (`.iso`, `.xiso`, `.cci`, `.chd`) or a folder with a `default.xbe` in it. Games are never written to.
 F11 or Alt+Enter goes in and out of full screen.
 
+Downloadable content and updates, as the folders a console's hard disk has (`$c` and `$u`), are used from where they are, and never
+changed: `--content FOLDER` when a game is started, or a folder with several. `xbox-pogue content list FOLDER` says what is there, and
+with `--game GAME` whether it fits that game. In Pogue, drop them on the window.
+
 `xbox-pogue update` gets the newest release and puts it in place of this one; saves, states and settings stay. Pogue updates
 the copy it has by itself.
 

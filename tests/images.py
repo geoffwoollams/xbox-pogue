@@ -2,7 +2,7 @@
 """Makes small Xbox discs for tests/run.sh, so that no game is needed: images.py FOLDER
 
 Their programs are our own: one that fills the screen with a colour that changes, one that goes back to the dashboard,
-one that crashes, one that talks to others on the network, one that saves a file again and again, and one that does what a console answers in its own way and quits only if the answers are right."""
+one that crashes, one that talks to others on the network, one that saves a file again and again, one that reads its downloadable content, and one that does what a console answers in its own way and quits only if the answers are right."""
 import os
 import struct
 import sys
@@ -17,8 +17,8 @@ SECTOR = 2048
 def code(kind):
     """Machine code at TEXT. The kernel's functions are called through the table at its start"""
     # MmAllocateContiguousMemoryEx, AvSetDisplayMode, KeDelayExecutionThread, HalReturnToFirmware, NtCreateMutant, NtReleaseMutant,
-    # ExQueryNonVolatileSetting, NtCreateFile, NtWriteFile
-    functions = [166, 3, 99, 49, 192, 221, 24, 190, 236]
+    # ExQueryNonVolatileSetting, NtCreateFile, NtWriteFile, NtReadFile, NtDeleteFile, NtQueryDirectoryFile, XboxHDKey
+    functions = [166, 3, 99, 49, 192, 221, 24, 190, 236, 219, 195, 207, 323]
     data = b"".join(struct.pack("<I", 0x80000000 | n) for n in functions) + bytes(4)
     wait = TEXT + len(data)
     data += struct.pack("<q", -166667)  # a sixtieth of a second
@@ -48,6 +48,13 @@ def code(kind):
         body += push(0x60) + push(5) + push(0) + push(0x80) + push(0) + push(at + 4) + push(at + 32) + push(0x40100000) + push(at) + call(7)
         loop = loop[:-len(delay)] + push(at + 12) + push(640 * 480 * 4) + b"\x57" + push(at + 4) + push(0) * 3 + b"\xff\x35" + word(at) + call(8)
         body += loop + b"\xe9" + struct.pack("<i", -len(loop) - 5)
+    elif kind == "reads":
+        body = show + reads(start + len(show), push, call)
+        loop = loop.replace(b"\x0d\x00\x00\xff\x00", b"\x0b\x05" + struct.pack("<I", start + len(show) + 5))  # or eax, [the colour]
+        body += loop + b"\xe9" + struct.pack("<i", -len(loop) - 5)
+    elif kind == "blue":
+        loop = loop.replace(b"\x0d\x00\x00\xff\x00", b"\x0d\xff\x00\x00\x00")
+        body = show + loop + b"\xe9" + struct.pack("<i", -len(loop) - 5)
     elif kind == "links":
         listen, talk = links(push, call)
         loop = loop.replace(b"\x0d\x00\x00\xff\x00", b"\x0b\x05" + struct.pack("<I", LINK + 0x40))  # or eax, [the colour]
@@ -116,6 +123,47 @@ def asks(at, push, call):
         data += push(owned) + push(0) + push(code) + call(4)
         data += push(0) + b"\xff\x35" + word(code) + call(5) + b"\x3d" + word(answer) + wrong
     return data
+
+
+CONTENT = b"\\Device\\Harddisk0\\partition1\\TDATA\\54530010\\$c"
+
+
+def reads(at, push, call):
+    """Code to run at `at`: it reads its content's description and data, tries to write over it and to delete it, looks what is there, and
+    writes what came of it in told.bin: a status for each (reading, writing, deleting, looking), the console's key, the first name
+    in the folder, and the description. The data's first four bytes are kept at `at` + 5, for the screen; red until then"""
+    def word(value): return struct.pack("<I", value)
+    names = [CONTENT + b"\\5453001000000001\\ContentMeta.xbx", CONTENT + b"\\5453001000000001\\data.bin", CONTENT, CONTENT.split(b"TDATA")[0] + b"told.bin"]
+    # the colour, a handle, a status of two words, then what is written: four statuses, the key, an entry of a folder, the description
+    places = at + 5
+    handle, status, told = places + 4, places + 8, places + 16
+    key, entry, about = told + 16, told + 32, told + 32 + 0x60
+    size = about + 0x100 - told
+    words, objects = word(0xFF0000) + bytes(12 + size), []
+    for name in names:
+        objects.append(places + len(words))
+        text = objects[-1] + 20
+        words += struct.pack("<III", 0, text - 8, 0x40) + struct.pack("<HHI", len(name), len(name) + 1, text) + name + b"\0"
+
+    def keep(place): return b"\xa3" + word(place)                                    # mov [place], eax
+    def opened(which, access, how, options): return push(options) + push(how) + push(7) + push(0x80) + push(0) + push(status) + push(objects[which]) + push(access) + push(handle) + call(7)
+    def move(number, to, length): return push(0) + push(length) + push(to) + push(status) + push(0) * 3 + b"\xff\x35" + word(handle) + call(number)
+    code = opened(0, 0x80100000, 1, 0x60) + move(9, about, 0x100) + keep(told)
+    code += opened(1, 0x80100000, 1, 0x60) + move(9, places, 4)
+    code += opened(1, 0x40100000, 5, 0x60) + keep(told + 4)
+    code += push(objects[1]) + call(10) + keep(told + 8)
+    code += opened(2, 0x80100001, 1, 0x21)
+    code += push(1) + push(0) + push(1) + push(0x60) + push(entry) + push(status) + push(0) * 3 + b"\xff\x35" + word(handle) + call(11) + keep(told + 12)
+    code += b"\x8b\x35" + word(TEXT + 12 * 4) + b"\xbf" + word(key) + b"\xb9" + word(4) + b"\xfc\x57\xf3\xa5\x5f"  # mov esi, [the key's place]; mov edi, key; mov ecx, 4; rep movsd
+    code += opened(3, 0x40100000, 5, 0x60) + move(8, told, size)
+    return b"\xe9" + word(len(words)) + words + b"\x57" + code + b"\x5f"           # (edi is the screen's)
+
+
+def description(title, offer, name):
+    """A ContentMeta.xbx, signed by nobody"""
+    text = ("[Default]\r\nName=" + name + "\r\n").encode("utf-16-le")
+    head = bytes(20) + b"XCSF" + struct.pack("<IIIII", 0x88, 1, 0, title, offer) + struct.pack("<I", title)
+    return head.ljust(0x88, b"\0") + text
 
 
 def picture():
@@ -280,3 +328,22 @@ write("odd/noise.chd", b"MComprHD" + os.urandom(300000))
 write("odd/empty.iso", b"")
 write("odd/text.txt", b"hello\n")
 write("none/readme.txt", b"hello\n")
+
+# a game with downloadable content, its update, and what isn't its own
+write("reads.iso", disc([("default.xbe", program("Reads", 0x54530010, "reads"))]))
+extras = "../extras/"
+write(extras + "TDATA/54530010/$c/5453001000000001/ContentMeta.xbx", description(0x54530010, 1, "Neue Straßen"))
+write(extras + "TDATA/54530010/$c/5453001000000001/data.bin", struct.pack("<I", 0xFF00) + bytes(100))
+write(extras + "TDATA/54530010/$u/default.xbe", program("Reads", 0x54530010, "blue", version=4))
+write(extras + "older/$u/default.xbe", program("Reads", 0x54530010, "blue", version=2))
+# (newer, for other parts of the world: Japan, and only one of the game's two)
+write(extras + "editions/japan/$u/default.xbe", program("Reads", 0x54530010, version=9, regions=2))
+write(extras + "editions/part/$u/default.xbe", program("Reads", 0x54530010, version=8, regions=1))
+write(extras + "By another name/contentmeta.xbx", description(0x54530001, 7, "Elsewhere"))
+write(extras + "Update/ContentMeta.xbx", description(0x54530001, 0, "Update 2"))
+write(extras + "Update/default.xbe", program("Test Game", 0x54530001, "blue", version=9))
+write(extras + "damaged/54530010/$c/5453001000000002/data.bin", b"hello")
+write(extras + "damaged/cut/ContentMeta.xbx", description(0x54530010, 3, "Cut")[:0x60])
+write(extras + "saved/ContentMeta.xbx", b"not one" * 20)
+write(extras + "Reads/default.xbe", program("Reads", 0x54530010, "reads"))
+write(extras + "Reads/$c/5453001000000005/ContentMeta.xbx", description(0x54530010, 5, "Beside"))
