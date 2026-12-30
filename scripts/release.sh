@@ -38,6 +38,7 @@ pack "$work/source" "$out/xbox-pogue-source.tar.xz"
         echo "${each%:*} $tag $(sha256sum "$out/$file" | cut -d' ' -f1) 0 https://github.com/geoffwoollams/xbox-pogue/releases/download/$tag/$file"
     done
 } > "$work/list"
+# the deltas from the release before, and SHA256SUMS
+upstream/pogue-overlay/update/release_deltas.py xbox-pogue "$tag" "$out" xbox-pogue-x86_64.tar.xz ${arm64:+xbox-pogue-aarch64.tar.xz}
 cp "$work/list" downloads_xbox.txt
-(cd "$out" && sha256sum -- *.tar.xz > SHA256SUMS && sha256sum -c --quiet SHA256SUMS)
 ls -l "$out"
