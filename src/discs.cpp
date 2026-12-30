@@ -21,7 +21,7 @@ namespace pogue {
 
 namespace {
 
-constexpr int DEEPEST = 6;          // folders in folders that are looked in
+constexpr int DEEPEST = 12;          // folders in folders that are looked in
 constexpr size_t MOST_ICON = 4 << 20;
 constexpr uint8_t A_FOLDER = 0x10;  // in a disc's directory
 

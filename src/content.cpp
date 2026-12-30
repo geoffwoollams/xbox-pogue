@@ -11,7 +11,7 @@ namespace pogue {
 
 namespace {
 
-constexpr int DEEPEST = 8;            // folders in folders that are looked in
+constexpr int DEEPEST = 12;            // folders in folders that are looked in
 constexpr size_t LARGEST = 16 << 20;  // of what describes it
 
 struct Item
