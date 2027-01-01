@@ -12,6 +12,9 @@ tag=$1 out=dist/$1
 upstream/pogue-overlay/update/release_deltas.py --check || exit 1
 scripts/prepare.sh
 scripts/build.sh $arches
+# for resolving crash reports later
+scripts/keep-unstripped.sh "$tag" build/release/xbox-pogue=xbox-pogue=dist/xbox-pogue \
+    ${arm64:+build/release-aarch64/xbox-pogue=aarch64/xbox-pogue=dist/xbox-pogue-aarch64}
 tests/run.sh
 [ -z "$arm64" ] || tests/aarch64.sh
 work=$(mktemp -d)
