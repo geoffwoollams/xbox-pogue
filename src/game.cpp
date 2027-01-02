@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
@@ -964,6 +965,17 @@ void MakeOverlay(const Launch& launch)
   r.overlay = pogue_overlay_new(&settings);
 }
 
+// What the desktop knows the window by: POGUE_OVERLAY_APP_ID, the name of the game's own desktop entry, else "pogue-game".
+// Not Pogue's own, as its entry's picture would then stand for every game
+const char* AppId()
+{
+  const char* given = std::getenv("POGUE_OVERLAY_APP_ID");
+  const size_t length = given ? std::strlen(given) : 0;
+  const auto fine = [](unsigned char c) { return std::isalnum(c) || c == '.' || c == '-' || c == '_'; };
+  const bool fits = length && length <= 200 && std::all_of(given, given + length, fine);
+  return fits ? given : "pogue-game";
+}
+
 // The icon the launcher gives, else the game's own
 void SetIcon()
 {
@@ -1160,7 +1172,7 @@ int Play(const Launch& launch)
   SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
   // It only draws borders, and the window has its own bar. If the desktop goes away it can loop for ever
   SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR, "0");
-  SDL_SetAppMetadata(r.name.c_str(), nullptr, "pogue");
+  SDL_SetAppMetadata(r.name.c_str(), nullptr, AppId());
   if (!SDL_Init(SDL_INIT_VIDEO)) return Fail("no-window", std::string("no window could be opened: ") + SDL_GetError());
   MakeOverlay(launch);
   if (!SDL_Vulkan_LoadLibrary(nullptr)) return Fail("no-graphics", "the graphics card or the sound could not be used");
