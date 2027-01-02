@@ -12,4 +12,5 @@
 #
 # ---- entries
 
-runtime xbox-pogue2 301af71797f41fcd9a3afb20a2bb34a3fd182be93a133bb35d121362dad943d9 0 https://github.com/geoffwoollams/xbox-pogue/releases/download/xbox-pogue2/xbox-pogue-x86_64.tar.xz
+runtime xbox-pogue3 eedf8bc1cfbfe9c11ed3001fb6320049f5c26ba0113c68bb134e0ea6fd2ee9a7 0 https://github.com/geoffwoollams/xbox-pogue/releases/download/xbox-pogue3/xbox-pogue-x86_64.tar.xz
+#contents eedf8bc1cfbfe9c11ed3001fb6320049f5c26ba0113c68bb134e0ea6fd2ee9a7 ed3ac54c0b3f348b3b71874ccae7fb6b241a96431a4296d1fc726bcc3dc874cf
