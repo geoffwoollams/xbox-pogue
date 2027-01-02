@@ -226,10 +226,12 @@ bool nc_hle_gpu_init(char *why, size_t n)
     return r == 0;
 }
 
-void nc_hle_warm(void)
+void nc_hle_warm(int scale)
 {
     if (!g_active && !nc_hle_gpu_lost_why()) {
+        nc_hle_set_render_scale(scale);
         hle_back_warm();
+        nc_hle_set_render_scale(1);     /* (each game's own options set it) */
     }
 }
 

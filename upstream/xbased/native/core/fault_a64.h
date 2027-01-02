@@ -68,6 +68,11 @@ static inline __uint128_t *nc_a64_vregs(const void *uc)
 {
     return (__uint128_t *)((const NcA64WinContext *)uc)->v;
 }
+
+static inline uint32_t nc_a64_fpsr(const void *uc)
+{
+    return ((const NcA64WinContext *)uc)->fpsr;
+}
 #else
 static inline NcA64Mc *nc_a64_mc(const void *uc);
 
@@ -93,6 +98,11 @@ static inline NcA64Mc *nc_a64_mc(const void *uc)
 static inline __uint128_t *nc_a64_vregs(const void *uc)
 {
     return (__uint128_t *)((const ucontext_t *)uc)->uc_mcontext->__ns.__v;
+}
+
+static inline uint32_t nc_a64_fpsr(const void *uc)
+{
+    return ((const ucontext_t *)uc)->uc_mcontext->__ns.__fpsr;
 }
 
 /* A data abort's ESR */
@@ -135,6 +145,12 @@ static inline __uint128_t *nc_a64_vregs(const void *uc)
 {
     struct fpsimd_context *f = (struct fpsimd_context *)nc_a64_record(uc, FPSIMD_MAGIC);
     return f ? (__uint128_t *)f->vregs : NULL;
+}
+
+static inline uint32_t nc_a64_fpsr(const void *uc)
+{
+    const struct fpsimd_context *f = (const struct fpsimd_context *)nc_a64_record(uc, FPSIMD_MAGIC);
+    return f ? f->fpsr : 0;
 }
 
 /* A data abort's ESR_EL1, 0 when the frame has none */

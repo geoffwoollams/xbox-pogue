@@ -11,6 +11,7 @@
 #ifndef HW_XBOX_HLE_PB_STRIPS_H
 #define HW_XBOX_HLE_PB_STRIPS_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define HLE_STRIP_SEP UINT32_MAX        /* between two strips (0xFFFF in the GPU's indices: restart) */
@@ -74,6 +75,45 @@ static inline uint32_t hle_strips_make(uint32_t prim, uint32_t *v, uint32_t n)
     }
     v[4 * t] = last;                        /* a strip of one corner: nothing drawn */
     return 4 * t + 1;
+}
+
+/* Strips one after another as a single one, for a driver that can't turn
+ * primitive restart on by draw (the Xbox's Direct3D 12, Qualcomm's own): the
+ * last corner of one again and the first of the next, triangles of no area,
+ * that give no pixel when filled. After n entries: how many come between, the
+ * next strip begun at an even place, so that its triangles keep their sides
+ * and their first corners. */
+static inline uint32_t hle_strips_gap(uint32_t n)
+{
+    return 2 + (n & 1);
+}
+
+/* n entries at v, with HLE_STRIP_SEP between strips, written to o as that one
+ * strip, each less lo; how many (at most two more for each separator) */
+static inline uint32_t hle_strips_sew(const uint32_t *v, uint32_t n, uint32_t lo, uint16_t *o)
+{
+    uint32_t k = 0;
+    uint16_t last = 0;
+    bool begun = false, apart = false;
+    for (uint32_t i = 0; i < n; i++) {
+        if (v[i] == HLE_STRIP_SEP) {
+            apart = begun;
+            continue;
+        }
+        const uint16_t x = (uint16_t)(v[i] - lo);
+        if (apart) {
+            const uint32_t gap = hle_strips_gap(k);
+            o[k] = last;
+            for (uint32_t g = 1; g < gap; g++) {
+                o[k + g] = x;
+            }
+            k += gap;
+            apart = false;
+        }
+        o[k++] = last = x;
+        begun = true;
+    }
+    return k;
 }
 
 #endif

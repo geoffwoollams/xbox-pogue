@@ -19,6 +19,7 @@
  * after its last access that may fault.
  */
 #include "native/cpu/a64/translate.h"
+#include "native/core/vm.h"
 #include "native/cpu/code_read.h"
 #include "native/cpu/spin.h"
 
@@ -65,8 +66,15 @@ static bool mmx_opcode(uint8_t op)
     }
 }
 
+static std::vector<Insn> &insn_room()
+{
+    static thread_local std::vector<Insn> room;
+    room.clear();
+    return room;
+}
+
 Translator::Translator(NcCpu *c, Block *blk, uint32_t *code, uint32_t *limit)
-    : rt(runtime_of(c)), cpu(c), a(code, limit), b(blk)
+    : rt(runtime_of(c)), cpu(c), a(code, limit), b(blk), insns(insn_room())
 {
 }
 
@@ -165,9 +173,9 @@ bool Translator::ea_reg(const ZydisDecodedOperand &o, unsigned tmp, int32_t extr
 void Translator::stk(unsigned opc, unsigned rtr, unsigned reg, int32_t off)
 {
     if (checked) {
-        const unsigned r = chk(reg, off, 4);
+        const unsigned r = chk(reg, off, 4, opc == 0);
         fault_point();
-        a.ldst_reg(2, opc, rtr, RM, r, UXTW);
+        a.ldst_reg(2, opc, rtr, RM, r, UXTX);
         return;
     }
     if (!rt.cfg->membase) {
@@ -188,13 +196,12 @@ void Translator::stk(unsigned opc, unsigned rtr, unsigned reg, int32_t off)
     a.ldst_reg(2, opc, rtr, RM, r, UXTW);
 }
 
-/* A checked block's address (grp_checked): a guest page of a host page that
- * isn't one block of RAM reached through its view in the contiguous window
- * (vm.c nc_vm_grp_win), where its RAM page sits in a whole host page, not
- * by a fault each time; an access across the page's end, or a page the
- * table has no view for, as it is. reg + off (32 bits, as the guest's) in
- * w13, the address used; x12, x14, x15 scratch (no other code uses x12-x15). */
-unsigned Translator::chk(unsigned reg, int32_t off, unsigned bytes)
+/* A checked block's address (grp_checked): a page of RAM reached through its
+ * own view (core/vm.h nc_vm_grp_own), where nothing but its own protection
+ * stops the access; an access across the page's end, or to a page without
+ * one, as it is. reg + off (32 bits, as the guest's) in x13, from RM, all 64
+ * bits of it (UXTX); x12, x14, x15 scratch (no other code uses x12-x15). */
+unsigned Translator::chk(unsigned reg, int32_t off, unsigned bytes, bool store)
 {
     if (off > 0) {
         a.addsub_imm(false, false, false, 13, reg, (uint32_t)off);
@@ -203,18 +210,26 @@ unsigned Translator::chk(unsigned reg, int32_t off, unsigned bytes)
     } else {
         a.mov(13, reg);
     }
-    a.ldr(15, RS, JS_GRP_WIN, true);
+    a.ldr(15, RS, JS_GRP_OWN, true);
     a.lsr_i(14, 13, 12);
-    a.ldst_reg(2, 1, 14, 15, 14, UXTW, true);   /* the page's view, 0 none */
-    uint32_t *none = a.p;
-    a.cbz(14, a.p);
-    a.ubfx(15, 13, 0, 12);
-    a.addsub_imm(false, false, false, 12, 15, bytes - 1);
-    uint32_t *across = a.p;
-    a.tbnz(12, 12, a.p);        /* (no flags touched: they may be the guest's) */
-    a.orr(13, 14, 15);
+    a.ldst_reg(3, 1, 14, 15, 14, UXTW, true);   /* the page's */
+    uint32_t *none = a.p, *across = nullptr;
+    if (store) {
+        a.tbz(14, NC_OWN_STORE, a.p);
+    } else {
+        a.cbz(14, a.p, true);
+    }
+    if (bytes > 1) {            /* (no flags touched: they may be the guest's) */
+        a.ubfx(12, 13, 0, 12);
+        a.addsub_imm(false, false, false, 12, 12, bytes - 1);
+        across = a.p;
+        a.tbnz(12, 12, a.p);
+    }
+    a.bfi(13, 14, 12, 52, true);
     Asm::patch(none, a.p);
-    Asm::patch(across, a.p);
+    if (across) {
+        Asm::patch(across, a.p);
+    }
     return 13;
 }
 
@@ -235,9 +250,9 @@ static MemRef direct_fit(Asm &a, const MemRef &m, unsigned size)
 void Translator::mem(unsigned size, unsigned opc, unsigned rtr, const MemRef &mr)
 {
     if (checked) {
-        const unsigned r = chk(mr.reg, mr.direct ? mr.off : 0, 1u << size);
+        const unsigned r = chk(mr.reg, mr.direct ? mr.off : 0, 1u << size, opc == 0);
         fault_point();
-        a.ldst_reg(size, opc, rtr, RM, r, UXTW);
+        a.ldst_reg(size, opc, rtr, RM, r, UXTX);
         return;
     }
     const MemRef m = direct_fit(a, mr, size);
@@ -252,9 +267,9 @@ void Translator::mem(unsigned size, unsigned opc, unsigned rtr, const MemRef &mr
 void Translator::fmem(unsigned size, bool load, unsigned vt, const MemRef &mr)
 {
     if (checked) {
-        const unsigned r = chk(mr.reg, mr.direct ? mr.off : 0, 1u << size);
+        const unsigned r = chk(mr.reg, mr.direct ? mr.off : 0, 1u << size, !load);
         fault_point();
-        a.fldst_reg(size, load, vt, RM, r, UXTW);
+        a.fldst_reg(size, load, vt, RM, r, UXTX);
         return;
     }
     const MemRef m = direct_fit(a, mr, size);
@@ -523,6 +538,15 @@ static bool ends_block(const ZydisDecodedInstruction &in)
     }
 }
 
+/* Guest code to look at: the n bytes at guest address at (guest_readable), at
+ * code_base + at. On hosts with larger pages in the page's own view: its host
+ * page may be closed for a neighbour, or in pieces, and each byte a fault. */
+static const uint8_t *code_base(const NcCpuConfig *cfg, uint32_t at, uint32_t n)
+{
+    const uint64_t own = cfg->grp_own && (at & 0xFFF) + n <= 0x1000 ? cfg->grp_own[at >> 12] : 0;
+    return own ? (const uint8_t *)((uintptr_t)cfg->membase + (uintptr_t)(own << 12) - (at & ~0xFFFu)) : cfg->membase;
+}
+
 enum Tail { TAIL_NONE, TAIL_EXIT, TAIL_HOOK, TAIL_UD, TAIL_PROBE, TAIL_SPIN };
 
 struct Decoded {
@@ -548,7 +572,7 @@ bool Translator::decode()
      * translation). Its whole loop is what the block depends on. */
     uint32_t spin_end;
     if (!b->bypass && rt.cfg->spin_waits && !(rt.cfg->hook_query && rt.cfg->hook_query(rt.cfg->opaque, start)) &&
-        nc_spin_analyze(rt.dec, rt.cfg->membase, start, guest_readable, &spin_end)) {
+        nc_spin_analyze(rt.dec, code_base(rt.cfg, start, NC_SPIN_LOOK), start, guest_readable, &spin_end)) {
         d.dep_end = spin_end;
         d.tail = TAIL_SPIN;
         d.tail_eip = start;
@@ -577,7 +601,7 @@ bool Translator::decode()
         const uint32_t avail = guest_readable(at, ZYDIS_MAX_INSTRUCTION_LENGTH) ? ZYDIS_MAX_INSTRUCTION_LENGTH
                                                                                : 0x1000 - (at & 0xFFF);
         Insn ins;
-        const uint8_t *ib = rt.cfg->membase + at;
+        const uint8_t *ib = code_base(rt.cfg, at, avail) + at;
         const bool mmx66 = avail >= 3 && ib[0] == 0x66 && ib[1] == 0x0F && mmx_opcode(ib[2]);
         if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(rt.dec, ib + (mmx66 ? 1 : 0),
                                                  avail - (mmx66 ? 1 : 0), &ins.in, ins.ops))) {
@@ -680,7 +704,7 @@ uint32_t Translator::flags_read_from(uint32_t at, int depth, unsigned &budget)
         const uint32_t avail = guest_readable(at, ZYDIS_MAX_INSTRUCTION_LENGTH) ? ZYDIS_MAX_INSTRUCTION_LENGTH
                                                                                : 0x1000 - (at & 0xFFF);
         Insn ins;
-        const uint8_t *ib = rt.cfg->membase + at;
+        const uint8_t *ib = code_base(rt.cfg, at, avail) + at;
         const bool mmx66 = avail >= 3 && ib[0] == 0x66 && ib[1] == 0x0F && mmx_opcode(ib[2]);
         if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(rt.dec, ib + (mmx66 ? 1 : 0),
                                                  avail - (mmx66 ? 1 : 0), &ins.in, ins.ops))) {
@@ -1578,6 +1602,7 @@ Translator::Result Translator::string_op(ZydisMnemonic m)
     }
     const unsigned esi = greg(NC_ESI), edi = greg(NC_EDI), ecx = greg(NC_ECX), eax = greg(NC_EAX);
     const unsigned sz = lg(size);
+    const Extend ext = checked ? UXTX : UXTW;   /* (chk's address) */
     uint32_t *done = nullptr, *top = nullptr;
     if (kind == CMPS || kind == SCAS) {
         /* the flags of CMP a, b each time (a: [ESI] or the accumulator, b:
@@ -1593,17 +1618,17 @@ Translator::Result Translator::string_op(ZydisMnemonic m)
         }
         top = a.p;
         if (kind == CMPS) {
-            const unsigned s = checked ? chk(esi, 0, size) : esi;
+            const unsigned s = checked ? chk(esi, 0, size, false) : esi;
             fault_point();
-            a.ldst_reg(sz, 1, T1, RM, s, UXTW);
+            a.ldst_reg(sz, 1, T1, RM, s, ext);
         } else if (size < 4) {
             a.ubfx(T1, eax, 0, 8 * size);
         } else {
             a.mov(T1, eax);
         }
-        const unsigned d = checked ? chk(edi, 0, size) : edi;
+        const unsigned d = checked ? chk(edi, 0, size, false) : edi;
         fault_point();
-        a.ldst_reg(sz, 1, T2, RM, d, UXTW);
+        a.ldst_reg(sz, 1, T2, RM, d, ext);
         if (kind == CMPS) {
             a.addsub_imm(false, false, false, esi, esi, size);
         }
@@ -1642,27 +1667,27 @@ Translator::Result Translator::string_op(ZydisMnemonic m)
     }
     switch (kind) {
     case MOVS: {
-        const unsigned s = checked ? chk(esi, 0, size) : esi;
+        const unsigned s = checked ? chk(esi, 0, size, false) : esi;
         fault_point();
-        a.ldst_reg(sz, 1, T1, RM, s, UXTW);
-        const unsigned d = checked ? chk(edi, 0, size) : edi;
+        a.ldst_reg(sz, 1, T1, RM, s, ext);
+        const unsigned d = checked ? chk(edi, 0, size, true) : edi;
         fault_point();
-        a.ldst_reg(sz, 0, T1, RM, d, UXTW);
+        a.ldst_reg(sz, 0, T1, RM, d, ext);
         a.addsub_imm(false, false, false, esi, esi, size);
         a.addsub_imm(false, false, false, edi, edi, size);
         break;
     }
     case STOS: {
-        const unsigned d = checked ? chk(edi, 0, size) : edi;
+        const unsigned d = checked ? chk(edi, 0, size, true) : edi;
         fault_point();
-        a.ldst_reg(sz, 0, eax, RM, d, UXTW);
+        a.ldst_reg(sz, 0, eax, RM, d, ext);
         a.addsub_imm(false, false, false, edi, edi, size);
         break;
     }
     case LODS: {
-        const unsigned s = checked ? chk(esi, 0, size) : esi;
+        const unsigned s = checked ? chk(esi, 0, size, false) : esi;
         fault_point();
-        a.ldst_reg(sz, 1, T1, RM, s, UXTW);
+        a.ldst_reg(sz, 1, T1, RM, s, ext);
         wreg({NC_EAX, size, false}, T1);
         a.addsub_imm(false, false, false, esi, esi, size);
         break;
@@ -2930,7 +2955,7 @@ bool Translator::self_check()
         }
     };
     for (const CodeRead &r : reads) {
-        put(rt.cfg->membase + r.va);
+        put(code_base(rt.cfg, r.va, 16) + r.va);
     }
     int32_t other = (int32_t)(16 * reads.size());
     for (const CodeRead &r : reads) {
@@ -2941,14 +2966,22 @@ bool Translator::self_check()
     b->map.push_back({(uint32_t)((a.p - b->code) * 4), b->eip});
     b->entry = a.p;
     a.addr(17, copy);
-    int64_t base = INT64_MIN;       /* x16's guest address */
+    if (rt.cfg->grp_own) {
+        a.ldr(15, RS, JS_GRP_OWN, true);
+    }
+    int64_t base = INT64_MIN;       /* the guest address x16 is at */
     for (size_t i = 0; i < reads.size(); i++) {
         const CodeRead &r = reads[i];
-        /* (a page whose host page isn't one block of RAM: through its window view) */
-        const uint32_t win = rt.cfg->grp_win ? rt.cfg->grp_win[r.va >> 12] : 0;
-        const int64_t at = win ? win + (r.va & 0xFFF) : r.va;
-        if (base < 0 || at < base || !Asm::ldst_fits(4, (int32_t)(at - base))) {
-            a.movi(16, (uint32_t)at);
+        const int64_t at = r.va;
+        if (base < 0 || !Asm::ldst_fits(4, (int32_t)(at - base)) || (rt.cfg->grp_own && (at ^ base) >> 12)) {
+            a.movi(16, r.va);
+            if (rt.cfg->grp_own) {
+                /* (in the page's own view, wherever its RAM is now) */
+                a.movi(14, r.va >> 12);
+                a.ldst_reg(3, 1, 14, 15, 14, UXTW, true);
+                a.cbz(14, a.p + 2, true);
+                a.bfi(16, 14, 12, 52, true);
+            }
             a.add(16, RM, 16, true);
             base = at;
         }
@@ -2986,6 +3019,8 @@ Block *translate_block(NcCpu *cpu, uint32_t eip, bool bypass)
     Block *b = new Block();
     b->eip = eip;
     b->bypass = bypass;
+    b->map.reserve(8);      /* (six instructions, two ways out: the usual block's) */
+    b->exits.reserve(2);
     Translator t(cpu, b, rt.code_p, rt.code_end - 1024);
     t.checked = b->checked = grp_checked(cpu, eip);
     if (!t.run() || !t.self_check()) {

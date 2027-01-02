@@ -56,10 +56,10 @@ index 63f8a7bd68..88a8b76ce4 100644
      }
      pthread_mutex_unlock(&g_mu);
 diff --git a/native/core/core.c b/native/core/core.c
-index dcbc757340..328c2dbe7d 100644
+index f71662b7ae..8e274f4d97 100644
 --- a/native/core/core.c
 +++ b/native/core/core.c
-@@ -34,7 +34,7 @@ static NcThread *g_boot;
+@@ -36,7 +36,7 @@ static NcThread *g_boot;
  static bool g_relaunch;
  static bool g_dashboard;        /* boot the dashboard (nc_core_set_dashboard) */
  static char g_hdd_xbe[512];     /* or this hard disk program, the tray empty too (nc_core_set_hdd_xbe) */
@@ -68,29 +68,8 @@ index dcbc757340..328c2dbe7d 100644
  static char g_boot_xbe[NC_LAUNCH_PAGE]; /* the disc's program to boot (nc_core_set_xbe; "": default.xbe) */
  static bool g_loaded;
  
-@@ -77,6 +77,12 @@ void nc_core_set_loadstate(const char *path)
- }
- static bool core_hook_query(void *opaque, uint32_t eip);
- 
-+/* xbox-pogue: whether the guest has anything at va (nc_cpu's guest_readable) */
-+static bool core_mapped(void *opaque, uint32_t va)
-+{
-+    return nc_vm_phys(((NcKernel *)opaque)->vm, va) != UINT32_MAX;
-+}
-+
- /* Spin-waits wait for interrupts on the host (kernel/ke.c nc_ke_spin);
-  * debug.xbased.spinwait=0 leaves them spinning (A/B). */
- static bool spin_waits_on(void)
-@@ -407,6 +413,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
-         .opaque = &c->kernel,
-         .hook_query = core_hook_query,
-         .code_page = core_code_page,
-+        .mapped = core_mapped,
-         .idt_base = c->kernel.idt_va,
-         .idt_limit = 0x7FF,
-         .gdt_base = c->kernel.gdt_va,
 diff --git a/native/core/fault_win.c b/native/core/fault_win.c
-index 3893074020..bf43e9eeeb 100644
+index 64c536714f..108fb8e45f 100644
 --- a/native/core/fault_win.c
 +++ b/native/core/fault_win.c
 @@ -64,7 +64,6 @@ static LONG CALLBACK on_exception(PEXCEPTION_POINTERS ep)
@@ -110,10 +89,10 @@ index 3893074020..bf43e9eeeb 100644
          return EXCEPTION_CONTINUE_SEARCH;
      }
 diff --git a/native/core/xdvdfs.c b/native/core/xdvdfs.c
-index a28fa5e11e..eb8e7fa427 100644
+index c602dd366a..9eadaaad86 100644
 --- a/native/core/xdvdfs.c
 +++ b/native/core/xdvdfs.c
-@@ -229,6 +229,7 @@ bool nc_disc_open(NcDisc *d, int fd)
+@@ -395,6 +395,7 @@ bool nc_disc_open(NcDisc *d, int fd)
      nc_nbd_detach(fd);
      nc_gdox_detach(fd);
      nc_fold_detach(fd);
@@ -121,21 +100,8 @@ index a28fa5e11e..eb8e7fa427 100644
      return false;
  }
  
-diff --git a/native/cpu/cpu.h b/native/cpu/cpu.h
-index 49b29c846b..b86749e60f 100644
---- a/native/cpu/cpu.h
-+++ b/native/cpu/cpu.h
-@@ -126,6 +126,8 @@ typedef struct NcCpuConfig {
-      * time: a block there looks whether its code is still what it was made
-      * from each time it runs, and is made again where it isn't. */
-     bool (*code_page)(void *opaque, uint32_t page_va);
-+    /* Whether the guest has memory mapped at va (optional). */
-+    bool (*mapped)(void *opaque, uint32_t va);
-     uint32_t idt_base; /* what SIDT reports */
-     uint16_t idt_limit;
-     uint32_t gdt_base; /* what SGDT reports */
 diff --git a/native/cpu/cpu_x86.cpp b/native/cpu/cpu_x86.cpp
-index 1ade64e151..620f2d94ed 100644
+index 03a251fb1c..0a2beb35ed 100644
 --- a/native/cpu/cpu_x86.cpp
 +++ b/native/cpu/cpu_x86.cpp
 @@ -41,6 +41,11 @@
@@ -150,25 +116,22 @@ index 1ade64e151..620f2d94ed 100644
  #include <Zydis/Zydis.h>
  #include <xmmintrin.h>
  
-@@ -582,6 +587,26 @@ static void l1_clear(NcCpu *cpu)
-  * forgets it as it starts), since the guest may unmap it afterwards. */
- static thread_local uint64_t g_ok_page = UINT64_MAX;
+@@ -584,6 +589,23 @@ static thread_local uint64_t g_ok_page = UINT64_MAX;
+ /* NcCpuConfig.mapped (one guest a process) */
+ static const uint32_t *g_mapped;
  
 +/* xbox-pogue: Linux's VirtualQuery finds the guest's whole space committed,
 + * reserved without access as what isn't mapped is: reading a byte of the page
-+ * tells (EFAULT), but for the pages the HLE closed, which are the guest's.
++ * tells (EFAULT); those the guest has (g_mapped) aren't asked about.
 + * The translator read what a jump to nowhere led to itself, and died of it
 + * rather than the guest faulting. */
-+static bool (*g_mapped)(void *opaque, uint32_t va);
-+static void *g_mapped_opaque;
-+
 +static bool page_there(uint64_t p)
 +{
 +#ifdef __linux__
 +    char byte;
 +    struct iovec to = {&byte, 1}, from = {(void *)(uintptr_t)p, 1};
 +    if (g_mapped && process_vm_readv(getpid(), &to, 1, &from, 1, 0) < 0 && errno == EFAULT) {
-+        return g_mapped(g_mapped_opaque, (uint32_t)p);
++        return false;
 +    }
 +#endif
 +    return true;
@@ -177,7 +140,7 @@ index 1ade64e151..620f2d94ed 100644
  static bool guest_readable(uint32_t va, uint32_t n)
  {
      /* 64-bit: the last bytes under 4 GiB don't wrap to a range never checked */
-@@ -590,7 +615,7 @@ static bool guest_readable(uint32_t va, uint32_t n)
+@@ -592,7 +614,7 @@ static bool guest_readable(uint32_t va, uint32_t n)
              continue;
          }
          MEMORY_BASIC_INFORMATION mbi;
@@ -186,12 +149,3 @@ index 1ade64e151..620f2d94ed 100644
              return false;
          }
          g_ok_page = p;
-@@ -2611,6 +2636,8 @@ static void release_region(NcCpu *cpu)
- 
- extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
- {
-+    g_mapped = cfg->mapped;
-+    g_mapped_opaque = cfg->opaque;
-     if (cfg->membase != nullptr) {
-         nc_log("xbased-native", "cpu: guest memory must be at host address 0 (it is at %p)", (void *)cfg->membase);
-         return nullptr;

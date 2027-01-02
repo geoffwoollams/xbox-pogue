@@ -22,7 +22,8 @@ void hle_batch_init(void);
 void hle_batch_slot(unsigned slot);
 
 /* A non-indexed strip or fan draw: true when the batch holds it (recorded
- * later, with the strips that follow it), false to record it now. */
+ * later, with the strips that follow it), false to record it now. Without
+ * caps.eds2 only filled ones may come. */
 bool hle_batch_draw(VkCommandBuffer cb, VkPrimitiveTopology prim, uint32_t first, uint32_t count);
 
 /* The run held on cb, recorded now: a run binds its own index buffer, so

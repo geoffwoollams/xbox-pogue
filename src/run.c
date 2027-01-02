@@ -72,6 +72,14 @@ void run_set_log(FILE *file)
         nowhere = fopen("/dev/null", "w");
     }
     nc_log_set_file(file ? file : nowhere);
+    if (file) {
+        nc_log_start();
+    }
+}
+
+void run_finish_log(int milliseconds)
+{
+    nc_log_flush((unsigned)milliseconds);
 }
 
 bool run_open_graphics(const char *cache_folder, char *why, size_t size)
@@ -107,7 +115,7 @@ int run_graphics_memory(void)
 
 void run_set_hard_disk(const char *path)
 {
-    nc_io_set_hdd_root(path);
+    nc_io_cache_drives_begin(path, false);
 }
 
 bool run_add_content(const char *folder, const char *path)
@@ -269,9 +277,18 @@ void run_quit(void)
     }
     nc_core_end_step = "the game's files";
     nc_kernel_stop(&s_core.kernel);
+    nc_io_cache_drives_end();
     nc_io_closes_wait(-1);
     nc_core_end_step = "the shader cache";
     nc_hle_save_caches();
+}
+
+static const char *const KEEPING = "the cache drives";
+
+bool run_keep_cache_drives(int milliseconds)
+{
+    nc_core_end_step = KEEPING;
+    return nc_io_cache_drives_wait(milliseconds);
 }
 
 void run_stop_end(bool relaunch)
@@ -310,7 +327,7 @@ const char *run_stop_step(void)
 bool run_writes(void)
 {
     const char *const step = nc_core_end_step;
-    return nc_state_save_writes() || nc_io_stops() || (step && strcmp(step, "the kernel's stop") == 0);
+    return nc_state_save_writes() || nc_io_stops() || (step && (step == KEEPING || strcmp(step, "the kernel's stop") == 0));
 }
 
 bool run_finish_files(int milliseconds)

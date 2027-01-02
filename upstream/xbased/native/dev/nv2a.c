@@ -107,10 +107,10 @@ static uint8_t *g_regs;
 static uint64_t g_vblanks;
 static uint64_t g_frame_ns = FRAME_NS;
 
-/* A vblank's period as the host has it (nc_speed) */
+/* A vblank's period as the host has it (nc_speed_host) */
 static uint64_t frame_ns(void)
 {
-    return __atomic_load_n(&g_frame_ns, __ATOMIC_RELAXED) / nc_speed();
+    return nc_speed_host(__atomic_load_n(&g_frame_ns, __ATOMIC_RELAXED));
 }
 
 static uint64_t g_last_vblank_ns;     /* when the last vblank came (the raster counts from it) */
@@ -136,22 +136,28 @@ static uint32_t raster_lines(void)
 }
 
 /* How near whole refreshes a frame (or a limit's pace) must be to keep to
- * them: 1 %, a 59.94 Hz vblank beside a 60 Hz display (0.1 %) and a display's
- * own clock a little off. At 5 % a 50 Hz title's vblank kept to three
- * refreshes of a 144 Hz display (20.8 ms) or five of 240 Hz: it ran at 48
- * fps, 4 % slow (Crash Bandicoot's European disc at Original). */
-#ifdef XBASED_UWP
-/* The Xbox: 4 %. The vsyncs an app gets (WaitForVBlank) are the console's
- * compositor's, not the HDMI output's: its own clock, 59.94 Hz on one launch
- * and 59.6, 59.4 or 58.4 on another (16.68 to 17.13 ms; the output at 119.88
- * Hz or asked for 59.94 alike), and what a variable refresh display shows.
- * At 2 % the vblank ran free on the 58.4 Hz launches, a frame dropped every
- * 0.6 s. Kept to them, a title paced by its vblank runs that much slower
- * (2.7 % at most seen) and steady. */
-#define LOCK_PART 25
-#else
-#define LOCK_PART 100
-#endif
+ * them: 2 %, a 59.94 Hz vblank beside a 60 Hz display (0.1 %), one set to 61
+ * or 122 Hz, and a panel by a clock of its own: a Xiaomi Mi 11i's 120 Hz are
+ * 121.13, two refreshes 1.04 % short of a frame. At 1 % the vblank was locked
+ * and let go there several times a second, and one picture in six of Burnout
+ * 3's stayed on a refresh too many or too few. At 5 % a 50 Hz title's vblank
+ * kept to three refreshes of a 144 Hz display (20.8 ms) or five of 240 Hz: it
+ * ran at 48 fps, 4 % slow (Crash Bandicoot's European disc at Original).
+ * The rest of the console goes as much faster or slower (keep_time).
+ *
+ * None of it in a game with other consoles (a local network, XLink Kai,
+ * Insignia): each goes at its own speed there, and one ahead of the others
+ * has to wait for them again and again. Only a display whose refreshes are
+ * the console's own but for 0.25 % is kept to then: 60 Hz beside 59.94. */
+#define LOCK_PART 50
+#define LOCK_PART_NET 400
+static bool g_net_play;         /* a game with other consoles (net_look) */
+static uint64_t g_net_till;
+
+uint64_t nc_dev_nv2a_lock_near(uint64_t every)
+{
+    return every / (__atomic_load_n(&g_net_play, __ATOMIC_RELAXED) ? LOCK_PART_NET : LOCK_PART);
+}
 
 /* The panel's vsync (the app's Choreographer, nc_dev_nv2a_display_vsync):
  * when the display's period is a whole multiple of a frame's (60 Hz, 120 Hz),
@@ -202,6 +208,17 @@ static int64_t g_pick_off_ns = -1;    /* pickups after a vsync (smoothed, 0..per
 #define PICK_TURN_MIN 3000000ll
 static int64_t g_pick_step[PICK_TURN_N], g_pick_turn, g_pick_last = -1;
 static unsigned g_pick_n;
+#ifdef __ANDROID__
+/* A phone's compositor takes the picture it has so long after each vsync
+ * (the system's word from Android 13 on, app/vsync.c; about that before).
+ * One that comes right by then goes on in time and the next a refresh late.
+ * Picked up at the vsync and sent, 1.5 to 2 ms after it, they had 1 ms left
+ * at 120 Hz on a Xiaomi Mi 11i, and one in 18 of Burnout 3's missed it. So
+ * they come a fifth of a refresh after that instant, and go out as they come:
+ * the same refresh as before, with 6 ms to get there. */
+static int64_t g_disp_takes_ns = 3000000;
+static bool g_disp_looks;       /* (the system's word) */
+#endif
 /* When the game's pictures come, after a vblank: on average of late, how far
  * apart, and what of it the vblank's place allows for (took). Half a period
  * from the pickups, one flipped at its vblank comes half a period before
@@ -768,8 +785,8 @@ static void nv2a_write(void *opaque, uint32_t off, uint64_t value, unsigned size
  * where the vblank running free has 2 to 16.
  * Free, a light game's presents may come as evenly as a fixed display's
  * vsyncs: locked to them again only after a calm spell, a longer one each
- * time it was wrong. Not the Xbox, whose compositor's vsyncs are something
- * else (LOCK_PART). */
+ * time it was wrong. Not the Xbox, whose compositor's refreshes keep their
+ * rate on a variable display too (app/vsync.c). */
 #define VRR_WINDOW 64
 static void variable_refresh(uint64_t d, uint64_t p)
 {
@@ -1009,12 +1026,11 @@ void nc_dev_nv2a_display_nominal(uint64_t period_ns)
     __atomic_store_n(&g_disp_nominal_ns, period_ns, __ATOMIC_RELAXED);
 }
 
-#ifdef XBASED_UWP
 uint64_t nc_dev_nv2a_display_period(void)
 {
     return __atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED);
 }
-#else
+
 uint64_t nc_dev_nv2a_mode_period(void)
 {
     return __atomic_load_n(&g_disp_nominal_ns, __ATOMIC_RELAXED);
@@ -1024,7 +1040,11 @@ void nc_dev_nv2a_display_filled(bool on)
 {
     __atomic_store_n(&g_disp_filled, on, __ATOMIC_RELAXED);
 }
-#endif
+
+bool nc_dev_nv2a_display_variable(void)
+{
+    return __atomic_load_n(&g_disp_vrr, __ATOMIC_RELAXED);
+}
 
 uint64_t nc_dev_nv2a_last_vblank(void)
 {
@@ -1108,6 +1128,19 @@ void nc_dev_nv2a_display_pickup(uint64_t ns)
     }
 }
 
+#ifdef __ANDROID__
+void nc_dev_nv2a_display_takes(int64_t after_ns)
+{
+    __atomic_store_n(&g_disp_takes_ns, after_ns > 0 ? after_ns : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_disp_looks, true, __ATOMIC_RELAXED);
+}
+
+int64_t nc_dev_nv2a_display_look(void)
+{
+    return __atomic_load_n(&g_disp_looks, __ATOMIC_RELAXED) ? __atomic_load_n(&g_disp_takes_ns, __ATOMIC_RELAXED) : 0;
+}
+#endif
+
 void nc_dev_nv2a_display_came(uint64_t ns)
 {
     const int64_t pd = (int64_t)__atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED), frame = (int64_t)frame_ns();
@@ -1155,7 +1188,11 @@ static bool display_grid(uint64_t *vs_out, uint64_t *pd_out, int64_t *at_out, bo
      * are a thread's wake */
     const uint64_t now = now_ns();
     const uint64_t fed = __atomic_load_n(&g_sync_fed_ns, __ATOMIC_ACQUIRE);
-    const bool exact = fed && now - fed < VSYNC_STALE && __atomic_load_n(&g_sync_period_ns, __ATOMIC_RELAXED);
+    bool filled = __atomic_load_n(&g_disp_filled, __ATOMIC_RELAXED);
+    bool exact = fed && now - fed < VSYNC_STALE && __atomic_load_n(&g_sync_period_ns, __ATOMIC_RELAXED);
+#ifdef __ANDROID__
+    exact = filled = exact && filled;   /* (else by the system's vsyncs and looks) */
+#endif
     uint64_t lead = 0;
     if (exact) {
         vs = __atomic_load_n(&g_sync_vsync_ns, __ATOMIC_RELAXED);
@@ -1169,7 +1206,6 @@ static bool display_grid(uint64_t *vs_out, uint64_t *pd_out, int64_t *at_out, bo
      * picture for each refresh: the ones the presenter saw then, never the
      * compositor's, which came 0.3 to 5.4 ms after the panel's own, another
      * lag each run (Dead or Alive 2 Ultimate, 120 Hz, a GeForce RTX 4080) */
-    const bool filled = __atomic_load_n(&g_disp_filled, __ATOMIC_RELAXED);
     if (filled ? !exact : __atomic_load_n(&g_disp_vrr, __ATOMIC_RELAXED)) {
         return false;
     }
@@ -1180,6 +1216,10 @@ static bool display_grid(uint64_t *vs_out, uint64_t *pd_out, int64_t *at_out, bo
     const int64_t pick = __atomic_load_n(&g_pick_off_ns, __ATOMIC_RELAXED);
     int64_t at = pick < 0 ? -VSYNC_LEAD                             /* after a vsync */
                           : pick + (int64_t)pd / 2 - __atomic_load_n(&g_came.took, __ATOMIC_RELAXED);
+#ifdef __ANDROID__
+    at = __atomic_load_n(&g_disp_takes_ns, __ATOMIC_RELAXED) % (int64_t)pd + (int64_t)pd / 5 -
+         __atomic_load_n(&g_came.took, __ATOMIC_RELAXED);
+#endif
     if (filled) {
         at = -(int64_t)(lead % pd);         /* a picture's lead before the vsync it is for */
     } else if (lead) {
@@ -1226,20 +1266,117 @@ static uint64_t grid_at_or_after(uint64_t t, uint64_t vs, uint64_t pd, int64_t a
 static unsigned g_vblank_k;     /* the display's refreshes a vblank, locked (0: not) */
 static unsigned g_lock_max = 4; /* ... at most (nc_dev_nv2a_set_lock_max) */
 
+/* The console beside a display whose refreshes it keeps to a little faster
+ * or slower than its own: all of it goes as much faster or slower, its
+ * clocks and its sound with its vblanks (nc_speed_fine_set). The vblanks
+ * alone at the display's pace, whatever a title counts by them ran away from
+ * what it has by its clock or its sound: the console library's movie player
+ * counts vblanks and reads on as the sound ends, and with them 1.04 % fast
+ * (two refreshes of a phone's 121.13 Hz) Project Gotham Racing 2's movie
+ * stopped for up to 115 ms again and again once its pictures were ahead of
+ * the sound read so far. A display near enough (59.94 Hz beside 60: 0.1 %)
+ * leaves the console at its own speed. */
+#define FINE_FROM  2000     /* millionths off to take it up, */
+#define FINE_STAY  1500     /* ... to leave it at, */
+#define FINE_STEP  200      /* and to move it by: less is the period's measure */
+#define FINE_QUIET 60u      /* vblanks free of the display in a row: over */
+/* The pace it goes by: the vblanks' over the last FINE_MEAN of them. As it
+ * was measured each time, by vsyncs told 15 us early or late, a phone's moved
+ * by 300 millionths and more, and the console's speed with it 9 times a
+ * second. A variable display's is off by up to 5000 in a game's first seconds
+ * and after a hitch, 1000 from the console's own the rest of the time: up to
+ * 2 changes a second there. So it is taken up after FINE_MEAN of them, or
+ * after FINE_SURE where no such error reaches. FINE_SURE in a row FINE_OTHER
+ * and more off the mean are another display's. */
+#define FINE_MEAN  256
+#define FINE_SURE  32u
+#define FINE_CLEAR 6000     /* (millionths) */
+#define FINE_OTHER 3000
+
+static unsigned g_fine_free;
+static int64_t g_fine_every;    /* the mean, in 256ths of a nanosecond, */
+static unsigned g_fine_n;       /* ... the vblanks in it, FINE_MEAN at most, */
+static unsigned g_fine_off;     /* ... and those in a row far from it */
+static uint64_t g_fine_of;      /* the console's own pace it was measured beside */
+
+/* every: the vblanks' pace, kept to the display's refreshes; 0: free of it */
+static void keep_time(uint64_t every)
+{
+    const int was = nc_speed_fine();
+    int ppm = 0;
+    if (every) {
+        const int64_t is = (int64_t)every * 256;
+        const uint64_t own = __atomic_load_n(&g_frame_ns, __ATOMIC_RELAXED);
+        g_fine_n = own == g_fine_of ? g_fine_n : 0;     /* (another video mode) */
+        g_fine_of = own;
+        g_fine_off = g_fine_n && llabs(is - g_fine_every) > is / 1000000 * FINE_OTHER ? g_fine_off + 1 : 0;
+        if (g_fine_off >= FINE_SURE) {
+            g_fine_n = g_fine_off = 0;
+        }
+        g_fine_n += g_fine_n < FINE_MEAN;
+        g_fine_every = g_fine_n == 1 ? is : g_fine_every + (is - g_fine_every) / (int64_t)g_fine_n;
+        every = (uint64_t)(g_fine_every / 256);
+        g_fine_free = 0;
+        ppm = (int)(((int64_t)own - (int64_t)every) * 1000000 / (int64_t)every);
+        ppm = abs(ppm) < (was ? FINE_STAY : FINE_FROM) || g_net_play ? 0 : ppm;
+        if (ppm == was || (ppm && was && abs(ppm - was) < FINE_STEP) ||
+            (!was && g_fine_n < (abs(ppm) < FINE_CLEAR ? FINE_MEAN : FINE_SURE))) {
+            return;
+        }
+    } else if (!was || (nc_speed() == 1 && !g_net_play && ++g_fine_free < FINE_QUIET)) {
+        return;
+    }
+    nc_speed_fine_set(ppm);
+    if (ppm && !was) {
+        nc_log("xbased-native", "nv2a: the console goes with the display's refreshes, its clocks and its sound too: %+.2f %%",
+               ppm / 1e4);
+    } else if (was && !ppm) {
+        nc_log("xbased-native", "nv2a: the console at its own speed again");
+    }
+}
+
+/* (each vblank) Until a minute after the last frames to and from another
+ * console: signed in to Insignia a few go by twice a minute, and the
+ * console's speed would come and go with them. */
+#define NET_STAYS 60000000000ull
+static void net_look(void)
+{
+    static unsigned s_look;
+    if (s_look++ % 32) {
+        return;
+    }
+    const uint64_t now = now_ns();
+    if (nc_net_in_play()) {
+        g_net_till = now + NET_STAYS;
+    }
+    const bool on = now < g_net_till;
+    if (on != g_net_play) {
+        __atomic_store_n(&g_net_play, on, __ATOMIC_RELAXED);
+        nc_log("xbased-native", on ? "nv2a: a game with other consoles: this one keeps to its own speed, not to the display's"
+                                   : "nv2a: no other consoles for a minute: the display's refreshes kept to again");
+    }
+}
+
 static uint64_t place_vblank(uint64_t prev, bool *locked, bool *timed)
 {
-    const uint64_t frame = frame_ns();
+    const uint64_t frame = __atomic_load_n(&g_frame_ns, __ATOMIC_RELAXED);
     uint64_t vs, pd;
     int64_t at;
     bool lead;
+    net_look();
     if (nc_speed() != 1 || !display_grid(&vs, &pd, &at, &lead)) {
-        return prev + frame;                /* sped up, or no panel's vsyncs to keep to: free running */
+        keep_time(0);                       /* sped up, or no panel's vsyncs to keep to: free running */
+        return prev + frame_ns();
     }
     const uint64_t k = (frame + pd / 2) / pd;
+    /* (a quarter more to let go of it: a display right at the edge had it both ways) */
+    const uint64_t tol = nc_dev_nv2a_lock_near(frame), most = __atomic_load_n(&g_vblank_locked, __ATOMIC_RELAXED) ? tol * 5 / 4 : tol;
     if (k < 1 || k > (__atomic_load_n(&g_disp_filled, __ATOMIC_RELAXED) ? 8 : __atomic_load_n(&g_lock_max, __ATOMIC_RELAXED)) ||
-        llabs((int64_t)(k * pd) - (int64_t)frame) > (int64_t)(frame / LOCK_PART)) {
-        return prev + frame;                /* 90 Hz and the like: free running */
+        llabs((int64_t)(k * pd) - (int64_t)frame) > (int64_t)most) {
+        keep_time(0);                       /* 90 Hz and the like: free running */
+        return prev + frame_ns();
     }
+    keep_time(k * pd);
     *locked = true;
     *timed = lead;
     __atomic_store_n(&g_vblank_k, (unsigned)k, __ATOMIC_RELAXED);
@@ -1329,11 +1466,13 @@ int nc_dev_nv2a_title_pace_mode(uint32_t title_id, const char *name)
     return 0;
 }
 
+static void shape_boots(uint32_t id);
+
 void nc_dev_nv2a_title_pace(uint32_t title_id, const char *name)
 {
     g_title_id = title_id;
+    shape_boots(title_id);
     hle_kelvin_title(title_id, name);
-    hle_pb_title(title_id, name);
     g_own_pace = nc_dev_nv2a_title_pace_mode(title_id, name);
     if (g_own_pace) {
         nc_log("xbased-native", "nv2a: the frame rate stays %08x's own (%s): uncapped, its threads race",
@@ -1341,13 +1480,18 @@ void nc_dev_nv2a_title_pace(uint32_t title_id, const char *name)
     }
 }
 
-/* A movie plays that goes by the vblanks (fixups.c k_xmv_clock): its player
- * read their count in the last MOVIE_GAP_NS. It reads it at each look for the
- * next picture, the title's once a frame at the least. */
+/* A movie plays: one that goes by the vblanks (fixups.c k_xmv_clock), whose
+ * player read their count in the last MOVIE_GAP_NS (it reads it at each look
+ * for the next picture, the title's once a frame at the least), or one of any
+ * player's, whose pictures are all there is on screen (pb/pbdraw.c
+ * movie_frame). Splinter Cell: Double Agent shows one of them at each flip:
+ * twice as fast with the limit at 60 (#971). */
 #define MOVIE_GAP_NS 250000000ull
 static const uint32_t *g_movie_reads;   /* the title's reads, counted; NULL: no player loaded yet */
 static uint32_t g_movie_seen;           /* ... as the vblank thread last saw them, */
 static uint64_t g_movie_ns;             /* when they last moved, */
+static uint64_t g_film_ns;              /* when the last such picture was shown, */
+static bool g_lifted;                   /* the frame rate is lifted by the settings */
 static bool g_movie_was;                /* and whether one played then */
 static unsigned g_movie_logged;
 
@@ -1356,19 +1500,26 @@ void nc_dev_nv2a_movie(const uint32_t *reads)
     __atomic_store_n(&g_movie_reads, reads, __ATOMIC_RELEASE);
 }
 
+bool hle_host_rate_lifted(void)
+{
+    return __atomic_load_n(&g_lifted, __ATOMIC_RELAXED);
+}
+
+void hle_host_movie_frame(void)
+{
+    __atomic_store_n(&g_film_ns, now_ns(), __ATOMIC_RELAXED);
+}
+
 static bool movie_plays(void)
 {
     const uint32_t *reads = __atomic_load_n(&g_movie_reads, __ATOMIC_ACQUIRE);
-    if (!reads) {
-        return false;
-    }
-    const uint32_t n = __atomic_load_n(reads, __ATOMIC_RELAXED);
-    const uint64_t t = now_ns();
+    const uint64_t t = now_ns(), film = __atomic_load_n(&g_film_ns, __ATOMIC_RELAXED);
+    const uint32_t n = reads ? __atomic_load_n(reads, __ATOMIC_RELAXED) : g_movie_seen;
     if (n != g_movie_seen) {
         g_movie_seen = n;
         g_movie_ns = t;
     }
-    const bool plays = g_movie_ns && t - g_movie_ns < MOVIE_GAP_NS;
+    const bool plays = (g_movie_ns && t - g_movie_ns < MOVIE_GAP_NS) || (film && (int64_t)(t - film) < (int64_t)MOVIE_GAP_NS);
     if (plays != g_movie_was) {
         g_movie_was = plays;
         if (g_movie_logged++ < 8) {
@@ -1403,6 +1554,7 @@ static bool uncapped(void)
         }
     }
     __atomic_store_n(&g_cap_ns, g_fpscap_set > 0 ? 1000000000ull / (uint64_t)g_fpscap_set : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_lifted, g_uncap_set && !g_own_pace, __ATOMIC_RELAXED);
     const bool on = g_uncap_set && !g_own_pace && !movie_plays();
     __atomic_store_n(&g_uncap_on, on, __ATOMIC_RELAXED);
     return on;
@@ -1411,6 +1563,13 @@ static bool uncapped(void)
 bool nc_dev_nv2a_uncapped(void)
 {
     return g_pbmode && __atomic_load_n(&g_uncap_on, __ATOMIC_RELAXED);
+}
+
+unsigned nc_dev_nv2a_limit_refreshes(void)
+{
+    const uint64_t cap = __atomic_load_n(&g_cap_ns, __ATOMIC_RELAXED), pd = __atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED);
+    const uint64_t m = pd ? (cap + pd / 2) / pd : 0;
+    return m && llabs((int64_t)(m * pd) - (int64_t)cap) <= (int64_t)nc_dev_nv2a_lock_near(cap) ? (unsigned)m : 0;
 }
 
 /* A frame limit of whole refreshes of a display the vblank keeps to (Up to
@@ -1443,12 +1602,12 @@ static bool every_grid(uint64_t every, uint64_t *vs, uint64_t *pd, int64_t *at, 
         return false;
     }
     const uint64_t m = (every + *pd / 2) / *pd;
-    if (m >= 1 && llabs((int64_t)(m * *pd) - (int64_t)every) <= (int64_t)(every / LOCK_PART)) {
+    if (m >= 1 && llabs((int64_t)(m * *pd) - (int64_t)every) <= (int64_t)nc_dev_nv2a_lock_near(every)) {
         return true;
     }
     /* (half a 60 Hz refresh rounds to one as often as to none) */
     const uint64_t n = (*pd + every / 2) / every;
-    if (n < 2 || n > 4 || llabs((int64_t)(*pd / n) - (int64_t)every) > (int64_t)(every / LOCK_PART)) {
+    if (n < 2 || n > 4 || llabs((int64_t)(*pd / n) - (int64_t)every) > (int64_t)nc_dev_nv2a_lock_near(every)) {
         return false;
     }
     /* steps of pd/n from the display grid's place, all a moment later: the
@@ -1477,24 +1636,43 @@ int64_t hle_host_flip_min_ns(void)
     return (int64_t)frame_ns();
 }
 
-/* The flips a trap's handler does on the display's vsyncs too, where the
- * pace is whole refreshes of a display the vblank keeps to (display_grid):
- * on a grid of their own beside the display's, as the limit's frames were
- * (wait_vblank), they fell anywhere in a refresh (Total Immersion Racing at
- * Original, 60 Hz with V-Sync: in 12 s 11 pictures on for two refreshes and
- * 11 never shown; on the grid, every one for one). A pace of a fraction of
- * a refresh (Up to 120 on 60 Hz) on its steps (every_grid). */
+int64_t hle_host_frame_pace_ns(void)
+{
+    return nc_speed() > 1 ? 0 : hle_host_flip_min_ns();
+}
+
+/* Where the flips a trap's handler does go, a slot after another.
+ *
+ * At Original on the console's own vblanks, as other titles' flips do. On a
+ * grid beside them they kept for good the place the first one had come at.
+ * One not far before a vblank had a frame that took 2 or 3 ms longer flip
+ * after it: the picture before was sent again in its place and was on for two
+ * frames (Serious Sam, 50 Hz on a variable 120: 2 of 670 in one run and none
+ * in the next). On the display's refresh between two vblanks (the same title
+ * at 60 on 120) every picture was 5 to 8 ms later than in another run.
+ *
+ * With the limit lifted on the display's vsyncs, where the pace is whole
+ * refreshes of a display the vblank keeps to (display_grid): beside them, as
+ * the limit's frames were (wait_vblank), they fell anywhere in a refresh. A
+ * pace of a fraction of a refresh (Up to 120 on 60 Hz) on its steps
+ * (every_grid). */
 static uint64_t cap_refresh_slot(uint64_t slot, uint64_t pd, uint64_t every, bool take);
 
 int64_t hle_host_flip_slot(int64_t want, int64_t every)
 {
-    uint64_t vs, pd;
-    int64_t at;
+    const bool lifted = __atomic_load_n(&g_uncap_on, __ATOMIC_RELAXED);
+    const uint64_t vblank = lifted ? 0 : __atomic_load_n(&g_last_vblank_ns, __ATOMIC_ACQUIRE);
     int64_t slot = want;
-    if (every > 0 && want > 0 && every_grid((uint64_t)every, &vs, &pd, &at, NULL)) {
-        slot = (int64_t)grid_at_or_after((uint64_t)want - pd / 2, vs, pd, at);
-        if (__atomic_load_n(&g_uncap_on, __ATOMIC_RELAXED)) {
-            slot = (int64_t)cap_refresh_slot((uint64_t)slot, pd, (uint64_t)every, true);
+    if (every > 0 && want > 0) {
+        uint64_t vs, pd;
+        int64_t at;
+        if (vblank) {
+            slot = (int64_t)grid_at_or_after((uint64_t)(want - every / 2), vblank, (uint64_t)every, 0);
+        } else if (every_grid((uint64_t)every, &vs, &pd, &at, NULL)) {
+            slot = (int64_t)grid_at_or_after((uint64_t)want - pd / 2, vs, pd, at);
+            if (lifted) {
+                slot = (int64_t)cap_refresh_slot((uint64_t)slot, pd, (uint64_t)every, true);
+            }
         }
     }
     __atomic_store_n(&g_trap_every_ns, every > 0 ? (uint64_t)every : 0, __ATOMIC_RELAXED);
@@ -1883,13 +2061,16 @@ static uint64_t late_skip(uint64_t at, uint64_t step)
 
 /* the run's vblank thread, and its end asked for (nc_dev_nv2a_stop: it
  * ends at its next vblank, a frame at most) */
+#ifdef __ANDROID__
+void nc_win_thread_priority(int level); /* compat/linux/linux.c */
+#endif
 static pthread_t g_vb_thread;
 static bool g_vb_started, g_vb_stop;
 
 static void *vblank_thread(void *arg)
 {
     nc_pause_register("vblank");
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
     /* the console's clock: before the emulation's busy threads (the vCPU's
      * is above normal), which a loaded PC can't run all at once */
     nc_win_thread_priority(2);
@@ -1910,10 +2091,10 @@ static void *vblank_thread(void *arg)
         __atomic_fetch_or(reg(NV_PCRTC_INTR_0), PCRTC_VBLANK, __ATOMIC_ACQ_REL);
         __atomic_fetch_add(&g_vblanks, 1, __ATOMIC_RELAXED);
         hle_host_gpu_trace(HLE_GTR_VBLANK, (uint32_t)g_vblanks | (next < due ? 0x80000000u : 0));
-        update_irq();
         if (g_pbmode) {
             hle_pb_vblank();    /* the scanout shows the memory, flipped or not */
         }
+        update_irq();
         if (g_census.on && next - g_census.t_log >= 1000000000ull) {
             g_census.t_log = next;
             if (XBASED_DIAG) {
@@ -2020,25 +2201,35 @@ uint32_t nc_dev_nv2a_av_mode(void)
     return __atomic_load_n(&g_av_mode, __ATOMIC_RELAXED);
 }
 
-static uint32_t g_av_title;
+static uint32_t g_av_title, g_av_drawn;     /* (atomic) */
 
 /* Each title's shape as last seen (1 4:3, 2 16:9), kept across runs in the
  * HLE cache's folder (shapes.txt, "<title id> <shape>" lines): a savestate
  * from before the shape was saved in it (NV2A v1, v2) has nothing that tells
  * at 480p, whose AV mode is the same for both, and its title doesn't set the
  * mode again. Buffy the Vampire Slayer and XIII, 4:3 at 480p, came up 16:9
- * (the console's setting) from every such state. */
+ * (the console's setting) from every such state.
+ * Beside it, SHAPE_DRAWN's bits: the title says 4:3 and draws for 16:9
+ * (pb/pbdraw.c shape_look), with the console set to widescreen or without.
+ * Its logos and menus come before a draw that tells: from its second run on
+ * they have their shape too. */
 #define SHAPES_MAX 4096
+#define SHAPE_SAID 3u
+#define SHAPE_DRAWN(wide_tv) ((wide_tv) ? 4u : 8u)
 
-static unsigned shapes_read(uint32_t (*e)[2], unsigned cap)
+static pthread_mutex_t g_shapes_mx = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_shapes[SHAPES_MAX][2];    /* (the file's lines, read each time) */
+
+static unsigned shapes_read(void)
 {
+    uint32_t (*const e)[2] = g_shapes;
     char path[512];
     snprintf(path, sizeof(path), "%sshapes.txt", hle_host_base_path());
     FILE *f = fopen(path, "r");
     unsigned n = 0;
     if (f) {
         unsigned id, shape;
-        while (n < cap && fscanf(f, "%x %u", &id, &shape) == 2) {
+        while (n < SHAPES_MAX && fscanf(f, "%x %u", &id, &shape) == 2) {
             e[n][0] = id;
             e[n][1] = shape;
             n++;
@@ -2048,31 +2239,37 @@ static unsigned shapes_read(uint32_t (*e)[2], unsigned cap)
     return n;
 }
 
-static uint32_t g_shape_id, g_shape_written;   /* the last one written (a title sets the mode again and again) */
-
-static void shape_remember(uint32_t id, uint32_t shape)
+/* the line of id: 0 without one */
+static uint32_t shape_line(uint32_t id)
 {
-    if (!id || !shape || (id == g_shape_id && shape == g_shape_written)) {
-        return;
+    uint32_t line = 0;
+    pthread_mutex_lock(&g_shapes_mx);
+    const unsigned n = id ? shapes_read() : 0;
+    for (unsigned i = 0; i < n && !line; i++) {
+        line = g_shapes[i][0] == id ? g_shapes[i][1] : 0;
     }
-    g_shape_id = id;
-    g_shape_written = shape;
-    static uint32_t e[SHAPES_MAX][2];   /* (scratch: the file's lines, read each time) */
-    unsigned n = shapes_read(e, SHAPES_MAX), i = 0;
+    pthread_mutex_unlock(&g_shapes_mx);
+    return line;
+}
+
+/* the bits of `of` in the line of id, written to the file when they change */
+static void shape_write(uint32_t id, uint32_t bits, uint32_t of)
+{
+    uint32_t (*const e)[2] = g_shapes;
+    unsigned n = shapes_read(), i = 0;
     while (i < n && e[i][0] != id) {
         i++;
-    }
-    if (i < n && e[i][1] == shape) {
-        return;
     }
     if (i == n) {
         if (n == SHAPES_MAX) {
             return;
         }
-        n++;
+        e[n++][1] = 0;
+    } else if ((e[i][1] & of) == bits) {
+        return;
     }
     e[i][0] = id;
-    e[i][1] = shape;
+    e[i][1] = (e[i][1] & ~of) | bits;
     char path[512], tmp[520];
     snprintf(path, sizeof(path), "%sshapes.txt", hle_host_base_path());
     snprintf(tmp, sizeof(tmp), "%s.new", path);
@@ -2088,22 +2285,48 @@ static void shape_remember(uint32_t id, uint32_t shape)
     rename(tmp, path);
 }
 
+static void shape_remember(uint32_t id, uint32_t bits, uint32_t of)
+{
+    if (id) {
+        pthread_mutex_lock(&g_shapes_mx);
+        shape_write(id, bits, of);
+        pthread_mutex_unlock(&g_shapes_mx);
+    }
+}
+
 uint32_t nc_dev_nv2a_av_title_remembered(void)
 {
-    static uint32_t e[SHAPES_MAX][2];   /* (scratch: the file's lines, read each time) */
-    const unsigned n = shapes_read(e, SHAPES_MAX);
-    for (unsigned i = 0; i < n; i++) {
-        if (e[i][0] == g_title_id && (e[i][1] == 1 || e[i][1] == 2)) {
-            return e[i][1];
-        }
-    }
-    return 0;
+    return shape_line(g_title_id) & SHAPE_SAID;
 }
 
 void nc_dev_nv2a_av_title_set(uint32_t shape)
 {
+    static uint32_t id, written;        /* (a title sets the mode again and again) */
     __atomic_store_n(&g_av_title, shape, __ATOMIC_RELAXED);
-    shape_remember(g_title_id, shape);
+    if (shape && (id != g_title_id || written != shape)) {
+        id = g_title_id;
+        written = shape;
+        shape_remember(id, shape, SHAPE_SAID);
+    }
+}
+
+static void shape_boots(uint32_t id)
+{
+    __atomic_store_n(&g_av_drawn, shape_line(id) & ~SHAPE_SAID, __ATOMIC_RELAXED);
+}
+
+bool nc_dev_nv2a_av_drawn(bool wide_tv)
+{
+    return (__atomic_load_n(&g_av_drawn, __ATOMIC_RELAXED) & SHAPE_DRAWN(wide_tv)) != 0;
+}
+
+void nc_dev_nv2a_av_drawn_set(bool wide_tv, bool wide)
+{
+    if (wide != nc_dev_nv2a_av_drawn(wide_tv)) {
+        const uint32_t of = SHAPE_DRAWN(wide_tv);
+        __atomic_xor_fetch(&g_av_drawn, of, __ATOMIC_RELAXED);
+        shape_remember(g_title_id, wide ? of : 0, of);
+    }
 }
 
 uint32_t nc_dev_nv2a_av_title(void)
@@ -2441,6 +2664,10 @@ void nc_dev_nv2a_end(void)
     g_vblank_locked = false;
     g_vblank_timed = false;
     g_vblank_k = 0;
+    g_net_play = false;
+    g_net_till = 0;
+    g_fine_free = g_fine_n = g_fine_off = 0;
+    nc_speed_fine_set(0);
     g_cap_ns = 0;
     g_frame_due_ns = 0;
     g_trap_slot_ns = 0;
@@ -2453,8 +2680,8 @@ void nc_dev_nv2a_end(void)
     g_uncap_polls = 0;
     g_movie_reads = NULL;
     g_movie_seen = 0;
-    g_movie_ns = 0;
-    g_movie_was = false;
+    g_movie_ns = g_film_ns = 0;
+    g_movie_was = g_lifted = false;
     g_movie_logged = 0;
     memset(&g_cap_rf, 0, sizeof(g_cap_rf));
     g_cap_stall = 0;
@@ -2463,8 +2690,7 @@ void nc_dev_nv2a_end(void)
     g_mode_hz = 60;
     g_vblank_mul = 1;
     g_pal60_vblank = false;
-    g_shape_id = 0;
-    g_shape_written = 0;
+    __atomic_store_n(&g_av_drawn, 0, __ATOMIC_RELAXED);
     g_flip_given = 0;
     g_vb_stop = false;
     pthread_mutex_lock(&g_alarm.mu);

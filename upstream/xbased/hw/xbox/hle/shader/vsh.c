@@ -93,7 +93,8 @@ static void op_expr(Buf *b, const Nv2aVshOperation *o)
     case NV2AOP_MUL: put(b, "mulz("); I(0); put(b, ", "); I(1); put(b, ")"); break;
     case NV2AOP_ADD: put(b, "("); I(0); put(b, " + "); I(1); put(b, ")"); break;
     case NV2AOP_MAD:
-        put(b, "(mulz("); I(0); put(b, ", "); I(1); put(b, ") + "); I(2); put(b, ")");
+        put(b, g_hle_glsl_mulz_min ? "(madz(" : "(mulz("); I(0); put(b, ", "); I(1);
+        put(b, g_hle_glsl_mulz_min ? ", " : ") + "); I(2); put(b, g_hle_glsl_mulz_min ? "))" : ")");
         break;
     /* the dot products rounded once (ff.h HLE_NVDOT_GLSL) */
     case NV2AOP_DP3: put(b, "vec4(nvdot(vec4(("); I(0); put(b, ").xyz, 0.0), vec4(("); I(1);
@@ -158,13 +159,7 @@ static void out_write(Buf *b, const Nv2aVshOutput *o, const char *val, bool *fog
 }
 
 static const char k_lib[] =
-    HLE_NVDOT_GLSL
-    "vec4 mulz(vec4 a, vec4 b) {\n"
-    "  vec4 r = a * b;\n"
-    "  vec4 z = vec4(equal(a, vec4(0.0))) + vec4(equal(b, vec4(0.0)));\n"
-    "  return mix(r, vec4(0.0), greaterThan(z, vec4(0.0)));\n"
-    "}\n"
-    "vec4 dst4(vec4 a, vec4 b) { return vec4(1.0, a.y * b.y, a.z, b.w); }\n"
+    "vec4 dst4(vec4 a, vec4 b) { return vec4(1.0, mulz(a, b).y, a.z, b.w); }\n"
     "vec4 rcp4(float x) { return vec4(x == 0.0 ? uintBitsToFloat(0x7F800000u) : 1.0 / x); }\n"
     "vec4 rcc4(float x) {\n"
     "  float r = 1.0 / x;\n"
@@ -220,7 +215,7 @@ static void head(Buf *bp, const HleVshKey *k)
     if (k->wbuf) {      /* W-buffering: perspective-correct w for the depth */
         put(&b, "layout(location = 9) out float vW;\n");
     }
-    put(&b, "%s", k_lib);
+    put(&b, "%s%s%s", hle_mulz_glsl(), HLE_NVDOT_GLSL, k_lib);
     put(&b, "void main() {\n  vSnap = vec2(0.0);\n  vKey = vec3(0.0);\n");
     for (unsigned i = 0; i < 16; i++) {
         if (k->in_mask & (1u << i) && (k->cmp_mask >> i) & 1) {
@@ -712,10 +707,11 @@ static void tail(Buf *bp, const HleVshKey *k, bool fogw, bool carry, bool points
              * pass-through takes RCP of rhw, and rhw 0 (Otogi's title art)
              * would make w +inf and drop the primitive */
             "  if (isinf(w)) w = w > 0.0 ? uintBitsToFloat(0x5F800000u) : uintBitsToFloat(0xDF800000u);\n"
-            "  vec2 scr = oPos.xy;\n"
+            "  vec2 scr = oPos.xy;\n%s"
             HLE_SUBPIXEL_GLSL("scr", "w")
+            HLE_AA_CORNER_GLSL("scr")
             HLE_TEXEL_EDGE_GLSL("scr")
-            "  vec2 ndc = scr * pc.vp + vec2(-1.0, 1.0);\n");
+            "  vec2 ndc = scr * pc.vp + vec2(-1.0, 1.0);\n", points ? HLE_POINT_EDGE_GLSL("scr", "oPts.x") : "");
     /* The NV2A clips on the depth it tests: under W-buffering that is w (the
      * pixel stage's), and without a depth test nothing. The program's z then
      * must not clip the primitive (Forza's sky dome past the far plane, its

@@ -25,9 +25,11 @@
  * (GPL-3.0-or-later); FSR 1 is AMD's ffx_fsr1.h (MIT,
  * licenses/amd-fsr1.license.txt).
  *
- * The queue is the render thread's too (hle_vk_queue_lock): queue order
+ * The passes go by the render thread's queue (hle_vk_queue_lock): queue order
  * puts our reads of a frame after its writes, and the render thread's next
- * write of the slot after our reads (its barriers). The device table is the
+ * write of the slot after our reads (its barriers). The presents have one of
+ * their own where there is another (own_queue, present_queue), each behind its
+ * pass by its semaphore. The device table is the
  * presenter's own: the render thread's wraps its commands for
  * strip batching (batch.c). The surface follows the window: a new window
  * gets a new surface and swapchain, none drops them.
@@ -66,6 +68,7 @@
 
 #define T (g_ps.t)
 #define PS_FRAMES 3             /* the presenter's submits in flight */
+#define FEW_DRAWS 4             /* the most in a pass of the menus with HLE_QUIRK_NO_TILES */
 #define PS_IMAGES 3u            /* the window's images, where one present follows each picture */
 enum { SET_WINDOW, SET_FXAA, SET_EASU, SET_OSD, SET_DOWN, PS_SETS };  /* a frame's descriptor sets */
 #define PS_RAMP 1024            /* a frame's share of the ramp buffer (816 used) */
@@ -138,6 +141,7 @@ static struct {
     uint32_t repeats, want_imgs; /* hle_present_set_repeats, and the images they take */
     uint32_t most_imgs;         /* ... of those the surface gives */
     unsigned chain;             /* hle_present_chain */
+    bool compute;               /* its presents go by g_hvk.compute */
 #ifdef PRESENT_WAIT
     PFN_vkWaitForPresent2KHR wait2;
 #endif
@@ -274,52 +278,40 @@ static const char k_fs_bilinear[] =
     "void main() {\n"
     "  o = ramp(texture(u_tex, v_uv).rgb);\n"
     "}\n";
-/* Down: each window pixel covers extra.xy frame pixels (at most 6 a side
- * counted), each weighted by how much of it it covers: a box filter (on an
- * axis scaled up, 1 pixel wide: the same as bilinear). */
-static const char k_fs_area[] =
-    "void main() {\n"
-    "  vec2 size = vec2(textureSize(u_tex, 0));\n"
-    "  vec2 r = clamp(pc.extra.xy, vec2(pc.extra.z), vec2(6.0));\n"
-    "  vec2 lo = v_uv * size - 0.5 * r, hi = lo + r;\n"
-    "  ivec2 i0 = ivec2(floor(lo)), i1 = ivec2(ceil(hi)) - 1, top = ivec2(size) - 1;\n"
-    "  vec3 sum = vec3(0.0);\n"
-    "  float wsum = 0.0;\n"
-    "  for (int y = i0.y; y <= i1.y; y++) {\n"
-    "    float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));\n"
-    "    for (int x = i0.x; x <= i1.x; x++) {\n"
-    "      float w = (min(hi.x, float(x + 1)) - max(lo.x, float(x))) * wy;\n"
-    "      sum += w * texelFetch(u_tex, clamp(ivec2(x, y), ivec2(0), top), 0).rgb;\n"
-    "      wsum += w;\n"
-    "    }\n"
-    "  }\n"
-    "  o = ramp(sum / wsum);\n"
-    "}\n";
-/* Downsampling (into an image of ours, no ramp yet): each pixel the mean of
- * the extra.xy frame pixels it covers, up to 16 a side (8x down to 1x: 8),
- * each weighted by how much of it it covers. */
+/* The mean of the r frame pixels under this one, each weighted by how much of
+ * it is covered: a box filter. They are read two by two, a linear read
+ * between two at their weights: a quarter of the reads. */
 #define K_BOX_MEAN \
-    "vec3 box_mean() {\n" \
+    "vec3 box_mean(vec2 r) {\n" \
     "  vec2 size = vec2(textureSize(u_tex, 0));\n" \
-    "  vec2 r = clamp(pc.extra.xy, vec2(1.0), vec2(16.0));\n" \
-    "  vec2 lo = v_uv * size - 0.5 * r, hi = lo + r;\n" \
-    "  ivec2 i0 = ivec2(floor(lo)), i1 = ivec2(ceil(hi)) - 1, top = ivec2(size) - 1;\n" \
+    "  vec2 lo = v_uv * size - 0.5 * r, hi = lo + r, first = floor(lo);\n" \
+    "  ivec2 n = (ivec2(ceil(hi) - first) + 1) / 2;\n" \
     "  vec3 sum = vec3(0.0);\n" \
     "  float wsum = 0.0;\n" \
-    "  for (int y = i0.y; y <= i1.y; y++) {\n" \
-    "    float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));\n" \
-    "    for (int x = i0.x; x <= i1.x; x++) {\n" \
-    "      float w = (min(hi.x, float(x + 1)) - max(lo.x, float(x))) * wy;\n" \
-    "      sum += w * texelFetch(u_tex, clamp(ivec2(x, y), ivec2(0), top), 0).rgb;\n" \
-    "      wsum += w;\n" \
+    "  for (int y = 0; y < n.y; y++) {\n" \
+    "    for (int x = 0; x < n.x; x++) {\n" \
+    "      vec2 a = first + 2.0 * vec2(x, y);\n" \
+    "      vec2 one = min(hi, a + 1.0) - max(lo, a), two = max(min(hi, a + 2.0) - (a + 1.0), 0.0);\n" \
+    "      vec2 w = one + two;\n" \
+    "      sum += w.x * w.y * textureLod(u_tex, (a + 0.5 + two / w) / size, 0.0).rgb;\n" \
+    "      wsum += w.x * w.y;\n" \
     "    }\n" \
     "  }\n" \
     "  return sum / wsum;\n" \
     "}\n"
+/* Down: each window pixel covers extra.xy frame pixels, at most 6 a side
+ * counted (on an axis scaled up, 1 pixel wide: the same as bilinear). */
+static const char k_fs_area[] =
+    K_BOX_MEAN
+    "void main() {\n"
+    "  o = ramp(box_mean(clamp(pc.extra.xy, vec2(pc.extra.z), vec2(6.0))));\n"
+    "}\n";
+/* Downsampling (into an image of ours, no ramp yet): each pixel the mean of
+ * the extra.xy frame pixels it covers, up to 16 a side (8x down to 1x: 8). */
 static const char k_fs_down[] =
     K_BOX_MEAN
     "void main() {\n"
-    "  o = vec4(box_mean(), 1.0);\n"
+    "  o = vec4(box_mean(clamp(pc.extra.xy, vec2(1.0), vec2(16.0))), 1.0);\n"
     "}\n";
 /* The presets' input (hle_present_set_presets): the frame's part in sight
  * at the console's resolution, as downsampling's, through the display's
@@ -327,7 +319,7 @@ static const char k_fs_down[] =
 static const char k_fs_slin[] =
     K_BOX_MEAN
     "void main() {\n"
-    "  o = ramp(box_mean());\n"
+    "  o = ramp(box_mean(clamp(pc.extra.xy, vec2(1.0), vec2(16.0))));\n"
     "}\n";
 /* A CRT's look (hle_present_set_crt): the frame's lines as scanlines (a
  * gaussian beam across each source line, wider where brighter), a phosphor
@@ -907,6 +899,9 @@ static bool init(void)
 static struct { uint64_t at, id; uint32_t idx; } g_held[HELD_MOST];
 static unsigned g_nheld;
 static uint64_t g_at, g_sent;
+#define CALLS_KEPT 16
+static struct { uint64_t end, took; } g_call[CALLS_KEPT];   /* the driver's last calls (hle_present_calls) */
+static uint64_t g_calls;
 /* The presents' numbers, which grow from one swapchain to the next: the last
  * one's, the last handed over's, and the swapchain's first */
 static uint64_t g_pid, g_out, g_pid_first;
@@ -1001,6 +996,18 @@ static VkResult wait_passes(uint64_t v, uint64_t ns)
     return r;
 }
 
+/* The queue the presents go by */
+static VkQueue present_queue(void)
+{
+    return g_ps.compute ? g_hvk.compute : g_hvk.present;
+}
+
+/* One of their own (vkdev.c), this thread's alone */
+static bool own_queue(void)
+{
+    return present_queue() != g_hvk.queue;
+}
+
 /* Every submit of the presenter's done (the timeline), and with the queue
  * idle its presents' waits too: what a swapchain or image being replaced
  * may still be used by. */
@@ -1015,9 +1022,13 @@ static void idle(void)
         r = wait_passes(g_ps.submitted, 2000000000ull);
     } while (r == VK_TIMEOUT && !hle_vk_lost());
     hle_vk_check(r, "vkWaitSemaphores (present)");
-    hle_vk_queue_lock();
-    r = T.vkQueueWaitIdle(g_hvk.queue);
-    hle_vk_queue_unlock();
+    if (own_queue()) {
+        r = T.vkQueueWaitIdle(present_queue());     /* (this thread's alone) */
+    } else {
+        hle_vk_queue_lock();
+        r = T.vkQueueWaitIdle(g_hvk.queue);
+        hle_vk_queue_unlock();
+    }
     hle_vk_check(r, "vkQueueWaitIdle (present)");
 }
 
@@ -1318,6 +1329,9 @@ static bool make_swapchain(uint32_t w, uint32_t h, uint32_t top)
         hle_log("xbased-hle-back", "present: the window's surface can't be presented to");
         return false;
     }
+    if (!caps.maxImageExtent.width || !caps.maxImageExtent.height) {
+        return false;       /* (minimized: it has no size, and a swapchain needs one) */
+    }
     VkSurfaceFormatKHR fmts[32];
     uint32_t nf = 32;
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_hvk.phys, g_ps.surf, &nf, fmts);
@@ -1441,6 +1455,13 @@ static bool make_swapchain(uint32_t w, uint32_t h, uint32_t top)
             f->refused = false;
         }
     }
+    /* From the compute queue where the surface takes them. Steam's overlay
+     * draws its menu over them from there too (tried), and RivaTuner's notes
+     * name a renderer of its own for programs that present so. */
+    ok = VK_FALSE;
+    g_ps.compute = g_hvk.compute &&
+                   vkGetPhysicalDeviceSurfaceSupportKHR(g_hvk.phys, g_hvk.cfam, g_ps.surf, &ok) == VK_SUCCESS && ok;
+    const uint32_t fams[2] = { g_hvk.qfam, g_hvk.cfam };
     g_ps.shot_can = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
     VkSwapchainCreateInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_ps.surf,
@@ -1448,7 +1469,8 @@ static bool make_swapchain(uint32_t w, uint32_t h, uint32_t top)
         .imageExtent = { w, h }, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                       (g_ps.shot_can ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
-        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .imageSharingMode = g_ps.compute ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = g_ps.compute ? 2 : 0, .pQueueFamilyIndices = fams,
         .preTransform = tf, .compositeAlpha = ca,
         .presentMode = pm, .clipped = VK_TRUE, .oldSwapchain = old };
 #ifdef PRESENT_WAIT
@@ -1527,8 +1549,11 @@ static bool make_swapchain(uint32_t w, uint32_t h, uint32_t top)
     hle_log("xbased-hle-back", "present: swapchain %ux%u (the window %ux%u, turned %u degrees), %u images, format %d",
             w, h, g_ps.wsize.width, g_ps.wsize.height, g_turn * 90, ni, fmt.format);
 #else
-    hle_log("xbased-hle-back", "present: swapchain %ux%u (the window %ux%u), %u images, format %d", w, h,
-            g_ps.wsize.width, g_ps.wsize.height, ni, fmt.format);
+    hle_log("xbased-hle-back", "present: swapchain %ux%u (the window %ux%u), %u images, format %d%s", w, h,
+            g_ps.wsize.width, g_ps.wsize.height, ni, fmt.format,
+            g_ps.compute    ? ", its presents from the compute queue"
+            : g_hvk.compute ? ", its presents not taken from the compute queue"
+                            : "");
 #endif
     return g_ps.pipe[P_BILINEAR] != VK_NULL_HANDLE;
 }
@@ -2291,10 +2316,62 @@ unsigned hle_present_chain(void)
     return g_ps.chain;
 }
 
+#ifdef __ANDROID__
+/* The window keeps the last instant it was given for those after: this one
+ * for as soon as they can again (NATIVE_WINDOW_TIMESTAMP_AUTO) */
+#define ANY_TIME ((uint64_t)INT64_MIN)
+static bool g_tell, g_for_kept;
+static uint64_t g_for;
+
+bool hle_present_tell(bool on)
+{
+    g_tell = on && g_hvk.caps.display_timing;
+    return g_tell;
+}
+
+void hle_present_for(uint64_t ns)
+{
+    g_for = ns;
+}
+
+bool hle_present_told(HlePresentTold *t)
+{
+    static VkPastPresentationTimingGOOGLE s_past[32];
+    static uint32_t s_n, s_at;
+    static unsigned s_chain;
+    if (s_chain != g_ps.chain) {
+        s_chain = g_ps.chain;
+        s_n = s_at = 0;
+    }
+    for (;;) {
+        if (s_at == s_n) {
+            s_at = 0;
+            s_n = ARRAY_SIZE(s_past);
+            if (!g_tell || !g_ps.sc || T.vkGetPastPresentationTimingGOOGLE(g_hvk.dev, g_ps.sc, &s_n, s_past) < 0) {
+                s_n = 0;
+            }
+            if (!s_n) {
+                return false;
+            }
+        }
+        const VkPastPresentationTimingGOOGLE *p = &s_past[s_at++];
+        if ((int64_t)p->actualPresentTime > 0) {        /* (else never on: a newer one took its place) */
+            t->id = g_pid - (uint32_t)((uint32_t)g_pid - p->presentID);
+            t->on = p->actualPresentTime;
+            /* (it leaves out the whole refreshes it was there before) */
+            t->spare = (int64_t)p->presentMargin + (int64_t)(p->actualPresentTime - p->earliestPresentTime);
+            return true;
+        }
+    }
+}
+#endif
+
 uint64_t hle_present_id(void)
 {
 #ifdef PRESENT_WAIT
     return on_known() && g_ps.sc && g_pid >= g_pid_first ? g_pid : 0;
+#elif defined(__ANDROID__)
+    return g_tell ? g_pid : 0;
 #else
     return 0;
 #endif
@@ -2376,6 +2453,13 @@ uint64_t hle_present_sent(void)
     return g_sent;
 }
 
+uint64_t hle_present_calls(uint64_t n, uint64_t *end, uint64_t *took)
+{
+    *end = g_call[n % CALLS_KEPT].end;
+    *took = g_call[n % CALLS_KEPT].took;
+    return g_calls;
+}
+
 uint64_t hle_present_held_next(void)
 {
     return g_nheld ? g_held[0].at : 0;
@@ -2391,6 +2475,14 @@ void hle_present_held(uint64_t now)
     }
 }
 
+#ifdef XBASED_UWP
+void hle_present_held_later(uint64_t ns)
+{
+    for (unsigned i = 0; i < g_nheld; i++) {
+        g_held[i].at += ns;
+    }
+}
+#endif
 
 bool hle_present_each_refresh(void)
 {
@@ -2660,6 +2752,44 @@ static void ps_push(VkCommandBuffer cb, const float pc[8])
     T.vkCmdPushConstants(cb, g_ps.pl, st, 0, PS_PUSH, pc);
 }
 
+/* The pass open: what it draws into, and its draws so far */
+static struct {
+    VkRenderingInfo ri;
+    VkRenderingAttachmentInfo ca;
+    uint32_t draws;
+} g_pass;
+
+static void pass_begin(VkCommandBuffer cb, const VkRenderingInfo *ri)
+{
+    g_pass.ri = *ri;
+    g_pass.ca = *ri->pColorAttachments;
+    g_pass.ri.pColorAttachments = &g_pass.ca;
+    g_pass.draws = 0;
+    T.vkCmdBeginRendering(cb, ri);
+}
+
+/* A draw is about to go into the pass open. HLE_QUIRK_NO_TILES: a pass that
+ * has its four ends here, and another goes on over what it drew. */
+static void pass_draw(VkCommandBuffer cb)
+{
+    if (g_pass.draws >= FEW_DRAWS && hle_quirk(HLE_QUIRK_NO_TILES)) {
+        T.vkCmdEndRendering(cb);
+        const VkMemoryBarrier2 mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT };
+        const VkDependencyInfo di = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
+                                      .pMemoryBarriers = &mb };
+        T.vkCmdPipelineBarrier2(cb, &di);
+        g_pass.ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        g_pass.draws = 0;
+        T.vkCmdBeginRendering(cb, &g_pass.ri);
+    }
+    g_pass.draws++;
+}
+
 /* A quad of pipeline p over rect (clip space) into the rendering open, cut
  * to the pixels of `in`. */
 static void quad_in(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, VkPipeline p, VkImageView src,
@@ -2678,6 +2808,7 @@ static void quad_in(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, VkPipeli
     T.vkCmdSetScissor(cb, 0, 1, &sc);
     T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ps.pl, 0, 1, &ds, 0, NULL);
     ps_push(cb, pc);
+    pass_draw(cb);
     T.vkCmdDraw(cb, 4, 1, 0, 0);
 }
 
@@ -2712,7 +2843,7 @@ static void rendering_op(VkCommandBuffer cb, VkImageView v, uint32_t w, uint32_t
     all.offset.y = 0;
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = all,
                            .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca };
-    T.vkCmdBeginRendering(cb, &ri);
+    pass_begin(cb, &ri);
 }
 
 static void rendering(VkCommandBuffer cb, VkImageView v, uint32_t w, uint32_t h, bool clear)
@@ -2737,7 +2868,7 @@ static void img_pass_rect(VkCommandBuffer cb, PsFrame *f, VkDescriptorSet ds, Ps
     T.vkCmdEndRendering(cb);
     barrier(cb, t->img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hle_any_read());
 }
 
 /* A pass of pipeline p over all of image t from src (extra: the shader's
@@ -2796,7 +2927,7 @@ static bool sl_input(VkCommandBuffer cb, PsFrame *f, VkImageView src, const HleF
     if (hle_slang_frame(g_sl.run[SL_SIG], cb, g_sl.frames, out, &mo, vp, 1, 1, 60.0f)) {
         barrier(cb, g_sl.mid.img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hle_any_read());
         *out = mo;
     }
     return true;
@@ -3340,7 +3471,7 @@ uint32_t hle_ov_tex_from_screen(uint32_t *w, uint32_t *h)
             /* the frame's image: drawn and sampled before (ALL_COMMANDS), read
              * by the copy, then sampled again as it was */
             barrier(cb, g_ps.f.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hle_any_write(),
                     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
             barrier(cb, t->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
@@ -3654,7 +3785,7 @@ static void ov_targets(VkCommandBuffer cb, PsFrame *f, bool scene_ok, bool *vdon
             VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
                                    .renderArea = { { 0, 0 }, { t->w, t->h } }, .layerCount = 1,
                                    .colorAttachmentCount = 1, .pColorAttachments = &ca };
-            T.vkCmdBeginRendering(cb, &ri);
+            pass_begin(cb, &ri);
             const float pc[8] = { 2.0f / (float)t->w, 2.0f / (float)t->h, 0, 0, 0, 0, 0, 0 };
             ov_cmds(cb, f, i, end, id, g_ov.tpipe, t->w, t->h, pc, scene_ok);
             T.vkCmdEndRendering(cb);
@@ -3733,6 +3864,7 @@ static void ov_cmds(VkCommandBuffer cb, PsFrame *f, uint32_t from, uint32_t to, 
         sc = ps_rect(sc, iw, ih);
         T.vkCmdSetScissor(cb, 0, 1, &sc);
         T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ps.pl, 0, 1, &ds, 0, NULL);
+        pass_draw(cb);
         T.vkCmdDraw(cb, c->count, 1, c->first, 0);
     }
 }
@@ -3777,6 +3909,73 @@ static void wait_brief(uint64_t value)
     }
 }
 
+#ifdef PRESENT_WAIT
+/* A limiter holds vkQueuePresentKHR until its rate has room for one more
+ * (RivaTuner's, a driver's own), and a driver may until the display has. Where
+ * the presents share the render thread's queue (no other in the family, AMD's
+ * and Intel's: own_queue), its lock is held meanwhile, and that thread waits
+ * for it with the game's next work to send. So where the last calls were held
+ * the wait is ours, before the call and out of the lock, until the shortest
+ * time between two of them is almost over. One now and then goes without it,
+ * to see whether they still are. */
+#define HOLD_NS    2000000              /* a call that long was held, */
+#define HOLD_LEFT  1000000              /* what of it is left to the call, */
+#define HOLD_AGAIN 600                  /* and the calls until one goes without: twice as many each time it was held */
+static struct {
+    unsigned chain;                     /* the swapchain it is so for, */
+    uint64_t from;                      /* ... its first call */
+    uint64_t every;                     /* the calls held end this far apart (0: they aren't held) */
+    unsigned left, again;
+} g_hold;
+
+/* Before a call: how long it waited (ns); -1: the call to see by */
+static int64_t hold_wait(void)
+{
+    if (g_hold.chain != g_ps.chain) {
+        g_hold.chain = g_ps.chain;
+        g_hold.from = g_calls;
+        g_hold.every = 0;
+    }
+    if (!g_hold.every) {
+        unsigned held = 0;
+        uint64_t every = 0;
+        for (uint64_t i = g_calls - 1; g_calls >= g_hold.from + CALLS_KEPT && i > g_calls - CALLS_KEPT; i--) {
+            const uint64_t apart = g_call[i % CALLS_KEPT].end - g_call[(i - 1) % CALLS_KEPT].end;
+            held += g_call[i % CALLS_KEPT].took >= HOLD_NS;
+            every = !every || apart < every ? apart : every;
+        }
+        if (held < CALLS_KEPT * 3 / 4) {
+            return 0;
+        }
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
+        if (s_logged++ < 4) {
+            hle_log("xbased-hle-back", "present: the calls are held (%.1f ms from one to the next): waited for before them",
+                    every / 1e6);
+        }
+        g_hold.every = every;
+        g_hold.left = g_hold.again = HOLD_AGAIN;
+    }
+    if (!g_hold.left--) {
+        return -1;
+    }
+    const uint64_t now = mono_ns(), till = g_call[(g_calls - 1) % CALLS_KEPT].end + g_hold.every - HOLD_LEFT;
+    if (g_hold.every <= HOLD_LEFT || till <= now || till > now + g_hold.every) {
+        return 0;
+    }
+    const struct timespec ts = {(time_t)(till / 1000000000ull), (long)(till % 1000000000ull)};
+    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+    return (int64_t)(mono_ns() - now);
+}
+
+/* The call to see by took ns */
+static void hold_seen(int64_t ns)
+{
+    g_hold.from = g_calls;
+    g_hold.every = ns >= HOLD_NS ? g_hold.every : 0;
+    g_hold.left = g_hold.again = MIN(g_hold.again * 2, HOLD_AGAIN * 64);
+}
+#endif
+
 /* An image drawn, to the display */
 static VkResult hand_over(uint32_t idx, uint64_t id)
 {
@@ -3790,12 +3989,38 @@ static VkResult hand_over(uint32_t idx, uint64_t id)
     if (g_hvk.caps.present_wait) {
         pi.pNext = g_hvk.caps.present_wait == 1 ? (const void *)&id1 : &id2;
     }
+    const int64_t waited = own_queue() ? 0 : hold_wait();
+#else
+    const int64_t waited = 0;
 #endif
-    hle_vk_queue_lock();
+#ifdef __ANDROID__
+    const VkPresentTimeGOOGLE at = { .presentID = (uint32_t)id,
+                                     .desiredPresentTime = g_for ? g_for : g_for_kept ? ANY_TIME : 0 };
+    const VkPresentTimesInfoGOOGLE times = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
+                                             .swapchainCount = 1, .pTimes = &at };
+    if (g_tell || g_for_kept) {
+        pi.pNext = &times;
+        g_for_kept = g_for != 0;
+        g_for = 0;
+    }
+#endif
+    if (!own_queue()) {
+        hle_vk_queue_lock();
+    }
     const int64_t t0 = hle_now_ns();
-    const VkResult r = T.vkQueuePresentKHR(g_hvk.queue, &pi);
-    g_present_ns += hle_now_ns() - t0;
-    hle_vk_queue_unlock();
+    const VkResult r = T.vkQueuePresentKHR(present_queue(), &pi);
+    const int64_t took = hle_now_ns() - t0;
+    g_present_ns += took;
+    g_call[g_calls % CALLS_KEPT].end = mono_ns();
+    g_call[g_calls++ % CALLS_KEPT].took = (uint64_t)(took + MAX(waited, 0));
+#ifdef PRESENT_WAIT
+    if (waited < 0) {
+        hold_seen(took);
+    }
+#endif
+    if (!own_queue()) {
+        hle_vk_queue_unlock();
+    }
     g_out = id;
 #ifdef PRESENT_WAIT
 #ifdef __linux__
@@ -4101,18 +4326,20 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
             rendering_op(cb, g_ps.view[g_ps.idx], iw, ih, VK_ATTACHMENT_LOAD_OP_LOAD);
             shot_early = true;
         }
+        /* the corners' signs: a digit's size, and how far in they are, of
+         * the window's */
+        const float dgh = HLE_OSD_H, dgw = dgh * 0.62f * (float)wh / (float)ww, in = HLE_OSD_IN * (float)MIN(ww, wh);
+        const float cx = 1.0f - 2.0f * in / (float)ww, cy = 1.0f - 2.0f * in / (float)wh;
         if (g_osd > 0 && g_ps.pipe[P_OSD]) {
             /* top left, as many digits as the number has (two at least, four
              * at most), each 0.028 of the window's height wide */
-            const float dh = 0.045f, dw = dh * 0.62f * (float)wh / (float)ww;
             const int n = (int)(g_osd + 0.5f), cells = n >= 1000 ? 4 : n >= 100 ? 3 : 2;
-            float oc[8] = { -0.98f, -0.97f, -0.98f + (float)cells * dw * 2, -0.97f + dh * 2, g_osd, 0, (float)cells, 0 };
+            float oc[8] = { -cx, -cy, -cx + (float)cells * dgw * 2, -cy + dgh * 2, g_osd, 0, (float)cells, 0 };
             quad(cb, f, SET_OSD, g_ps.pipe[P_OSD], src, oc, iw, ih);
         }
         if (g_osd_ff && g_ps.pipe[P_OSD]) {
             /* fast forward on (#404): its sign top right, three digits wide */
-            const float dh = 0.045f, dw = dh * 0.62f * (float)wh / (float)ww;
-            float oc[8] = { 0.98f - 3 * dw * 2, -0.97f, 0.98f, -0.97f + dh * 2, 0, 1, 0, 0 };
+            float oc[8] = { cx - 3 * dgw * 2, -cy, cx, -cy + dgh * 2, 0, 1, 0, 0 };
             quad(cb, f, SET_OSD, g_ps.pipe[P_OSD], src, oc, iw, ih);
         }
         if (sl) {

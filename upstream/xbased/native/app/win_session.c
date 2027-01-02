@@ -32,6 +32,11 @@ bool xs_raise_taken(char *disc, size_t dn, char *opts, size_t on)
     (void)on;
     return false;
 }
+
+bool xs_raise_asked(void)
+{
+    return false;
+}
 #ifndef _WIN32
 void xs_wl_settle(void) {}
 #endif
@@ -101,7 +106,7 @@ bool xs_raise_taken(char *disc, size_t dn, char *opts, size_t on)
     return remove(p) == 0;
 }
 
-static bool raise_asked(void)
+bool xs_raise_asked(void)
 {
     char p[1200];
     path_of(p, sizeof(p), "dash.raise");
@@ -118,7 +123,7 @@ static bool raise_asked(void)
  * gone): the lock tried again while the ask waits, for 1.5 s at most. */
 static bool keep_asking(uint64_t since)
 {
-    if (!raise_asked() || SDL_GetTicks() - since >= 1500) {
+    if (!xs_raise_asked() || SDL_GetTicks() - since >= 1500) {
         return false;
     }
     SDL_Delay(50);

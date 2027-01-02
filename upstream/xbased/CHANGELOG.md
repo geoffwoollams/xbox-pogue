@@ -1,5 +1,312 @@
 # xbased changelog
 
+## 1.4.16 (2027-01)
+
+### Changes
+- On a touch screen, the light gun games can be played with the on-screen
+  controls. Touch outside the buttons to shoot there, or aim with the right
+  stick (#1003).
+- Halo: Combat Evolved's 60 fps patch draws the Warthog's wheels at their size
+  (#1002).
+- When a game crashes, xbased says so and goes back to the dashboard. It used to
+  stay on the last picture (#1006).
+- The lists of saved states show whole rows.
+- On phones with an Adreno 710, 720 or 722 and a Turnip driver, games are drawn
+  without tiles, which that driver has trouble with (#1001).
+
+### Fixes
+- Psi-Ops: The Mindgate Conspiracy crashed as it loaded a game saved with an
+  older version of xbased or on an Xbox (#1006).
+- Mercenaries, SSX Tricky, Grand Theft Auto III and The Warriors were squeezed
+  into 4:3 with the aspect ratio on Automatic and the console set to widescreen
+  (#347).
+- Full Spectrum Warrior's streets had no textures unless you zoomed in (#911).
+- The sign for Van Helsing's grappling hook never came up, and the first mission
+  couldn't go on (#992).
+- Magatama went white or purple with the sun in front (#453).
+- Crash Twinsanity could stop for some seconds and play its music out of order
+  from then on. It could happen to any game while the disk was busy (#693,
+  #713).
+- Some pieces of Mercenaries' map came out changed for others (#656).
+- TimeSplitters 2's backgrounds were drawn twice at a render scale above 1x.
+- Hitman: Contracts showed a green screen before each movie (#988).
+- Aggressive Inline's light when a skill goes up a level was missing (#138).
+- The ponds in Links 2004 reflected black instead of the sky.
+- The Punisher's loading screen had noise at the top after skipping a cutscene.
+
+## 1.4.15 (2027-01)
+
+### Changes
+- A soft light runs through whatever is selected in the menus. In the main menu
+  it carries on from the spark that leaves the logo.
+- The rows of every menu have the same text size and height.
+- Steel Battalion's panel is drawn like its real controller, with its three
+  blocks and its pedals.
+- Shortcuts on the controller can be L3 or R3 with any other button, or the two
+  of them together (#1000).
+- On Android, the Xbox's keyboard can go in one of the controller's slots, for
+  the games you can write in with one, such as Phantasy Star Online. Tap the
+  screen with three fingers to show it.
+- On Android, the Touch controls page shows a small phone with the controls to
+  scale. Their size, their visibility, L3 and R3 and a reset are on that page
+  too.
+- Spartan: Total Warrior has a 16:9 patch for its North American and Japanese
+  release (#990).
+- Some of the texts in Polish are better written (#993).
+
+### Fixes
+- On Windows with Intel graphics, parts of some games weren't drawn. Azurik had
+  no floor or walls (#981), Counter-Strike no houses (#996), Driver: Parallel
+  Lines no streets or cars, and the menus of Def Jam: Fight for NY were black
+  (#998).
+- Hitman: Blood Money's water, glow and edges looked blurry and blocky at a
+  render scale above 1x (#989).
+- The lights and shadows in Deus Ex: Invisible War ended in a straight edge
+  short of the walls (#953).
+- The soldiers of one of Halo 2's cutscenes were hidden behind the walls (#997).
+- Letters in ESPN NHL Hockey's menus and scores turned into plain blocks (#991).
+- Jet Set Radio Future froze in Roboy's training as soon as you painted a
+  graffiti (#868).
+
+## 1.4.14 (2026-12)
+
+### Changes
+- Every settings tab has its options under headings. LT and RT (Z and C on the
+  keyboard) jump from one to the next.
+- The Controls settings are tidied up. The sticks, the triggers, the face
+  buttons, the pressure and the vibration are in Controller settings, with a
+  picture of the controller that shows what you press.
+- Accessories has the two slots of player 1's controller, for the Communicator,
+  the memory unit or the USB keyboard.
+- The options for the mouse on a stick, the light gun's sight, a wheel's force
+  feedback and a light gun's vibration are on the screen where you assign that
+  player's buttons. A device on Automatic says which one it is.
+- Each trigger has its own dead zone and full press. Digital mode makes the
+  slightest press a full one, on either trigger or on both.
+- Each stick has its own inversion, and its options can be copied to the other
+  one. All the controller settings can go back to their defaults at once.
+- The face buttons' layout can be set for each game.
+- Fast forward goes as fast as your device can. The option for its speed is
+  gone.
+- On Android, the touch controls can be moved from the settings without a game
+  running.
+- Questions and notices are only as big as their text and buttons.
+
+### Fixes
+- With Back + Start as the menu shortcut, the same press could open the menu
+  and close it (#980).
+- With the Communicator, the memory unit and the USB keyboard all turned on,
+  the keyboard was left out without a word.
+- The Import dialog's texts didn't fit in their buttons in some languages.
+
+## 1.4.13 (2026-12)
+
+### Changes
+- A game's own settings have the output screen, the output device and the
+  Communicator's microphone, output and volume, which were only in the global
+  ones.
+- More options have a help text under the list. The sticks, the triggers, a
+  game's menu, its covers, its saved games and the search had none.
+- Screen crop has an even crop, which cuts the four sides at once and keeps the
+  picture's shape, and an option that turns every crop off.
+- The saved games can be seen as tiles, with each game's icon, name and blocks.
+  Back on the controller or V on the keyboard changes the view.
+- Each stick's options can go back to their defaults at once.
+
+### Fixes
+- In a game's covers, the help text of "Open its folder" was drawn over the
+  cover.
+
+## 1.4.12 (2026-12)
+
+### Changes
+- Audio output in Settings > Audio has the four settings of the console itself.
+  Mono and Dolby Surround (Pro Logic) join Stereo and 5.1.
+- You can choose the device the games are heard on, instead of always the
+  system's default. The Communicator has its own microphone, output and volume
+  in the same place.
+- Settings > Display lets you choose the screen xbased opens on.
+- Settings > Controls has a USB keyboard. It plugs your keyboard into the console,
+  for the games that take one, like Phantasy Star Online (#939).
+- Mods & patches is in sections. xbased's options, the patches that come with it,
+  the ones you add and the cheats each have their own (#976).
+- With a keyboard, Q and E are shown beside the tabs they turn, as LB and RB are
+  with a controller (#969).
+- Ultimate Spider-Man's 60 FPS patch reaches 60. It stayed at 59, with a hitch
+  every second (#965).
+
+### Fixes
+- With Hybrid shaders, characters and parts of a scene could flicker or go
+  missing for a moment while a new shader was being built. They look the same
+  now from the first picture, and the stops at new effects are much shorter.
+- Phones with the graphics driver Qualcomm puts in them have Hybrid shaders too,
+  so a new effect no longer stops the game while it's built.
+- Ski Racing 2005 and 2006 didn't answer the controller (#968).
+- The in-game menu could close by itself as soon as it was opened with Back and
+  Start (#980).
+- In the touch controls' editor, changes were lost if you left it with Back or
+  closed xbased instead of pressing Done. Fainter controls also kept looking the
+  same below 50% (#946).
+- Splinter Cell: Double Agent's logos and introductions went twice as fast with
+  its 60 FPS patch (#971).
+- Opening a savestate of a game that has been moved or deleted said that the game
+  was damaged. It says now that its file is missing.
+- The frame rate counter was cut off by the rounded corners of some phones (#942).
+- On a Mac, shader presets did nothing when xbased was opened from Finder (#984),
+  and the performance display said Linux instead of macOS (#985).
+
+## 1.4.11 (2026-12)
+
+### Changes
+- The pause menu's box is as tall as its options, with no empty space under them.
+- Fitting a high render scale to the screen is much lighter work for the
+  graphics card. Burnout 3 at 8x on an Xbox Series X goes from 46 to 51 frames
+  a second.
+- Games open sooner on an Xbox Series X|S. Ninja Gaiden Black opened right after
+  xbased took 22 seconds to get its shaders ready and takes 11 now.
+- Games run faster on phones with the graphics driver Qualcomm puts in them. On an
+  Adreno 660 at 2x Hitman: Blood Money goes from 32 to 38 frames a second, Juiced
+  from 48 to 56 and Blinx from 22 to 25.
+- X-Men Legends has a patch that takes away its limit of 49 frames a second, for
+  60 on the American disc and 50 on the French and German one (#966).
+- Far Cry Instincts has a 60 FPS patch for its European discs too.
+- Halo: Combat Evolved has nine cheats in Mods & patches, for its European disc
+  and version 9 of the American one (#970).
+- Hidden games have three modes in Settings > Interface. Show keeps them in the
+  list, Partial only says how many there are, as until now, and Hidden doesn't
+  say that either. To show or hide them from Games you press L3 and R3 together,
+  since one alone was easy to click by accident (#957).
+- HRTF filtering is always on and no longer in the settings. The console's sound
+  chip does it itself and games are mixed counting on it. `debug.hrtf=0` in
+  `xbased.ini` still turns it off.
+- The menus are drawn another way on an Adreno 710, 720 or 722 with a Turnip
+  driver, where they flashed black now and then (#946).
+
+### Fixes
+- The graffiti in Tony Hawk's American Wasteland came out as rows of dashes
+  (#949).
+- On a Mac, games that nearly fill the console's memory could slow down for
+  good, close or freeze. Baldur's Gate: Dark Alliance did all three (#941).
+- On a Mac, SSX Tricky looked stuck after the EA logo, because the film it plays
+  there ran about ten times slower than it should (#962). Other games could lose
+  speed on a Mac the same way.
+- Tomb Raider: Legend moved in uneven little steps, with a jump now and then
+  while it read from the disc. Other games that load as you play could lose
+  their even pace for an instant the same way.
+- On phone screens at 120 Hz every game moved unevenly, with pictures that stayed
+  too long or too short on the screen. It's as even as at 60 Hz now.
+- On phones, and on variable refresh screens in a game's first seconds, a game
+  could lose its even pace several times a second.
+- Far Cry Instincts moved unevenly all the time. The same fault made other
+  games lose their even pace for an instant.
+- On AMD graphics under Windows a picture could go out late while the next one
+  was being drawn. It was worst in games at 50 pictures a second, such as the
+  European Serious Sam and Republic Commando.
+- Serious Sam's camera took an uneven step now and then while turning.
+- On some phones a file just saved could look cut short to xbased. A state then
+  didn't load, and changing a game's render scale in its menu could end in
+  xbased's own menu.
+- A state copied to a phone could fail to load over a file that was there. On
+  Android, Linux and Mac so did old states of a game opened from a network folder,
+  if the game is a folder or a CHD.
+- After a hitch or a loading screen some games moved unevenly or answered the
+  controller later until their next scene. Burnout 3, Ninja Gaiden Black, Forza
+  Motorsport, Tony Hawk's Pro Skater 3 and Sonic Heroes among them.
+- Halo 2 could close by itself while loading a level.
+- Far Cry Instincts' movies were shown unevenly. xbased made hundreds of
+  pictures a second of them, which also wasted a phone's battery.
+- Far Cry Instincts' 60 FPS patch is made for the American release but was
+  offered on the European ones too, where it wrote into other code and did
+  nothing.
+- The first time something new came on screen a phone could stop for a quarter
+  of a second, as Splinter Cell did when its night vision went on. It's a few
+  hundredths now, and PCs gain from it as well.
+- On an Xbox Series X|S a game's new shaders could stop it for over half a second
+  as a scene came on screen. It's about a tenth now, with fewer hitches after it.
+- On an Xbox Series X|S a new level or a loaded state could also stop the game
+  for up to 0.4 seconds while its code was made ready. It's a few hundredths now,
+  and the other systems take a third less over it or better.
+- On an Xbox Series X|S a picture stayed too long or too short on the screen
+  now and then. It was worst in Halo 2 and Far Cry Instincts, and with the frame
+  rate on Up to 60.
+- xbased's clock ran a little fast on Windows and on the Xbox, by another amount
+  each time it started.
+- A state brought from another device closed some games as it loaded, Ninja
+  Gaiden Black among them, if the game had never been started on this one.
+- On phones with the graphics driver Qualcomm puts in them, parts of a scene
+  could go missing or flash dark. In Tomb Raider: Legend it was the light on the
+  ground as Lara walked.
+- With that driver Star Wars: Republic Commando had a square of noise in the
+  picture's top left corner.
+- With that driver some lights and shadows left dark bands on the ground, in Conker:
+  Live & Reloaded and Halo 2 among others.
+- On many phones with an Adreno GPU lines stayed one pixel thin at any render scale.
+  The frames of Metal Gear Solid 2's codec and Steel Battalion's sight were hard to
+  see.
+- On those phones fewer things go missing for a moment when a new place comes up,
+  and a single new effect doesn't hold the picture up.
+- A game opened with a click kept the mouse pointer on the screen until the mouse
+  moved (#955).
+- Some games froze at random for a second or longer, Advent Rising and Tomb
+  Raider: Legend among them. Blinx 2's movies could stop for half a minute (#936).
+- Conker: Live & Reloaded's helmets and bare skin turned pure white after a while
+  and stayed so in every chapter until xbased was closed (#954, #650).
+- In Top Spin a match could go on inside a small square after a replay, with the
+  rest of the screen frozen.
+- Some games that draw for a 4:3 screen were stretched to 16:9 with the console at
+  480p and widescreen, such as Dynasty Warriors 5 (Shin Sangoku Musou 4),
+  Morrowind, JSRF and Crimson Skies (#959).
+- The cutscenes of Halo: Combat Evolved shook with the 60 FPS patch for version 9
+  of the American disc. What the camera followed jumped back and forth, and the
+  mouths and the chapter titles went too fast (#972).
+- On an AMD graphics card the scoreboard of NFL 2K3 had no names, score or clock.
+- On an Xbox Series X|S games that draw in thousands of small pieces ran slow when
+  a lot was on screen, such as Dynasty Warriors 3 in its battles (#752). The same
+  went for phones with Qualcomm's own graphics driver, and for every system with a
+  widescreen patch on (#384).
+- With the frame rate set to Up to 60 or Unlocked some games' movies ran too fast,
+  twice as fast in Splinter Cell: Double Agent (#971). A movie keeps the console's
+  pace now, whichever player the game has.
+
+## 1.4.10 (2026-12)
+
+### Changes
+- Games stop far less when something new comes on screen and its shaders have
+  to be made, above all on AMD graphics such as the ROG Ally's. Halo 2, The
+  Godfather, From Russia with Love and Splashdown were the worst.
+- After any other pause in a game the picture goes on at once.
+- What a game copies to the console's temporary drives while you play is kept
+  in memory instead of being written to the disk. On phones and SD cards that
+  copying made games and their movies stutter. If a game leaves something there
+  for its next time, as Halo does with its levels, it's written once after you
+  close it.
+- What a game has read from its disc stays in memory too, and what comes next
+  is read ahead. It helps with network folders, SD cards, slow hard disks and
+  real discs.
+- Games in a network folder stop less while they open their files.
+- On a screen that isn't exactly 60 or 120 Hz the whole game goes at the
+  screen's pace, its sound and its movies too, so that everything moves evenly.
+  The difference is 2 % at most, and there's none while you play with other
+  consoles.
+- Screen orientation on Android can stay fixed. It's Automatic, Landscape or
+  Landscape, reversed, and the last two don't turn with the phone (#915).
+- The bar of an update goes on while it's being installed (#933).
+
+### Fixes
+- Games ran at half their speed on some NVIDIA graphics cards since 1.4.8, a
+  GeForce GTX 1660 SUPER among them (#938).
+- Games ran a little slow with a frame limit just under the screen's rate, like
+  the ones set in NVIDIA's panel for G-Sync.
+- Fable closed on Android with the latest Turnip drivers.
+- With the driver that Qualcomm phones come with, Fable showed white squares on
+  its ground and walls (#925) and its glow came and went.
+- If a shader crashes the graphics driver, the game is drawn with another one
+  from the next time on and goes past that point.
+- Project Gotham Racing 2 closed as a race was loading (#908).
+- White flashes in Tomb Raider: Legend.
+- Psychonauts lost its whole scene for a moment now and then.
+- The Memory page of the console's dashboard was slow with many saves (#937).
+
 ## 1.4.9 (2026-12)
 
 ### New
@@ -34,7 +341,7 @@
   Windows (#884, #920, #927).
 - NFL 2K3 stayed on a black screen (#507).
 - MechAssault 2 stopped at its fifth mission (#363).
-- RalliSport Challenge 2 froze at loading a stage on Android, Mac and the other
+- RalliSport Challenge 2 froze when loading a stage on Android, Mac and the other
   ARM versions (#935).
 - Tork: Prehistoric Punk could go black at its first scene (#764).
 - Shrek had rectangles around the leaves and their shadows (#919).

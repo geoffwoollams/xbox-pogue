@@ -120,6 +120,14 @@ extern MCPXAPUState *g_state; /* the one APU: the savestate section's */
 extern int g_apu_out_channels;
 extern int16_t g_apu_frame6[256][6];
 
+/* The six on the two analog wires, as the console's audio setting has them
+ * (fold.c): the setting (kernel.h's NC_AUDIO_*), a GP frame's six outputs
+ * into 32 samples of the EP frame, the voices' own mix, the run's end */
+void apu_fold_set(int setting);
+void apu_fold(int32_t s[6][NUM_SAMPLES_PER_FRAME], int16_t (*out)[2]);
+void apu_fold_voices(int16_t (*io)[2]);
+void apu_fold_reset(void);
+
 /* ---- the output device (out.c): 48 kHz 16-bit stereo, a ring of EP frames
  * (1024 bytes each) the frame thread fills and the device's callback drains */
 

@@ -14,6 +14,7 @@ static const struct {
 } k_opts[] = {
     {"nocache", "0"}, {"interpreters", NULL}, {"asyncbuild", NULL}, {"caps", NULL}, {"quirks", NULL},
     {"gpu", NULL},    {"gamma", "1"},         {"visible", "0"},     {"dsprec", "1"}, {"audiostats", "0"},
+    {"hrtf", "1"},
 };
 #define NOPTS (sizeof(k_opts) / sizeof(k_opts[0]))
 

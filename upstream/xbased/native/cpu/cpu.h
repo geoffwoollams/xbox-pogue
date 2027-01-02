@@ -126,24 +126,32 @@ typedef struct NcCpuConfig {
      * time: a block there looks whether its code is still what it was made
      * from each time it runs, and is made again where it isn't. */
     bool (*code_page)(void *opaque, uint32_t page_va);
+    /* Per guest page, not 0 where the memory manager has it mapped (NcVm's
+     * pte; optional): the translator reads code there without asking the
+     * host first, a system call for every block. */
+    const uint32_t *mapped;
     uint32_t idt_base; /* what SIDT reports */
     uint16_t idt_limit;
     uint32_t gdt_base; /* what SGDT reports */
     uint16_t gdt_limit;
     bool spin_waits;   /* spin-waits leave with NC_SYSOP_SPIN each pass */
 #if defined(__aarch64__)
-    /* host pages over 4 KiB: per guest page, the address of its view in the
-     * contiguous window when its host page isn't one block of RAM (vm.c
-     * nc_vm_grp_win), 0 for the rest; NULL with 4 KiB host pages */
-    const uint32_t *grp_win;
+    /* host pages over 4 KiB: per guest page, where it can be reached under
+     * its own protection alone (core/vm.h nc_vm_grp_own), 0 where it can't;
+     * NULL with 4 KiB host pages */
+    const uint64_t *grp_own;
+    /* the same hosts: whether the guest may read the page at va though the
+     * host page it is in is closed (its other pages', or in pieces): the
+     * host makes the accesses there, the translator's too (optional) */
+    bool (*grp_readable)(void *opaque, uint32_t va);
     bool grp_check_all;     /* every block made so (tests/native/cpu/a64diff.cpp -w) */
 #endif
 } NcCpuConfig;
 
 #if defined(__aarch64__)
-/* A guest access the host made for code at host_pc (a host page that isn't
- * one block of RAM, vm.c): the block it came from is made again with its
- * accesses through the window table once it takes them often. */
+/* A guest access the host made for code at host_pc (a host page a neighbour's
+ * protection closes, or that isn't one block of RAM: vm.c): the block it came
+ * from is made again with its accesses through grp_own once they come often. */
 void nc_cpu_grp_slow(NcCpu *cpu, uintptr_t host_pc);
 #endif
 
@@ -183,8 +191,9 @@ void nc_cpu_request_interrupt(NcCpu *cpu);
 void nc_cpu_cycle_offset_add(NcCpu *cpu, uint64_t ticks);
 /* The host cycle counter (CNTVCT), the ticks nc_cpu_cycle_offset_add takes. */
 uint64_t nc_cpu_host_cycles(void);
-/* The guest CPU's thread: its RDTSC goes n times as fast from now on. */
-void nc_cpu_tsc_rate(NcCpu *cpu, unsigned n);
+/* The guest CPU's thread: its RDTSC goes at this rate from now on (Q32: 1 << 32
+ * the console's own, core/irq.h nc_speed_q32). */
+void nc_cpu_tsc_rate(NcCpu *cpu, uint64_t rate);
 /* The guest's RDTSC count as the host's counter was at `at`, and setting it
  * (WRMSR's, a savestate's: the count goes on from there). */
 uint64_t nc_cpu_guest_tsc(NcCpu *cpu, uint64_t at);
@@ -221,6 +230,12 @@ bool nc_cpu_sample_pc(NcCpu *cpu, uintptr_t host_pc, uint32_t *eip);
  * makes the guest run from it when the signal handler returns. */
 NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext);
 void nc_cpu_fault_resume(NcCpu *cpu, void *ucontext);
+/* Whether such a fault is a translated instruction's, one that runs again
+ * from the frame those two leave: its EIP; nothing is written back yet. */
+bool nc_cpu_fault_restarts(NcCpu *cpu, const void *ucontext, uint32_t *eip);
+/* Whether the guest has its interrupts on (as nc_frame_if of its frame: the
+ * CPU's thread, any time) */
+bool nc_cpu_if(NcCpu *cpu);
 #ifdef XBASED_UWP
 /* the code written since it last ran executable again (core/jit_mem.h:
  * W^X on the Xbox), before a fault's handler goes back to it */

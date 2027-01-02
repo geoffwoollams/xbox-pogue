@@ -8,9 +8,11 @@ void (*nc_crash_hook)(void);
 #include "native/dev/dev.h"
 #include "native/dev/usb.h"
 #include "native/hle/hle_native.h"
+#include "native/core/memfs.h"
 #include "native/core/mmio.h"
 #include "native/core/mods.h"
 #include "native/core/xcheat.h"
+#include "hw/xbox/hle/mem/barrier.h"
 #include "hw/xbox/hle/prop.h"
 #include "native/net/net.h"
 #include "native/state/save.h"
@@ -179,6 +181,14 @@ static bool boot_failed(const char *why)
     return false;
 }
 
+#ifdef NC_VM_GROUPS
+/* NcCpuConfig.grp_readable */
+static bool core_grp_readable(void *opaque, uint32_t va)
+{
+    return g_nc_grp > 1 && nc_vm_grp_allows(((NcKernel *)opaque)->vm, va, false);
+}
+#endif
+
 bool nc_core_boot(NcCore *c, int disc_fd)
 {
     memset(c, 0, sizeof(*c));
@@ -312,11 +322,14 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         static const char cd[] = "\\Device\\CdRom0";
         static const char hd[] = "\\Device\\Harddisk0\\";
         if (!nc_state_read_info(g_loadstate, &info)) {
-            nc_hle_set_fatal(NC_FATAL_STATE, "the savestate can't be read");
+            nc_hle_set_fatal(NC_FATAL_STATE, "The savestate can't be read. Its file is missing or damaged.");
             return false;
         }
-        if ((!strncasecmp(info.xbe_path, cd, sizeof(cd) - 1) && info.xbe_path[sizeof(cd) - 1] == '\\') ||
-            !strncasecmp(info.xbe_path, hd, sizeof(hd) - 1)) {
+        const bool on_hd = !strncasecmp(info.xbe_path, hd, sizeof(hd) - 1);
+        if (disc_fd < 0 && !on_hd) {
+            return boot_failed("The game's file can't be opened.");
+        }
+        if ((!strncasecmp(info.xbe_path, cd, sizeof(cd) - 1) && info.xbe_path[sizeof(cd) - 1] == '\\') || on_hd) {
             snprintf(xbe_path, sizeof(xbe_path), "%s", info.xbe_path);
             snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", info.xbe_path);
         }
@@ -407,13 +420,15 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         .opaque = &c->kernel,
         .hook_query = core_hook_query,
         .code_page = core_code_page,
+        .mapped = c->vm.pte,
         .idt_base = c->kernel.idt_va,
         .idt_limit = 0x7FF,
         .gdt_base = c->kernel.gdt_va,
         .gdt_limit = NC_GDT_LIMIT,
         .spin_waits = spin_waits_on(),
 #ifdef NC_VM_GROUPS
-        .grp_win = nc_vm_grp_win(),
+        .grp_own = nc_vm_grp_own(),
+        .grp_readable = core_grp_readable,
 #endif
     };
     c->cpu = nc_cpu_create(&cfg, c->kernel.kpcr_va);
@@ -456,6 +471,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
     /* the disc into memory (#696): here, once the title's GPU is up, the
      * app's progress on the screen meanwhile */
     nc_disc_load_ram(&c->disc);
+    nc_disc_keep(&c->disc);
     return true;
 }
 
@@ -484,10 +500,11 @@ void nc_core_run(NcCore *c)
            first ? first->name : "-", threads);
 }
 
-/* Hooked guest addresses: the HLE GPU's functions and device-access sites. */
+/* Hooked guest addresses: the HLE GPU's functions, device-access sites and the
+ * title's first look for its controllers (dev/ohci.c). */
 static bool core_hook_query(void *opaque, uint32_t eip)
 {
-    return nc_x86mmio_is_site(eip) || nc_hle_hook_query(opaque, eip);
+    return nc_x86mmio_is_site(eip) || eip == nc_usb_asks_at || nc_hle_hook_query(opaque, eip);
 }
 
 /* Code a title writes over: translated code has to go when its guest bytes
@@ -689,6 +706,33 @@ unsigned nc_mmio_fault_top(uint32_t *eips, uint32_t *counts, unsigned max)
     return n;
 }
 
+/* The guest's access a fault is for, whose wait in the HLE an interrupt may
+ * cut short (hw/xbox/hle/mem/barrier.h HleGuestWait): the guest takes it at
+ * the access, its frame written back there, and the access runs again
+ * after it. */
+typedef struct FaultWait {
+    NcCore *c;
+    const void *uc;
+    int can;            /* whether its instruction can run again so; -1: not looked at */
+} FaultWait;
+/* The interrupts delivered at the last wait left so: one at least comes
+ * before the next is left */
+static uint64_t g_left_at = UINT64_MAX;
+
+static bool fault_irq_due(void *opaque)
+{
+    FaultWait *w = opaque;
+    NcKernel *k = &w->c->kernel;
+    if (w->can < 0) {
+        uint32_t eip;
+        /* (translated code's alone; a hooked instruction would have its hook
+         * twice) */
+        w->can = nc_cpu_fault_restarts(w->c->cpu, w->uc, &eip) && nc_cpu_if(w->c->cpu) &&
+                 !core_hook_query(k, eip);
+    }
+    return w->can && k->interrupts != g_left_at && nc_intr_due(k);
+}
+
 bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
 {
     if (sig == SIGILL) {
@@ -717,9 +761,11 @@ bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
     uint32_t grp_at;
     switch (nc_vm_grp_fault(&c->vm, info, ucontext, nc_hle_guest_stored, nc_hle_beside_stored, &grp_at)) {
     case 1:
-        if (nc_vm_grp_win_at(nc_vm_guest_of(&c->vm, info->si_addr))) {
-            nc_cpu_grp_slow(c->cpu, pc);    /* (a page with a view: its block may take it) */
+        if (nc_vm_grp_own_at(nc_vm_guest_of(&c->vm, info->si_addr))) {
+            nc_cpu_grp_slow(c->cpu, pc);    /* (its page has a view of its own: its block may take it) */
         }
+        return true;
+    case 3:
         return true;
     case 2:
         grp_si = *info;
@@ -757,8 +803,18 @@ bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
             }
         }
     }
-    if (nc_hle_dirty_fault(info, ucontext)) {
+    FaultWait fw = {c, ucontext, -1};
+    const HleGuestWait gw = {fault_irq_due, &fw};
+    const int tracked = nc_hle_dirty_fault(info, ucontext, &gw);
+    if (tracked != NC_DIRTY_NOT) {
         __atomic_fetch_add(&g_nc_faults_dirty, 1, __ATOMIC_RELAXED);
+        if (tracked == NC_DIRTY_LEFT) {
+            g_left_at = c->kernel.interrupts;
+            if (nc_cpu_fault_frame(c->cpu, ucontext)) {
+                nc_cpu_request_interrupt(c->cpu);
+                nc_cpu_fault_resume(c->cpu, ucontext);
+            }
+        }
         return true;
     }
     if (nc_mmio_fault(&c->vm, info, ucontext)) {
@@ -897,6 +953,9 @@ void nc_core_end(NcCore *c, bool relaunch)
     nc_dev_end();
     nc_core_end_step = "the kernel's reset";
     nc_kernel_end(&c->kernel);
+    if (c->xbe.fd > 0) {
+        nc_fs_close(c->xbe.fd);     /* (a hard disk program's file) */
+    }
     nc_core_end_step = "the core's reset";
     if (!relaunch) {
         nc_kernel_handoff_drop();
@@ -917,6 +976,7 @@ void nc_core_end(NcCore *c, bool relaunch)
     g_code_t0 = NULL;
     g_code_k = NULL;
     memset(g_mfs, 0, sizeof(g_mfs));
+    g_left_at = UINT64_MAX;
     __atomic_store_n(&g_nc_faults_dirty, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_nc_faults_mmio, 0, __ATOMIC_RELAXED);
     left_start(c);

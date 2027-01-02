@@ -5,11 +5,13 @@
  *
  * Where the host lets a page be writable and executable at once (Windows on
  * a PC, Linux) the memory is that, and nc_jit_writable / nc_jit_executable
- * do nothing. An Xbox app (UWP, the codeGeneration capability) may never
- * have both (W^X: VirtualProtectFromApp refuses PAGE_EXECUTE_READWRITE): the
- * code's pages are made writable before code is written there and
+ * do nothing. An Xbox app (UWP, the codeGeneration capability) is told it may
+ * never have both, but an Xbox Series X in Developer Mode gives them to
+ * VirtualProtectFromApp, and nc_jit_alloc asks it. Where it is refused (W^X)
+ * the code's pages are made writable before code is written there and
  * executable again before it runs, the pages written since kept as one
- * range and turned back in one call.
+ * range and turned back in one call: 23 us each time there, more than the
+ * CPU's translator takes for the block of code it is made for.
  */
 #ifndef NC_JIT_MEM_H
 #define NC_JIT_MEM_H
@@ -41,8 +43,8 @@ void nc_jit_forget(NcJit *j);
 void nc_jit_writable(NcJit *j, const void *p, size_t len);
 /* what was written runs from now on (W^X: those pages executable) */
 void nc_jit_executable(NcJit *j);
-/* true: the host keeps pages writable and executable apart (the Xbox) */
-bool nc_jit_wx(void);
+/* true: the host keeps p's page writable and executable apart */
+bool nc_jit_wx(const void *p);
 
 #ifdef __cplusplus
 }

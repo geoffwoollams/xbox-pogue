@@ -163,6 +163,21 @@ static const char *cxx_type(NcKernel *k, uint32_t rec, char *buf, size_t len)
     return buf;
 }
 
+/* The start of the text at s, a byte a character or two (an Unreal title
+ * throws a pointer to its message, UTF-16): how many characters go to out. */
+static unsigned text_at(const char *s, char *out, unsigned max)
+{
+    const unsigned step = s[0] && !s[1] ? 2 : 1;
+    unsigned n = 0;
+    while (n < max && s[n * step] >= 0x20 && s[n * step] < 0x7F && (step == 1 || !s[n * step + 1])) {
+        out[n] = s[n * step];
+        n++;
+    }
+    return n;
+}
+
+#define THROWN_TEXT 100u        /* characters shown of each */
+
 /* The object a C++ exception throws: its first words, and the text any of
  * them points at (error exceptions carry their message). */
 static void log_thrown(NcKernel *k, uint32_t obj)
@@ -170,23 +185,19 @@ static void log_thrown(NcKernel *k, uint32_t obj)
     if (!obj || nc_vm_phys(k->vm, obj) == UINT32_MAX || nc_vm_phys(k->vm, obj + 31) == UINT32_MAX) {
         return;
     }
-    char line[400];
+    char line[800], text[THROWN_TEXT];
     int n = snprintf(line, sizeof(line), "seh:   thrown object %08x:", obj);
     for (unsigned i = 0; i < 8; i++) {
         n += snprintf(line + n, sizeof(line) - (size_t)n, " %08x", rd(k, obj + 4 * i));
     }
-    for (unsigned i = 0; i < 8 && n < (int)sizeof(line) - 80; i++) {
-        const uint32_t p = rd(k, obj + 4 * i);
-        if (p < 0x10000 || nc_vm_phys(k->vm, p) == UINT32_MAX || nc_vm_phys(k->vm, p + 63) == UINT32_MAX) {
+    for (unsigned i = 0; i < 8 && n < (int)(sizeof(line) - THROWN_TEXT - 16); i++) {
+        const uint32_t p = rd(k, obj + 4 * i), last = p + 2 * THROWN_TEXT - 1;
+        if (p < 0x10000 || nc_vm_phys(k->vm, p) == UINT32_MAX || nc_vm_phys(k->vm, last) == UINT32_MAX) {
             continue;
         }
-        const char *s = nc_vm_host(k->vm, p);
-        unsigned len = 0;
-        while (len < 64 && s[len] >= 0x20 && s[len] < 0x7F) {
-            len++;
-        }
+        const unsigned len = text_at(nc_vm_host(k->vm, p), text, THROWN_TEXT);
         if (len >= 4) {
-            n += snprintf(line + n, sizeof(line) - (size_t)n, " [%u]\"%.*s\"", i, (int)len, s);
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " [%u]\"%.*s\"", i, (int)len, text);
         }
     }
     nc_log("xbased-native", "%s", line);

@@ -359,23 +359,60 @@ const char *nc_state_image_write(NcStateImage *img, const char *path)
     return err;
 }
 
-/* The file mapped whole (NULL: can't). */
+uint64_t nc_state_file_len(int fd, uint64_t said)
+{
+    char c;
+    if (pread(fd, &c, 1, (off_t)said) != 1) {
+        return said;                    /* its end, as it says */
+    }
+    /* there is a byte at lo, and none at hi */
+    uint64_t lo = said, hi = said + 4096;
+    while (pread(fd, &c, 1, (off_t)hi) == 1) {
+        lo = hi;
+        hi += hi - said;
+    }
+    while (hi - lo > 1) {
+        const uint64_t mid = lo + (hi - lo) / 2;
+        if (pread(fd, &c, 1, (off_t)mid) == 1) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return hi;
+}
+
+/* The file mapped whole (NULL: can't): read into memory where it has more
+ * than it says, which a map of it may not reach. */
 static const uint8_t *map_file(const char *path, size_t *len)
 {
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 16) {
-        if (fd >= 0) {
-            close(fd);
+    struct stat st = {0};
+    const uint64_t size = fd >= 0 && fstat(fd, &st) == 0 ? nc_state_file_len(fd, (uint64_t)st.st_size) : 0;
+    void *p = MAP_FAILED;
+    if (size >= 16 && size == (uint64_t)st.st_size) {
+        p = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
+    } else if (size >= 16) {
+        p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        for (uint64_t at = 0; p != MAP_FAILED && at < size;) {
+            const ssize_t n = pread(fd, (uint8_t *)p + at, (size_t)(size - at), (off_t)at);
+            if (n > 0) {
+                at += (uint64_t)n;
+            } else if (n == 0 || errno != EINTR) {
+                munmap(p, (size_t)size);
+                p = MAP_FAILED;
+            }
         }
-        return NULL;
+        nc_log("xbased-native-state", "%s has %llu bytes and says %llu: %s", path, (unsigned long long)size,
+               (unsigned long long)st.st_size, p != MAP_FAILED ? "read whole" : "not read");
     }
-    void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
+    if (fd >= 0) {
+        close(fd);
+    }
     if (p == MAP_FAILED) {
         return NULL;
     }
-    *len = (size_t)st.st_size;
+    *len = (size_t)size;
     return p;
 }
 

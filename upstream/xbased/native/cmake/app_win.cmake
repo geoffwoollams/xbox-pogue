@@ -12,6 +12,7 @@ set(NC_APP_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/app/win_aslr.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/win_session.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/win_game.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/app/screen.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/present.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/osd.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/presets.c"
@@ -72,9 +73,14 @@ elseif(NC_ANDROID)
   # libmain.so: SDL's Java activity (android/) loads it and calls its main;
   # SDL's JNI_OnLoad kept for the Java side's native methods
   add_library(xbased SHARED ${NC_APP_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/compat/android/android_app.c"
+                              "${CMAKE_CURRENT_SOURCE_DIR}/compat/android/android_sound.c"
+                              "${CMAKE_CURRENT_SOURCE_DIR}/compat/android/closed.c"
                               "${CMAKE_CURRENT_SOURCE_DIR}/app/touch.c"
+                              "${CMAKE_CURRENT_SOURCE_DIR}/app/touch_kbd.c"
                               "${CMAKE_CURRENT_SOURCE_DIR}/app/gpu_driver.c")
   target_link_options(xbased PRIVATE "-Wl,--undefined=JNI_OnLoad" "-Wl,-z,max-page-size=16384")
+  target_link_options(xbased PRIVATE "-Wl,--wrap=close,--wrap=fclose")   # (a written file's length: compat/android/closed.c)
+  target_link_libraries(xbased PRIVATE aaudio)      # (the chosen sound devices: compat/android/android_sound.c)
   # GPU drivers of the user's own (third_party/adrenotools, BSD-2): the loader
   # in libmain.so (app/gpu_driver.c, hle/host_native.c); its two hooks as
   # libraries of their own, which the driver's linker namespace loads by path
@@ -130,7 +136,7 @@ else()
 endif()
 # xbased's version, set here alone: the app's (xbased_version.h, from
 # app/version.h.in) and the executable's version information (xbased.rc)
-set(XBASED_VERSION 1.4.9)
+set(XBASED_VERSION 1.4.16)
 string(REPLACE "." "," XBASED_VERSION_RC "${XBASED_VERSION}")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/app/version.h.in" "${CMAKE_CURRENT_BINARY_DIR}/gen/xbased_version.h" @ONLY)
 if(NC_MACOS)

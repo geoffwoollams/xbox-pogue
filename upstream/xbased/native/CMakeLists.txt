@@ -221,6 +221,8 @@ add_library(xbased_native STATIC
   core/cheats.c
   core/xcheat.c
   core/memscan.c
+  core/hostmem.c
+  core/memfs.c
   core/core.c
   core/mmio.c
   core/irq.c
@@ -230,7 +232,9 @@ add_library(xbased_native STATIC
   dev/usb_hub.c
   dev/xid.c
   dev/communicator.c
+  dev/sounddev.c
   dev/xmu.c
+  dev/usbkbd.c
   dev/ohci.c
   dev/aci.c
   dev/nvnet.c
@@ -257,6 +261,7 @@ add_library(xbased_native STATIC
   kernel/io.c
   kernel/xc.c
   kernel/xc_crypto.c
+  kernel/save_addr.c
   kernel/save_mac.c
   kernel/save_sig.c
   kernel/kstate.c
@@ -274,7 +279,8 @@ target_compile_definitions(xbased_native PRIVATE HLE_HOST_TEST)
 # Zydis: the translator's, and the guest code the mods fit (app/mod_fit.c) on every host
 target_link_libraries(xbased_native PUBLIC nc_zydis xbased_hle xbased_apu nc_slirp ${NC_SYS_LIBS} z)
 target_compile_options(xbased_native PRIVATE -Wall -Wno-unused-parameter)
-target_sources(xbased_native PRIVATE core/cci_image.c core/chd_image.c core/fold_image.c core/nbd_image.c core/ram_image.c)
+target_sources(xbased_native PRIVATE core/cci_image.c core/chd_image.c core/fold_image.c core/nbd_image.c core/ram_image.c
+  core/disc_cache.c)
 
 # libchdr (NC_DEPS/libchdr, BSD-3, unmodified): CHD disc images
 # (core/chd_image.c), with its own LZMA, Zstandard and FLAC decoders and the

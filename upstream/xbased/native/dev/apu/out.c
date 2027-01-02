@@ -1,6 +1,6 @@
 /*
  * xbased native core — the APU's output: 48 kHz 16-bit stereo or 5.1 on an
- * SDL3 audio stream.
+ * SDL3 audio stream, on the device the settings chose (dev/sounddev.c).
  *
  * The frame thread pushes each EP frame (256 samples) into a ring; the
  * stream's callback drains it. One producer and one consumer, so the ring is
@@ -10,40 +10,27 @@
  * APU keeps its timing).
  */
 #include "native/dev/apu/apu_int.h"
+#include "native/dev/sounddev.h"
+#include "native/kernel/kernel.h"
 
 #include <SDL3/SDL.h>
-#ifdef XBASED_UWP
-#include "native/compat/uwp/uwp.h"
-#endif
 
 #define OUT_RATE 48000
-/* The channels out: 2, or 6 for 5.1 (nc_audio_set_channels: FL FR C LFE BL BR,
- * SDL's order and the Xbox's mixbins'); a sample frame: 16 bits each. */
+/* The channels out: 2, or 6 for 5.1 (nc_audio_set: FL FR C LFE BL BR, SDL's
+ * order and the Xbox's mixbins'); a sample frame: 16 bits each. */
 int g_apu_out_channels = 2;
 int16_t g_apu_frame6[256][6];
 #define OUT_FRAME_BYTES (2 * g_apu_out_channels)
 
-/* The channels out (2 or 6), before the APU starts (the run's audio=
- * option; back to 2 at the run's end): SDL mixes six down to the device's
- * speakers when it has fewer. */
-void nc_audio_set_channels(int n)
+/* The audio setting (kernel.h's NC_AUDIO_*), before the APU starts (the
+ * run's audio= option; stereo again at the run's end): 5.1's six channels,
+ * which SDL mixes down to the device's speakers when it has fewer, or two
+ * with the six folded as the setting has them (fold.c). */
+void nc_audio_set(int setting)
 {
-    g_apu_out_channels = n == 6 ? 6 : 2;
+    g_apu_out_channels = setting == NC_AUDIO_51 ? 6 : 2;
+    apu_fold_set(setting);
 }
-
-/* SDL's audio, started once for the process (kept: the output stream
- * lives as long). A start that failed is tried again by the next run. */
-#ifndef XBASED_UWP
-static bool g_audio_up;
-
-static bool audio_up(void)
-{
-    if (!g_audio_up) {
-        g_audio_up = SDL_InitSubSystem(SDL_INIT_AUDIO);
-    }
-    return g_audio_up;
-}
-#endif
 
 /* 5.1 on a device of one or two speakers (headphones, a TV): the APU's own
  * stereo, the six folded as the console's analog out folds them (gp_ep.c,
@@ -53,18 +40,11 @@ static bool audio_up(void)
  * plugged in later plays the folded pair. */
 void apu_out_fit_channels(void)
 {
-#ifndef XBASED_UWP
-    if (g_apu_out_channels != 6 || !audio_up()) {
-        return;
-    }
-    SDL_AudioSpec dev = {0};
-    if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev, NULL) &&
-        dev.channels > 0 && dev.channels <= 2) {
+    const int n = g_apu_out_channels == 6 ? nc_sound_channels(NC_SOUND_OUT) : 0;
+    if (n > 0 && n <= 2) {
         g_apu_out_channels = 2;
-        nc_log("xbased-apu", "5.1: the device has %d channel%s, the six folded to stereo here",
-               dev.channels, dev.channels == 1 ? "" : "s");
+        nc_log("xbased-apu", "5.1: the device has %d channel%s, the six folded to stereo here", n, n == 1 ? "" : "s");
     }
-#endif
 }
 
 static struct {
@@ -87,9 +67,19 @@ static struct {
     /* no device: the drain thread, the run's (joined at its stop) */
     pthread_t drain;
     bool drain_on, drain_stop;
-    /* the stream's shape as opened (the process's, with the stream) */
+    /* the stream (g_snd) there, and its shape as opened: the process's */
+    bool open;
     int open_channels, open_samples;
+    int fine;                /* nc_speed_fine as the stream plays it */
 } g_out = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+/* One stream, kept for the process (each run's open takes it over; a run of
+ * another shape opens a new one), moved by itself when its device changes
+ * (sounddev.c). Its callback asks for what the device will play next; the
+ * ring gives it, padded with silence. The volume is the front end's, kept
+ * too. */
+static NcSound g_snd;
+static float g_volume = 1.0f;
 
 int apu_out_queued(void)
 {
@@ -113,7 +103,7 @@ static void push(const void *frame, int bytes)
  * what is heard, cross faded (overlap and add). */
 #define FAST_FRAME 256
 #define FAST_HOP   1024
-#define FAST_KEEP  32768                /* a power of 2, over 2 * FAST_HOP * (16 - 1) */
+#define FAST_KEEP  65536                /* a power of 2, over 2 * FAST_HOP * (32 - 1) */
 
 static struct {
     unsigned n;
@@ -149,10 +139,28 @@ static void push_fast(const int16_t *frame, unsigned n)
     push(o, FAST_FRAME * 2 * ch);
 }
 
+/* The console a little faster or slower than its own speed (nc_speed_fine):
+ * the device takes its sound as much faster or slower, up to a third of a
+ * semitone higher or lower. (mu held) */
+static void play_fine(void)
+{
+    g_out.fine = nc_speed_fine();
+    SDL_AudioStream *st = nc_sound_hold(&g_snd);
+    if (st) {
+        SDL_SetAudioStreamFrequencyRatio(st, 1.0f + (float)g_out.fine / 1e6f);
+    }
+    nc_sound_release();
+}
+
 /* The frame thread's, a frame of 256 samples */
 void apu_out_push(const void *frame, int bytes)
 {
     const unsigned n = nc_speed();
+    if (nc_speed_fine() != g_out.fine) {
+        pthread_mutex_lock(&g_out.mu);
+        play_fine();
+        pthread_mutex_unlock(&g_out.mu);
+    }
     if (n > 1) {
         push_fast(frame, n);
         return;
@@ -233,14 +241,6 @@ static void fill(uint8_t *stream, int bytes)
     __atomic_sub_fetch(&g_out.inside, 1, __ATOMIC_RELEASE);
 }
 
-/* SDL follows the default device itself (a headset plugged in, the default
- * changed in Windows' settings): one stream, kept for the process (each
- * run's open takes it over; a run of another shape opens a new one). Its
- * callback asks for what the device will play next; the ring gives it,
- * padded with silence. The volume is the front end's, kept too. */
-static SDL_AudioStream *g_sdl;
-static float g_volume = 1.0f;
-
 /* The frames asked of the device at a time. 512 (10.7 ms), Windows's.
  *
  * PulseAudio sets its whole buffer as big as that and asks for it in
@@ -294,32 +294,17 @@ static void SDLCALL on_sdl(void *user, SDL_AudioStream *s, int additional, int t
     }
 }
 
-#ifdef XBASED_UWP
-static void stream_pause(bool on)
-{
-#ifdef XBASED_UWP
-    uwp_audio_pause(g_sdl, on);
-#else
-    if (on) {
-        SDL_PauseAudioStreamDevice(g_sdl);
-    } else {
-        SDL_ResumeAudioStreamDevice(g_sdl);
-    }
-#endif
-}
-
-#endif
 /* No device at all: the ring drained at the device's rate, without sound. */
 static void *drain_thread(void *arg)
 {
     static uint8_t buf[16384];      /* (scratch: one drain thread at a time) */
     const int len = MIN(g_out.samples * OUT_FRAME_BYTES, (int)sizeof(buf));
-    const int64_t period_ns = (int64_t)(len / OUT_FRAME_BYTES) * 1000000000LL / OUT_RATE;
+    const int64_t frames_ns = (int64_t)(len / OUT_FRAME_BYTES) * 1000000000LL / OUT_RATE;
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int64_t next = (int64_t)t0.tv_sec * 1000000000LL + t0.tv_nsec;
     while (!__atomic_load_n(&g_out.drain_stop, __ATOMIC_ACQUIRE)) {
-        next += period_ns;
+        next += frames_ns * 1000000 / (1000000 + nc_speed_fine());
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         const int64_t left = next - ((int64_t)now.tv_sec * 1000000000LL + now.tv_nsec);
@@ -331,24 +316,12 @@ static void *drain_thread(void *arg)
     return NULL;
 }
 
-static void stream_close(void)
-{
-#ifdef XBASED_UWP
-    uwp_audio_close(g_sdl);
-#else
-    SDL_DestroyAudioStream(g_sdl);
-#endif
-    g_sdl = NULL;
-}
-
 /* samples: the frames to ask the device for at a time, 0 its own choice.
  * Returns the bytes it takes at a time as far as known now (apu_out_takes
  * measures it). */
 int apu_out_open(int capacity_bytes, int samples, pthread_cond_t *wake)
 {
-#ifndef XBASED_UWP
-    const bool up = audio_up();
-#endif
+    nc_sound_up();      /* (device_samples looks at which system's it is) */
     if (!samples) {
         samples = device_samples();
     }
@@ -358,77 +331,41 @@ int apu_out_open(int capacity_bytes, int samples, pthread_cond_t *wake)
     g_out.wake = wake;
 
     pthread_mutex_lock(&g_out.mu);
-    if (g_sdl && (g_out.open_channels != g_apu_out_channels || g_out.open_samples != samples)) {
+    if (g_out.open && (g_out.open_channels != g_apu_out_channels || g_out.open_samples != samples)) {
         /* an earlier run's stream of another shape: a new one, as this run
          * opened it in a process of its own */
-        stream_close();
+        nc_sound_close(&g_snd);
+        g_out.open = false;
     }
-    if (!g_sdl) {
-        char frames[16];
-        snprintf(frames, sizeof(frames), "%d", samples);
-        SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames);
+    if (!g_out.open) {
         const SDL_AudioSpec spec = {SDL_AUDIO_S16LE, g_apu_out_channels, OUT_RATE};
         __atomic_store_n(&g_out.open_channels, g_apu_out_channels, __ATOMIC_RELAXED);
         g_out.open_samples = samples;
-#ifdef XBASED_UWP
-        /* the Xbox: XAudio2 (SDL's device never opens there, uwp_audio.c) */
-        g_sdl = uwp_audio_open(&spec, samples, on_sdl, NULL);
-#else
-        if (up) {
-            g_sdl = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, on_sdl, NULL);
-        }
-#endif
+        g_out.open = nc_sound_open(&g_snd, NC_SOUND_OUT, &spec, samples, on_sdl, NULL);
     }
+    play_fine();
     pthread_mutex_unlock(&g_out.mu);
     __atomic_store_n(&g_out.live, true, __ATOMIC_SEQ_CST);
-    if (!g_sdl) {
+    if (!g_out.open) {
         nc_log("xbased-apu", "no output stream (SDL: %s); draining without sound", SDL_GetError());
         g_out.drain_stop = false;
         apu_thread_start(&g_out.drain, "apu.drain", drain_thread, NULL, true);
         g_out.drain_on = true;
     } else {
+        SDL_SetAudioStreamGain(nc_sound_hold(&g_snd), g_volume);
+        nc_sound_release();
         pthread_mutex_lock(&g_out.mu);
         if (!g_out.app_paused) {
-#ifdef XBASED_UWP
-            stream_pause(false);
+            nc_sound_pause(&g_snd, false);
         }
-        SDL_SetAudioStreamGain(g_sdl, g_volume);
         pthread_mutex_unlock(&g_out.mu);
-#ifdef XBASED_UWP
-        nc_log("xbased-apu", "output stream: XAudio2, %d frames a buffer, %d channels", samples, g_apu_out_channels);
-#else
-        /* what the device gives: PipeWire runs every client at the graph's
-         * quantum, smaller than asked when another client or the system's
-         * settings want it (128 frames, 2.7 ms, on one Linux machine) */
-        const SDL_AudioDeviceID dev = SDL_GetAudioStreamDevice(g_sdl);
-        SDL_AudioSpec got = {0};
-        int got_frames = 0;
-        SDL_GetAudioDeviceFormat(dev, &got, &got_frames);
-        nc_log("xbased-apu", "output stream: %s (%s), %d frames a callback asked, %d channels; "
-                            "the device: %d frames a period, %d channels, %d Hz",
-               SDL_GetAudioDeviceName(dev), SDL_GetCurrentAudioDriver(), samples, g_apu_out_channels, got_frames,
-               got.channels, got.freq);
-#endif
-#else
-            SDL_ResumeAudioStreamDevice(g_sdl);
-        }
-        SDL_SetAudioStreamGain(g_sdl, g_volume);
-        pthread_mutex_unlock(&g_out.mu);
-        /* what the device gives: PipeWire runs every client at the graph's
-         * quantum, smaller than asked when another client or the system's
-         * settings want it (128 frames, 2.7 ms, on one Linux machine) */
-        const SDL_AudioDeviceID dev = SDL_GetAudioStreamDevice(g_sdl);
-        SDL_AudioSpec got = {0};
-        int got_frames = 0;
-        SDL_GetAudioDeviceFormat(dev, &got, &got_frames);
-        nc_log("xbased-apu", "output stream: %s (%s), %d frames a callback asked, %d channels; "
-                            "the device: %d frames a period, %d channels, %d Hz",
-               SDL_GetAudioDeviceName(dev), SDL_GetCurrentAudioDriver(), samples, g_apu_out_channels, got_frames,
-               got.channels, got.freq);
-#endif
+        char about[256];
+        nc_sound_about(&g_snd, about, sizeof(about));
+        nc_log("xbased-apu", "output stream: %d frames a callback asked, %d channels; the device: %s", samples,
+               g_apu_out_channels, about);
     }
 #if defined(__linux__)
-    if (g_sdl && driver_is("pulseaudio")) {
+    if (g_out.open && driver_is("pulseaudio")) {
         samples /= 4;
     }
 #endif
@@ -451,13 +388,10 @@ void apu_out_stop(void)
         g_out.drain_on = false;
     }
     pthread_mutex_lock(&g_out.mu);
-    if (g_sdl) {
-#ifdef XBASED_UWP
-        stream_pause(true);
-#else
-        SDL_PauseAudioStreamDevice(g_sdl);
-#endif
-        SDL_ClearAudioStream(g_sdl);
+    if (g_out.open) {
+        nc_sound_pause(&g_snd, true);
+        SDL_ClearAudioStream(nc_sound_hold(&g_snd));
+        nc_sound_release();
     }
     pthread_mutex_unlock(&g_out.mu);
 }
@@ -478,7 +412,7 @@ void apu_out_end(void)
     g_out.took_us = 0;
     g_out.measured = false;
     g_out.drain_stop = false;
-    g_apu_out_channels = 2;
+    nc_audio_set(NC_AUDIO_STEREO);
     memset(g_apu_frame6, 0, sizeof(g_apu_frame6));
 }
 
@@ -486,12 +420,12 @@ void apu_out_end(void)
  * game, #673), before or after it opens. */
 void nc_audio_set_volume(float v)
 {
-    pthread_mutex_lock(&g_out.mu);
+    SDL_AudioStream *st = nc_sound_hold(&g_snd);
     g_volume = v < 0 ? 0 : v > 2 ? 2 : v;
-    if (g_sdl) {
-        SDL_SetAudioStreamGain(g_sdl, g_volume);
+    if (st) {
+        SDL_SetAudioStreamGain(st, g_volume);
     }
-    pthread_mutex_unlock(&g_out.mu);
+    nc_sound_release();
 }
 
 /* The emulation paused (the window minimized, the front end's pause): the
@@ -500,16 +434,8 @@ void nc_audio_set_paused(bool on)
 {
     pthread_mutex_lock(&g_out.mu);
     g_out.app_paused = on;
-    if (g_sdl) {
-#ifdef XBASED_UWP
-        stream_pause(on);
-#else
-        if (on) {
-            SDL_PauseAudioStreamDevice(g_sdl);
-        } else {
-            SDL_ResumeAudioStreamDevice(g_sdl);
-        }
-#endif
+    if (g_out.open) {
+        nc_sound_pause(&g_snd, on);
     }
     pthread_mutex_unlock(&g_out.mu);
 }

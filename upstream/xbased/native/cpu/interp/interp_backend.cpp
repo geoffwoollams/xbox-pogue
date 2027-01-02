@@ -144,6 +144,16 @@ extern "C" NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext)
     return cpu->frame;
 }
 
+extern "C" bool nc_cpu_fault_restarts(NcCpu *cpu, const void *ucontext, uint32_t *eip)
+{
+    return false;       /* (an instruction of its own may be half done) */
+}
+
+extern "C" bool nc_cpu_if(NcCpu *cpu)
+{
+    return nc_frame_if(cpu->frame);
+}
+
 extern "C" void nc_cpu_fault_resume(NcCpu *cpu, void *ucontext)
 {
     siglongjmp(cpu->resume, 1);

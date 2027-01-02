@@ -11,6 +11,7 @@
 #ifndef HW_XBOX_HLE_SHADER_FF_H
 #define HW_XBOX_HLE_SHADER_FF_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -65,8 +66,8 @@ typedef struct HleFfPush {
     float mvp[16];                    /* 0-5 the fog left (vsh.c tail), 6 a wide line's
                                          half width (vk/draw.c line_quads), 7
                                          HLE_ZCLIP_INV_GLSL's, 8 and 9 HLE_ZRANGE_GLSL's
-                                         (under W-buffering HLE_WBUF_*_GLSL's); once a
-                                         matrix */
+                                         (7 to 9 under W-buffering HLE_WBUF_*_GLSL's), 10-15 the
+                                         interpreters' (uber.h); once a matrix */
     float vp[2];                      /* D3D screen pixels -> NDC: 2 aa / target w,
                                          -2 aa / target h, then + (-1, 1) (aa: the
                                          NV2A's antialiasing scale, else 1) */
@@ -74,7 +75,8 @@ typedef struct HleFfPush {
     uint32_t tex[HLE_FF_STAGES];      /* image index | sampler index << 16, bits
                                          28: HLE_TEX_SMOOTH2D, 29-30: HLE_TEX_CONV,
                                          31: HLE_TEX_NEAREST */
-    uint32_t tfactor;                 /* 0 (the texture stages' factor once) */
+    uint32_t tfactor;                 /* 1: a big 2D piece the interpreters draw read as a
+                                         stretched one (once the texture stages' factor) */
     uint32_t bumpl[3];                /* stages 1..3: BUMPENVLSCALE, LOFFSET (half
                                          pair) */
     float alpha_ref;                  /* ALPHAREF / 255 */
@@ -125,13 +127,21 @@ typedef struct HleFfPush {
     "  vec4 fog;\n  uint psc[20];\n  vec4 scr;\n  uvec4 bump;\n"
 #define HLE_PUSH_GLSL \
     "layout(push_constant, std430) uniform Push {\n" HLE_PUSH_MEMBERS_GLSL "} pc;\n"
-/* The same block where the push constants are smaller (128 bytes, Vulkan's minimum):
- * a storage buffer, std430 as well (vk/draw.c, set 3) */
+/* The same block, std430 as well, where the push constants are smaller (128
+ * bytes, Vulkan's minimum): in a buffer (vk/draw.c, set 3), a uniform one where
+ * the device takes that layout there. A phone's GPU has the words of a uniform
+ * buffer in its registers from the start of the draw, as push constants, and
+ * reads a storage buffer's from memory at each pixel: a full-screen picture
+ * took Qualcomm's own driver a tenth to a quarter less. */
+#define HLE_PUSH_UBO_GLSL \
+    "#extension GL_EXT_scalar_block_layout : require\n" \
+    "layout(set = 3, binding = 0, std430) uniform Push {\n" HLE_PUSH_MEMBERS_GLSL "} pc;\n"
 #define HLE_PUSH_SSBO_GLSL \
     "layout(set = 3, binding = 0, std430) readonly buffer Push {\n" HLE_PUSH_MEMBERS_GLSL "} pc;\n"
 
-/* The block in a storage buffer (set by the back end before any shader is made) */
-extern bool g_hle_push_ssbo;
+/* Where the block is (set by the back end before any shader is made) */
+typedef enum { HLE_PUSH_CONSTANTS, HLE_PUSH_UNIFORM, HLE_PUSH_STORAGE } HlePushIn;
+extern HlePushIn g_hle_push_in;
 
 /* A linear texture is addressed by texel within its own size (its image
  * rect), clamped, bordered or wrapped at its edges. One sampled from a larger
@@ -146,15 +156,18 @@ extern bool g_hle_push_ssbo;
  * clamp, 1 border, 2 wrap, 3 mirror), the stage's low bit in 28 and high bit
  * in 31, bit 29 set and 30 clear: as a float always a normal, finite number
  * (a driver may flush a denormal or quiet a NaN on its way through a float),
- * never 0. A coordinate outside the rect in border mode goes far outside the
+ * never 0. A coordinate past the rect in border mode goes far outside the
  * image, to the sampler's border colour; every mode ends kept half a texel of
  * the image (e: 0.5 over the resolution scale for a scaled surface) inside the
  * edges, so filtering never reaches a texel past them (a wrap's seam blends
- * with its edge texel instead of the opposite one). Emitted only for the keys
+ * with its edge texel instead of the opposite one). The left and top edges are
+ * the image's own, so a border there is left to the sampler, which filters it
+ * in: Magatama reads how much of the sun shows at a texture's very corner, a
+ * quarter of the texel and three of a black border. Emitted only for the keys
  * that ask (HlePshKey.vol's HLE_PSH_RECT, HLE_PSH_RECT4). */
 #define HLE_NVRECT_GLSL \
     "float nvaxis(float u, float n, uint m, float e) {\n" \
-    "  if (m == 1u && (u < 0.0 || u > n)) return -65536.0;\n" \
+    "  if (m == 1u) return u > n ? -65536.0 : min(u, n - e);\n" \
     "  if (m == 2u) u -= n * floor(u / n);\n" \
     "  else if (m == 3u) { u -= 2.0 * n * floor(u / (2.0 * n)); u = u < n ? u : 2.0 * n - u; }\n" \
     "  return clamp(u, e, n - e);\n" \
@@ -165,7 +178,7 @@ extern bool g_hle_push_ssbo;
     "}\n" \
     "vec2 nvrect(vec2 uv, float e) { return nvrectr(uv, floatBitsToUint(pc.fog.w), e); }\n"
 
-/* Mali (vk/quirks.h HLE_QUIRK_Z_EQ_W, set with g_hle_push_ssbo): a clip-space
+/* Mali (vk/quirks.h HLE_QUIRK_Z_EQ_W, set with g_hle_push_in): a clip-space
  * z equal to w corrupts the depth buffer (PPSSPP's EQUAL_WZ_CORRUPTS_DEPTH,
  * ARMSX2): the vertex shaders end by moving such a vertex a hair inside. */
 extern bool g_hle_glsl_zw;
@@ -204,9 +217,36 @@ extern bool g_hle_glsl_fognan;
 #define HLE_FOGNAN_VS_GLSL "  vFog = isnan(vFog) ? 1e30 : clamp(vFog, -1e18, 1e18);\n"
 #define HLE_FOGNAN_PS_GLSL "(isnan(fogf) || vFog > 1e20)"
 
+/* mulz(a, b), the vertex programs' product: 0 where either factor is,
+ * whatever the other. Mesa's compilers know the usual text for an instruction
+ * of their own. Where one can't compile that (HLE_QUIRK_MULZ_MIN) the smaller
+ * factor tells, against the smallest normal number, which they leave as it
+ * is, and madz(a, b, c) picks the whole sum the same way. */
+extern bool g_hle_glsl_mulz_min;
+const char *hle_mulz_glsl(void);
+
+/* The interpreters' pixel stage (uber.c): its registers an array and its
+ * colours 16-bit floats, for a GPU that indexes its own registers and runs
+ * more pixels at once the fewer a shader takes (HLE_QUIRK_REG_ARRAYS). Else a
+ * variable each, picked by a switch. */
+extern bool g_hle_glsl_regs;
+/* The interpreters' pixel stage: a border's own colour (psh.h HLE_PSH_BORDER),
+ * where the device's samplers can't give it (vk/vkdev.h HleCaps.border_two) */
+extern bool g_hle_glsl_border;
+/* ... and its full form's texture stages written out one after another instead of
+ * gone through in a loop (vk/quirks.h HLE_QUIRK_STAGE_LOOP) */
+extern bool g_hle_glsl_stages;
+
+/* ... and it reads all their vertex stage gives, used or not, for a driver that
+ * keeps each stage it compiled by itself and compiles the vertex one again for
+ * every set of its outputs the other reads (D3D12's: 1.1 to 1.8 s each on the
+ * Xbox Series X). */
+extern bool g_hle_glsl_allin;
+
 static inline const char *hle_push_glsl(void)
 {
-    return g_hle_push_ssbo ? HLE_PUSH_SSBO_GLSL : HLE_PUSH_GLSL;
+    return g_hle_push_in == HLE_PUSH_UNIFORM ? HLE_PUSH_UBO_GLSL :
+           g_hle_push_in == HLE_PUSH_STORAGE ? HLE_PUSH_SSBO_GLSL : HLE_PUSH_GLSL;
 }
 
 /* W-buffering (D3DRS_ZENABLE = D3DZB_USEW, NV2A z_perspective): the stored
@@ -253,6 +293,22 @@ static inline const char *hle_push_glsl(void)
     "    { precise float zq = " d " * uintBitsToFloat(0x33800000u);\n" \
     "      precise float zr = zq + uintBitsToFloat(max(floatBitsToUint(zq), 0x0C000000u) - 0x0C000000u);\n" \
     "      " out " = bitCount(uint(" d ")) == 1u ? uintBitsToFloat(floatBitsToUint(zr) + 1u) : zr; }\n"
+/* The pixel's depth at a 24-bit buffer's steps, `zo` of them on (a game's
+ * offset), where the host's image is a float one: to the nearest, as a GPU
+ * with such a buffer converts it (an RTX 4080's, measured). A draw whose
+ * depths go upside down through the clip volume (HLE_ZCLIP_INV_GLSL) comes
+ * out up to half a 2^-24 off. Until 1.4.10 the cut took the whole part, and
+ * near the eye such a draw landed a step under another at its own depth:
+ * NFL 2K3's scoreboard has its box drawn that way and its names, score and
+ * clock the plain one, LESSEQUAL, and on AMD's cards they were gone. */
+#define HLE_D24_CUT_GLSL(zo) \
+    "    float zd = clamp(roundEven(gl_FragCoord.z * 16777215.0 + " zo "), 0.0, 16777215.0);\n" \
+    HLE_D24_STEP_GLSL("zd", "gl_FragDepth")
+/* The CPU's */
+static inline float hle_d24_cut(float z, double zo)
+{
+    return (float)(fmin(fmax(rint((double)z * 16777215.0 + zo), 0.0), 16777215.0) / 16777215.0);
+}
 /* The clip z `out` whose division by w gives zn back: zn * w alone rounds,
  * and so does the rasterizer's division, and near the far plane a float
  * step is the 24-bit buffer's own step, so a depth could land a step or
@@ -316,7 +372,10 @@ extern bool g_hle_glsl_zinv;
  * and each partial sum, and in that same menu an icon's depth and its
  * face's (the same DP4 row over 924.19 and 924.28) came out the same
  * float, where the NV2A has them a step apart. A product past the float
- * range takes the plain dot. */
+ * range or of a NaN takes the plain sum of the products, each 0 where either
+ * factor is, as every one of the unit's: ESPN NHL Hockey leaves the third of
+ * its letters' texture coordinates unwritten, and a NaN there under a matrix's
+ * 0 took the letter with it (#991). After hle_mulz_glsl's text. */
 #define HLE_NVDOT_GLSL \
     "float nvdot(vec4 a, vec4 b) {\n" \
     "  precise vec4 p = a * b;\n" \
@@ -330,7 +389,7 @@ extern bool g_hle_glsl_zinv;
     "  t = s3 - s2;\n" \
     "  r += (s2 - (s3 - t)) + (p.w - t);\n" \
     "  precise float o = s3 + (r + ((e.x + e.y) + (e.z + e.w)));\n" \
-    "  return isnan(o) ? dot(a, b) : o;\n" \
+    "  return isnan(o) ? dot(mulz(a, b), vec4(1.0)) : o;\n" \
     "}\n"
 /* first in main (derivatives before any discard), stored last. The depth is
  * cut to the steps the console's buffer holds where the host's image has finer
@@ -351,18 +410,21 @@ extern bool g_hle_glsl_zinv;
     HLE_ZNORM_GLSL("wRaw", "wN") \
     "  float wDepth = clamp(wN, 0.0, 1.0);\n"
 /* The NV2A cuts no triangle at the near plane: its rasterizer leaves out the
- * samples nearer than CLIP_MIN one by one, which under W-buffering is a
- * distance (pc.mvp[2].x; 0: none are, as with its depth clamp on). D3D sets it
- * to the projection's near plane, and a title may set its own: The Matrix:
- * Path of Neo looks into its mirror from behind the wall it hangs on, 270
- * units from the eye being where its world begins, and the wall covered the
- * reflection (#924).
+ * samples nearer than CLIP_MIN and farther than CLIP_MAX one by one, which
+ * under W-buffering are distances (pc.mvp[2].x and pc.mvp[1].w; 0 and the
+ * largest float: none are, as with its depth clamp on). D3D sets them to the
+ * projection's planes, and a title may set its own: The Matrix: Path of Neo
+ * looks into its mirror from behind the wall it hangs on, 270 units from the
+ * eye being where its world begins, and the wall covered the reflection
+ * (#924); Halo 2 draws what is past its focus, blurs it, and then what is
+ * nearer over it, whose walls went on past there and covered the soldiers
+ * behind (#997).
  * Nor may the host cut them there: a triangle so cut has other corners, and a
  * Radeon 890M other depths all over it, than in a pass that doesn't cut it.
  * Halo 2 draws its ground with the clamp off and the soldiers' shadows on it,
  * EQUAL, with the clamp on: they flickered (#319). */
 #define HLE_WBUF_STORE_GLSL \
-    "  if (vW < pc.mvp[2].x) discard;\n" \
+    "  if (vW < pc.mvp[2].x || vW > pc.mvp[1].w) discard;\n" \
     "  gl_FragDepth = wDepth;\n"
 
 /* EQUAL depth passes that do not write (vk/draw.c eq_band) test LESSEQUAL
@@ -436,9 +498,22 @@ static inline float hle_scr_place(float v, float w)
     return w == 1.0f && v == __builtin_floorf(v) ? v : v - 0.03125f;
 }
 
+/* A point (size: its width) no wider than a pixel whose place v is on the edge
+ * between two: the NV2A draws the pixel to its right, and the one above it
+ * (the rule of a window whose y goes up), by its truncated place; a host draws
+ * either. Goes before HLE_SUBPIXEL_GLSL, whose 1/32 leaves it 1/64 inside that
+ * pixel's side. Magatama draws the sun's depth as a point at (1, 1) and reads
+ * it at (1, 0), then adds up how much of the scene is behind it with 64 points
+ * at (0, 1) and reads that at (0, 0), its flares' strength. Moved 1/32 like the
+ * vertices of a surface, the first point fell on the sum's own pixel, which so
+ * began full: the sun shone through walls and whitened the picture (#453). */
+#define HLE_POINT_EDGE_GLSL(v, size) \
+    "  if (" size " <= 1.0) " v " += vec2(equal(fract(" v "), vec2(0.0))) * vec2(0.046875, 0.015625);\n"
+
 /* Screen positions v (D3D screen pixels, after HLE_SUBPIXEL_GLSL) at a
  * resolution scale s > 1 (HleFfPush.flags bits 16-23; bit 12: the NV2A's
- * antialiasing, whose texels are its samples: not then). The NV2A covers a
+ * antialiasing, whose texels are its samples: not then, but for a draw
+ * placed at them, HLE_AA_CORNER_GLSL). The NV2A covers a
  * texel an edge's line passes through the centre of when it is a left or
  * top edge and not when right or bottom; scaled, such an edge crosses the
  * middle of the texel's s x s image pixels and covers about half of them.
@@ -476,6 +551,22 @@ static inline float hle_scr_place(float v, float w)
  * vk/draw.c), a point's square on its centre. The vertex stages declare
  * HLE_SNAP_OUT_GLSL and clear vSnap first. */
 #define HLE_TEXEL_EDGE_FLAG 4096u
+/* An antialiased draw where the NV2A samples it (HleCmdDraw.aa_corner: the
+ * antialiasing's flags without HLE_TEXEL_EDGE_FLAG). Without antialiasing it
+ * samples a pixel at its centre; with it, a pixel's samples are its corner
+ * and the points halfway across it from there, and D3D leaves the half pixel
+ * out of its screen offset (0.03125, not 0.53125), so that both ways put the
+ * same place of a scene on the same word of the buffer. Here each sample is
+ * a pixel of the target, tested at its centre: v goes to the target's own
+ * pixels, and the half pixel back in. Deus Ex: Invisible War fills its
+ * shadow volumes in 2 x 2 at half the frame's size, a quarter of the work,
+ * over the depth drawn without it; half a pixel up and left of the scene,
+ * the volume of a lit room, its faces a hair outside the walls and the
+ * floor, came out in front of the floor, and the light ended in a straight
+ * edge short of every wall (#953). */
+#define HLE_AA_CORNER_GLSL(v) \
+    "  if ((pc.flags & 20480u) == 16384u)\n" \
+    "    " v " = " v " * vec2(2.0, (pc.flags & 32768u) != 0u ? 2.0 : 1.0) + 0.5;\n"
 #define HLE_TEXEL_EDGE_GLSL(v) \
     "  { uint rsc = (pc.flags >> 16) & 255u;\n" \
     "    if (rsc > 1u && (pc.flags & 4096u) == 0u) {\n" \
@@ -670,9 +761,10 @@ static inline float hle_scr_place(float v, float w)
  * of gB's; gW the second places' weights, 0 along an axis no stage is read on
  * the console's grid; gOn: one is, along each (the same over a draw): the
  * places to be run. e: a console pixel's steps, in texels, squared. */
-#define HLE_2D_GLSL HLE_2D_GLSL_("vec2 gU[4], gX[4], gY[4];\nvec4 gP[4];\nfloat gL[4];\nbool gG[4];\n", "[s]")
-#define HLE_2D1_GLSL HLE_2D_GLSL_("vec2 gU, gX, gY;\nvec4 gP;\nfloat gL;\nbool gG;\n", "")
-#define HLE_2D_GLSL_(vars, ix) \
+#define HLE_2D_GLSL HLE_2D_GLSL_("vec2 gU[4], gX[4], gY[4];\nvec4 gP[4];\nfloat gL[4];\nbool gG[4];\n", "[s]", "")
+/* (gBig: a piece the interpreters read as a stretched one, whatever it reads) */
+#define HLE_2D1_GLSL HLE_2D_GLSL_("vec2 gU, gX, gY;\nvec4 gP;\nfloat gL;\nbool gG, gBig = false;\n", "", " || gBig")
+#define HLE_2D_GLSL_(vars, ix, big) \
     "layout(location = 22) noperspective in vec2 vSnap;\n" \
     "layout(location = 23) noperspective in vec3 vKey;\n" \
     vars \
@@ -723,7 +815,7 @@ static inline float hle_scr_place(float v, float w)
     "    return;\n" \
     "  }\n" \
     "  float n = min(e.x, e.y);\n" \
-    "  bvec2 c = greaterThanEqual(e, vec2(n > 1.5625 ? 1.0e30 : near && (pc.tex[s] & 0x10000000u) != 0u ? 1.0e-30 : 0.5625));\n" \
+    "  bvec2 c = greaterThanEqual(e, vec2(n > 1.5625" big " ? 1.0e30 : near && (pc.tex[s] & 0x10000000u) != 0u ? 1.0e-30 : 0.5625));\n" \
     "  gG" ix " = c.x || c.y; gF = gF && !(near && gG" ix ");\n" \
     "  gL" ix " = 0.5 * log2(max(max(e.x, e.y), 1.0e-20) / (r * r));\n" \
     "  vec2 h = 0.5 * r * inversesqrt(max(e, vec2(1.0))), m = clamp(vec2(0.0), gC + h, gD - h);\n" \

@@ -29,13 +29,32 @@ static __attribute__((format(printf, 2, 3))) void put(Buf *b, const char *fmt, .
     b->len += (size_t)n;
 }
 
-bool g_hle_push_ssbo;                   /* ff.h */
+HlePushIn g_hle_push_in;                /* ff.h */
 bool g_hle_glsl_zw;                     /* ff.h */
 bool g_hle_glsl_zclamp;                 /* ff.h */
 bool g_hle_glsl_zinv;                   /* ff.h */
 bool g_hle_glsl_fixed;                  /* ff.h */
 bool g_hle_glsl_lodb;                   /* ff.h */
 bool g_hle_glsl_fognan;                 /* ff.h */
+bool g_hle_glsl_mulz_min;               /* ff.h */
+bool g_hle_glsl_regs;                   /* ff.h */
+bool g_hle_glsl_border;
+bool g_hle_glsl_stages;
+bool g_hle_glsl_allin;                  /* ff.h */
+
+const char *hle_mulz_glsl(void)
+{
+#define TINY "lessThan(min(abs(a), abs(b)), vec4(uintBitsToFloat(0x00800000u)))"
+    return g_hle_glsl_mulz_min ?
+        "vec4 mulz(vec4 a, vec4 b) { return mix(a * b, vec4(0.0), " TINY "); }\n"
+        "vec4 madz(vec4 a, vec4 b, vec4 c) { return mix(a * b + c, c, " TINY "); }\n" :
+        "vec4 mulz(vec4 a, vec4 b) {\n"
+        "  vec4 r = a * b;\n"
+        "  vec4 z = vec4(equal(a, vec4(0.0))) + vec4(equal(b, vec4(0.0)));\n"
+        "  return mix(r, vec4(0.0), greaterThan(z, vec4(0.0)));\n"
+        "}\n";
+#undef TINY
+}
 
 size_t hle_glsl_fixed_slots(char *src, size_t cap)
 {

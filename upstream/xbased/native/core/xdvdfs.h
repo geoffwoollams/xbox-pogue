@@ -26,6 +26,7 @@ extern "C" {
 #define NC_DISC_OVERLAY 0xF0000000u
 
 typedef struct NcDiscOverlay NcDiscOverlay;
+typedef struct NcDiscFolders NcDiscFolders;
 
 typedef struct NcDisc {
     int fd;
@@ -33,6 +34,7 @@ typedef struct NcDisc {
     uint32_t root_sector;
     uint32_t root_size;
     NcDiscOverlay *ov;     /* NULL: the disc as it is */
+    NcDiscFolders *folders; /* the folders' tables read so far (NULL: none kept) */
 } NcDisc;
 
 typedef struct NcDiscFile {
@@ -62,6 +64,16 @@ void nc_disc_end(void);
 /* The image into memory before the title runs (#696, ram_image.h): the
  * parts the disc's files and folders take, when the app wants it. */
 void nc_disc_load_ram(NcDisc *d);
+/* The title's reads kept in memory from here on, until the disc is closed,
+ * and what comes next read ahead (disc_cache.h); nothing to do if all of it
+ * is there already. One disc at a time: the run's. */
+void nc_disc_keep(const NcDisc *d);
+/* These bytes of a file of the disc are in memory: read at once. */
+bool nc_disc_in_memory(const NcDisc *d, const NcDiscFile *f, uint64_t off, size_t len);
+
+/* For a thread with nothing to do: the next folder's table nobody has read
+ * yet, read and kept for the title's opens. False when none is left. */
+bool nc_disc_folder_ahead(const NcDisc *d);
 
 /* Finds a path such as "\\default.xbe" or "media/x.bin" (either slash,
  * case-insensitive). */

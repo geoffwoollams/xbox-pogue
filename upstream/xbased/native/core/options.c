@@ -7,6 +7,7 @@
 #include "native/core/mods.h"
 #include "native/core/xcheat.h"
 #include "native/hle/hle_native.h"
+#include "native/dev/usb.h"
 #include "native/kernel/kernel.h"
 #include "native/net/net.h"
 #include "native/state/save.h"
@@ -15,14 +16,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-void nc_audio_set_channels(int n);  /* dev/apu/out.c */
-void nc_apu_set_hrtf(bool on);      /* dev/apu/apu.c */
+void nc_audio_set(int setting);     /* dev/apu/out.c */
 
 /* The variables the options set for the parts that read them at boot (and
  * nc_options_apply's), as the process found them: each run's options start
  * from those, as a fresh process's would, not from the last run's. */
 static const char *const k_env[] = {
-    "NC_RAM_MB", "NC_ARC_REGION", "NC_PAD_MASK", "NC_VOICE", "NC_MU", "XBASED_HLE_UNCAP", "XBASED_HLE_FPSCAP",
+    "NC_RAM_MB", "NC_ARC_REGION", "NC_PAD_MASK", "NC_SLOTS", "NC_MU", "XBASED_HLE_UNCAP",
+    "XBASED_HLE_FPSCAP",
 };
 #define NENV (sizeof(k_env) / sizeof(k_env[0]))
 static bool g_env_kept;
@@ -45,6 +46,24 @@ static void env_as_found(void)
             unsetenv(k_env[i]);
         }
     }
+}
+
+/* The accessories in player 1's controller, read at boot (dev/ohci.c, and
+ * kernel/io.c for the memory unit's files) */
+static void slots_set(const int s[2])
+{
+    char t[32];
+    nc_slots_write(s, t, sizeof(t));
+    setenv("NC_SLOTS", t, 1);
+    setenv("NC_MU", s[0] == NC_SLOT_MU || s[1] == NC_SLOT_MU ? "1" : "0", 1);
+}
+
+static void slots_plug(int kind, const char *v)
+{
+    int s[2];
+    nc_slots_read(getenv("NC_SLOTS"), s);
+    nc_slots_plug(s, kind, atoi(v) != 0);
+    slots_set(s);
 }
 
 void nc_options_init(NcOptions *o)
@@ -136,20 +155,16 @@ bool nc_option(NcOptions *o, const char *arg)
         setenv("NC_ARC_REGION", v, 1);          /* a Chihiro board's region, read at boot (arcade/baseboard.c) */
     } else if ((v = value(arg, "pads="))) {
         setenv("NC_PAD_MASK", v, 1);            /* read by the USB at boot (ohci.c) */
-    } else if ((v = value(arg, "voice="))) {
-        /* the Communicator in player 1's controller (dev/communicator.c), read at boot */
-        if (atoi(v) != 0) {
-            setenv("NC_VOICE", "1", 1);
-        } else {
-            unsetenv("NC_VOICE");
-        }
+    } else if ((v = value(arg, "slots="))) {
+        int s[2];
+        nc_slots_read(v, s);
+        slots_set(s);
+    } else if ((v = value(arg, "voice="))) {    /* (these three from before slots=) */
+        slots_plug(NC_SLOT_VOICE, v);
     } else if ((v = value(arg, "mu="))) {
-        /* a memory unit in player 1's controller (dev/xmu.c), read at boot */
-        if (atoi(v) != 0) {
-            setenv("NC_MU", "1", 1);
-        } else {
-            unsetenv("NC_MU");
-        }
+        slots_plug(NC_SLOT_MU, v);
+    } else if ((v = value(arg, "usbkbd="))) {
+        slots_plug(NC_SLOT_KBD, v);
     } else if ((v = value(arg, "video="))) {
         o->video = (int64_t)strtoul(v, NULL, 16);
     } else if ((v = value(arg, "avpack="))) {
@@ -158,15 +173,17 @@ bool nc_option(NcOptions *o, const char *arg)
                      : !strcmp(v, "scart")  ? NC_AV_PACK_SCART
                                             : NC_AV_PACK_HDTV;  /* vga too: a Chihiro's own only (kernel/ex.c av_pack) */
     } else if ((v = value(arg, "audio="))) {
-        /* stereo, or 5.1: the console set to Dolby Digital and the games'
-         * six channels out (dev/apu/out.c) */
-        const bool surround = !strcmp(v, "5.1");
-        nc_kernel_set_audio(surround);
-        nc_audio_set_channels(surround ? 6 : 2);
-        nc_log("xbased-app", "audio %s", surround ? "5.1 (Dolby Digital)" : "stereo");
-    } else if ((v = value(arg, "hrtf="))) {
-        nc_apu_set_hrtf(atoi(v) != 0);          /* the 3D voices' HRTF filters (on by default) */
-        nc_log("xbased-app", "HRTF filtering %s", atoi(v) ? "on" : "off");
+        /* the console's own setting (dev/apu/fold.c), 5.1 its Dolby
+         * Digital: the games' six channels out (dev/apu/out.c) */
+        static const char *const names[] = {[NC_AUDIO_STEREO] = "stereo", [NC_AUDIO_MONO] = "mono",
+                                            [NC_AUDIO_SURROUND] = "surround", [NC_AUDIO_51] = "5.1"};
+        int setting = NC_AUDIO_51;
+        while (setting && strcmp(v, names[setting])) {
+            setting--;
+        }
+        nc_kernel_set_audio(setting);
+        nc_audio_set(setting);
+        nc_log("xbased-app", "audio %s", names[setting]);
     } else if ((v = value(arg, "pal60="))) {
         nc_kernel_set_pal60(atoi(v) != 0);      /* PAL titles at 60 Hz (default) or 50 */
     } else if ((v = value(arg, "lang="))) {

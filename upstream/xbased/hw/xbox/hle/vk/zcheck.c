@@ -93,8 +93,7 @@ static const char k_vs_flat[] =
  * float one's (shader/psh.c HLE_PSH_ZCUT), a game's offset with them */
 #define CUT_GLSL \
     "  { float zo = pc.z + pc.slope * max(abs(dFdx(gl_FragCoord.z)), abs(dFdy(gl_FragCoord.z))) * 16777215.0;\n" \
-    "    float zd = clamp(floor(gl_FragCoord.z * 16777215.0 + zo), 0.0, 16777215.0);\n" \
-    HLE_D24_STEP_GLSL("zd", "gl_FragDepth") "  }\n"
+    HLE_D24_CUT_GLSL("zo") "  }\n"
 
 /* Under W-buffering it makes the depth of the distance (ff.h HLE_WBUF_CALC_GLSL) */
 #define W_GLSL \

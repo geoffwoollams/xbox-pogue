@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -87,6 +88,13 @@ void nc_win_thread_priority(int level)
     } else if (level < 0) {
         pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     }
+#elif defined(__ANDROID__)
+    /* An app's threads may go before each other there. All of xbased's start
+     * with SDL's, the display's (-4), and the scheduler packs them on the few
+     * cores it has awake: one that woke waited up to 6 ms for the others'
+     * turns to end, with half of the four fast cores' time free. */
+    static const signed char nice[] = {10, -4, -4, -10};
+    setpriority(PRIO_PROCESS, (id_t)gettid(), nice[level + 1]);
 #else
     (void)level;    /* raising it needs privileges on Linux; the scheduler's default */
 #endif

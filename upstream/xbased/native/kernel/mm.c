@@ -51,6 +51,7 @@ typedef struct Region {
 
 static Region g_regions[MAX_REGIONS];
 static unsigned g_nregions;
+static uint32_t g_va_last;  /* the base of the region find_free goes on from, 0: none */
 
 typedef struct Contig {
     uint32_t va, size;
@@ -204,13 +205,43 @@ static bool range_free(uint32_t base, uint32_t size)
     return true;
 }
 
+/* The region next to an address, the first past it or the last before it.
+ * NULL: none. */
+static const Region *region_beside(uint32_t va, bool after)
+{
+    const Region *best = NULL;
+    for (unsigned i = 0; i < g_nregions; i++) {
+        const Region *r = &g_regions[i];
+        if (after ? r->base > va && (!best || r->base < best->base)
+                  : r->base < va && (!best || r->base > best->base)) {
+            best = r;
+        }
+    }
+    return best;
+}
+
+/* A region made below the one find_free goes on from, or up to 64 KiB past
+ * its end, is the one it goes on from next. */
 static Region *add_region(uint32_t base, uint32_t size, uint32_t protect, bool image)
 {
     if (g_nregions == MAX_REGIONS) {
         return NULL;
     }
+    const Region *last = region_at(g_va_last);
+    if (last && base / NC_PAGE <= (last->base + last->size - 1) / NC_PAGE + VA_GRAIN / NC_PAGE) {
+        g_va_last = base;
+    }
     g_regions[g_nregions] = (Region){base, size, protect, image};
     return &g_regions[g_nregions++];
+}
+
+static void remove_region(Region *r)
+{
+    if (r->base == g_va_last) {
+        const Region *before = region_beside(r->base, false);
+        g_va_last = before ? before->base : 0;
+    }
+    *r = g_regions[--g_nregions];
 }
 
 void nc_mm_note_image(uint32_t base, uint32_t size)
@@ -218,20 +249,48 @@ void nc_mm_note_image(uint32_t base, uint32_t size)
     add_region(base, nc_align_up(size, NC_PAGE), PAGE_READWRITE, true);
 }
 
+/* The 64 KiB boundary past region r, 0 unless size bytes are free there
+ * (spare: and more than those). */
+static uint32_t room_after(const Region *r, uint32_t size, bool spare)
+{
+    const uint32_t at = nc_align_up(r->base + r->size, VA_GRAIN);
+    const Region *next = region_beside(r->base, true);
+    const uint32_t end = next ? next->base : USER_HI;
+    return at < end && size + spare <= end - at ? at : 0;
+}
+
+/* Where a reservation at no address goes, by the console's kernel: past the
+ * last one made, and only without room there into the lowest hole that holds
+ * it, to go on from that one. Memory a title gave back stays unused for long
+ * that way, and titles with a pointer to some they gave back get along. With
+ * the lowest hole always, Jet Set Radio Future's tutorial stopped at its
+ * first graffiti: a buffer the game gives back twice had become the paint's
+ * vertex buffers in between (#868). */
 static uint32_t find_free(uint32_t size, bool top_down)
 {
-    size = nc_align_up(size, VA_GRAIN);
     if (top_down) {
         for (uint32_t va = (USER_HI - size) & ~(VA_GRAIN - 1); va >= USER_LO; va -= VA_GRAIN) {
             if (range_free(va, size)) {
                 return va;
             }
         }
-    } else {
-        for (uint32_t va = USER_LO; va + size <= USER_HI; va += VA_GRAIN) {
-            if (range_free(va, size)) {
-                return va;
-            }
+        return 0;
+    }
+    const Region *r = region_at(g_va_last);
+    uint32_t va = r ? room_after(r, size, true) : 0;
+    if (va) {
+        return va;
+    }
+    r = region_beside(0, true);
+    if (!r || size < r->base - USER_LO) {
+        g_va_last = 0;
+        return USER_LO;
+    }
+    for (; r; r = region_beside(r->base, true)) {
+        va = room_after(r, size, false);
+        if (va) {
+            g_va_last = r->base;
+            return va;
         }
     }
     return 0;
@@ -463,7 +522,7 @@ static uint64_t NtAllocateVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t 
         nc_log("xbased-native-mm", "commit %08x+%x: out of physical memory (%u KiB free)", base, size,
                nc_vm_free_bytes(k->vm) >> 10);
         if (reserved) {
-            g_nregions--;   /* the reservation this call made goes with it */
+            remove_region(&g_regions[g_nregions - 1]);  /* the reservation this call made goes with it */
         }
         return NC_STATUS_NO_MEMORY;
     }
@@ -509,18 +568,24 @@ static uint64_t NtFreeVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
         if (end > r_end) {
             return 0xC000001Au; /* STATUS_UNABLE_TO_FREE_VM */
         }
-        if (base > r->base && end < r_end && !add_region(end, r_end - end, r->protect, false)) {
+        if (base > r->base && end < r_end && g_nregions == MAX_REGIONS) {
             return NC_STATUS_NO_MEMORY;
         }
         size = end - base;
         decommit(k, base, size);
         if (base > r->base) {
             r->size = base - r->base;
+            if (end < r_end) {
+                add_region(end, r_end - end, r->protect, false);
+            }
         } else if (end < r_end) {
+            if (g_va_last == r->base) {
+                g_va_last = end;
+            }
             r->base = end;
             r->size = r_end - end;
         } else {
-            *r = g_regions[--g_nregions];
+            remove_region(r);
         }
     } else if (a[2] & MEM_DECOMMIT) {
         uint32_t end = size ? nc_align_up(base + size, NC_PAGE) : r->base + r->size;
@@ -1084,6 +1149,20 @@ static Contig *contig_holding(uint32_t va)
     return NULL;
 }
 
+uint32_t nc_mm_contig_of_size(uint32_t size)
+{
+    uint32_t va = 0;
+    for (unsigned i = 0; i < g_ncontig; i++) {
+        if (g_contig[i].size == size) {
+            if (va) {
+                return 0;
+            }
+            va = g_contig[i].va;
+        }
+    }
+    return va;
+}
+
 static void contig_free(NcKernel *k, uint32_t va, uint32_t ra)
 {
     Contig *c = contig_at(va);
@@ -1140,6 +1219,10 @@ static uint64_t MmAllocateContiguousMemory(NcKernel *k, NcFrame *f, const uint32
     return contig_alloc(k, a[0], 0, 0, NC_PAGE, PAGE_READWRITE, caller_of(k, f), true);
 }
 
+/* A picture of D3D's own: on a tile's 16 KiB, 640x480 of 16 bits at least */
+#define TILE_ALIGN 0x4000u
+#define PICTURE_LEAST (640u * 480 * 2)
+
 /* MmAllocateContiguousMemoryEx(NumberOfBytes, LowestAcceptableAddress,
  *   HighestAcceptableAddress, Alignment, ProtectionType). The bounds are page
  * frames, as the kernel's: the lowest address's page rounded up, the highest
@@ -1152,6 +1235,9 @@ static uint64_t MmAllocateContiguousMemory(NcKernel *k, NcFrame *f, const uint32
  * a hang before the title screen). */
 static uint64_t MmAllocateContiguousMemoryEx(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
+    if (a[3] == TILE_ALIGN && a[0] >= PICTURE_LEAST) {
+        nc_kernel_av_device(k, f, false);
+    }
     uint32_t hi = a[2] >= k->vm->ram_size - 1 ? 0 : (a[2] | (NC_PAGE - 1)) + 1;
     /* (the hidden memory only for a block the title takes anywhere: past
      * RAM's end and the hidden memory's too) */
@@ -1539,6 +1625,7 @@ static void gpu_instance_give_back(NcKernel *k, uint32_t pa, uint32_t len)
 static uint64_t MmClaimGpuInstanceMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     const uint32_t pad = NC_GPU_PAD;
+    nc_kernel_av_device(k, f, true);
     if (a[1]) {
         nc_vm_wr32(k->vm, a[1], pad);
     }
@@ -1634,6 +1721,7 @@ void nc_mm_end(bool relaunch)
 {
     memset(g_regions, 0, sizeof(g_regions));
     g_nregions = 0;
+    g_va_last = 0;
     memset(g_contig, 0, sizeof(g_contig));
     g_ncontig = 0;
     memset(g_page_prot, 0, sizeof(g_page_prot));
@@ -1682,6 +1770,7 @@ void nc_mm_register(NcKernel *k)
 typedef struct NcMmState {
     uint32_t nregions, ncontig, nkept, gpu_instance_end;
     uint32_t nro; /* runs of pages the title made read-only (v3) */
+    uint32_t va_last; /* g_va_last (v4) */
 } NcMmState;
 
 /* A run of pages the title made read-only (nc_vm_guest_ro). */
@@ -1723,7 +1812,7 @@ static uint32_t ro_runs(const NcVm *vm, RoRun *ro)
 bool nc_mm_state_save(NcBuf *b)
 {
     const NcVm *vm = nc_state_kernel()->vm;
-    NcMmState st = {g_nregions, g_ncontig, g_nkept, g_gpu_instance_end, ro_runs(vm, NULL)};
+    NcMmState st = {g_nregions, g_ncontig, g_nkept, g_gpu_instance_end, ro_runs(vm, NULL), g_va_last};
     RoRun *ro = st.nro ? calloc(st.nro, sizeof(*ro)) : NULL;
     if (st.nro && !ro) {
         return false;
@@ -1736,6 +1825,22 @@ bool nc_mm_state_save(NcBuf *b)
     nc_recs_put(b, &nc_rec_RoRun, ro, sizeof(RoRun), st.nro);
     free(ro);
     return true;
+}
+
+/* What g_va_last most likely was in a state that doesn't have it: the region
+ * with the most room past it. */
+static uint32_t most_room(void)
+{
+    uint32_t base = 0, most = 0;
+    for (unsigned i = 0; i < g_nregions; i++) {
+        const Region *r = &g_regions[i], *next = region_beside(r->base, true);
+        const uint32_t room = (next ? next->base : USER_HI) - (r->base + r->size);
+        if (room > most) {
+            most = room;
+            base = r->base;
+        }
+    }
+    return base;
 }
 
 bool nc_mm_state_load(NcRd *r, unsigned v)
@@ -1753,6 +1858,7 @@ bool nc_mm_state_load(NcRd *r, unsigned v)
     nc_recs_get(r, &nc_rec_Contig, g_contig, sizeof(g_contig[0]), st.ncontig, v);
     nc_recs_get(r, &nc_rec_KeptRange, g_kept, sizeof(g_kept[0]), st.nkept, v);
     g_nregions = st.nregions;
+    g_va_last = v < 4 ? most_room() : st.va_last;
     g_ncontig = st.ncontig;
     g_nkept = st.nkept;
     g_gpu_instance_end = st.gpu_instance_end;

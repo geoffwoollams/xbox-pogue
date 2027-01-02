@@ -84,9 +84,21 @@ void nc_usb_hub_state_set(NcUsbDev *hub, const NcUsbHubState *s);
 NcUsbDev *nc_usb_hub_child(NcUsbDev *hub, unsigned port);
 void nc_usb_hub_port_changed(NcUsbDev *hub, unsigned port);
 
+/* What player 1's controller has in its two slots (slots=, ohci.c): one of
+ * each kind at most, read from and written as "voice,mu" (none, voice, mu,
+ * keyboard); nc_slots_plug puts one in or takes it out, as the options from
+ * before the slots did (voice=, mu=, usbkbd=): the Communicator first, then
+ * the memory unit, then the keyboard, as many as fit. */
+enum { NC_SLOT_NONE, NC_SLOT_VOICE, NC_SLOT_MU, NC_SLOT_KBD, NC_SLOT_KINDS };
+void nc_slots_read(const char *v, int slot[2]);
+void nc_slots_write(const int slot[2], char *out, size_t n);
+void nc_slots_plug(int slot[2], int kind, bool in);
+
 /* communicator.c: the Xbox Communicator (the voice headset), its microphone
  * and earpiece the system's (#254). */
 NcUsbDev *nc_comm_new(void);
+/* The earpiece's volume, 0 to 200 percent, at any time */
+void nc_comm_set_volume(int percent);
 /* The run's end: the system's devices closed (stop, after OHCI's frame
  * thread is joined), then the communicators freed (end) */
 void nc_comm_stop(void);
@@ -97,6 +109,17 @@ void nc_comm_end(void);
 NcUsbDev *nc_xmu_new(void);
 /* the run ended (nc_dev_ohci_end): its memory units freed */
 void nc_xmu_end(void);
+
+/* usbkbd.c: a USB keyboard (#939), one a run, and the keys held on it: down
+ * has each key's by its HID usage (SDL's scancodes), up to 0xE7; NULL, none.
+ * On: the title has one now (any thread) */
+NcUsbDev *nc_kbd_new(void);
+bool nc_kbd_on(void);
+void nc_kbd_set(const bool *down);
+/* Its next poll reports (a savestate's load, as nc_xid_resend) */
+void nc_kbd_resend(void);
+/* the run ended (nc_dev_ohci_end): freed */
+void nc_kbd_end(void);
 
 /* xid.c: an Xbox gamepad (Duke) for player 0-3, and its input. */
 NcUsbDev *nc_xid_gamepad_new(unsigned player);
@@ -187,6 +210,10 @@ void nc_dev_ohci_init(struct NcVm *vm);
 /* The players with a controller now (bit n: player n + 1): the others'
  * controllers pulled out, theirs plugged in, as the title would see it. */
 void nc_dev_ohci_set_pads(unsigned mask);
+/* The title's XGetDevices while its devices are powering up (a hooked address,
+ * NcCpuConfig.hook_query; 0 none), and its first call: they answer from then on */
+extern uint32_t nc_usb_asks_at;
+void nc_dev_ohci_asked(void);
 /* The run's end (nc_dev_stop / nc_dev_end): the frame thread joined (stop);
  * the controller's registers and its devices let go of, freed (end). Its
  * lock stays for the process: nc_dev_ohci_set_pads may come between runs

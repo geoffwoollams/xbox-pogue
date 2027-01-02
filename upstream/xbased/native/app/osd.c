@@ -16,8 +16,10 @@
 #include "native/app/ui/ui.h"
 #include "hw/xbox/hle/hitch.h"
 #include "hw/xbox/hle/vk/back.h"
+#include "hw/xbox/hle/vk/swapchain.h"
 
 #include <SDL3/SDL.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -254,6 +256,19 @@ static void os_name(char *out, size_t n)
     /* (Windows 11 still says 10 in its version: its builds from 22000) */
     const unsigned major = ov.dwMajorVersion == 10 && ov.dwBuildNumber >= 22000 ? 11 : (unsigned)ov.dwMajorVersion;
     snprintf(out, n, "Windows %u%s%s (%lu)", major, disp[0] ? " " : "", disp, (unsigned long)ov.dwBuildNumber);
+#elif defined(__APPLE__)
+    char version[32] = "";
+    size_t len = sizeof(version);
+    if (sysctlbyname("kern.osproductversion", version, &len, NULL, 0) != 0) {
+        version[0] = 0;
+    }
+    const char *space = version[0] ? " " : "";
+    struct utsname u;
+    if (!uname(&u)) {
+        snprintf(out, n, "macOS%s%s (Darwin %s)", space, version, u.release);
+    } else {
+        snprintf(out, n, "macOS%s%s", space, version);
+    }
 #else
     /* the system's name (the host's, from a Flatpak), and its kernel's */
     char pretty[64] = "Linux";
@@ -597,11 +612,10 @@ void nc_osd_draw(void)
         snprintf(r->value, sizeof(r->value), "%.1f GB", S.ram_gb);
         snprintf(r->extra, sizeof(r->extra), "/ %.0f GB", S.ram_total_gb);
     }
-    /* the window's corner, the digits' (swapchain.c: 1% of its width in,
-     * their bottom 6% of its height down), in the interface's units */
+    /* under the digits (swapchain.h), in the interface's units */
     const float sc = ui_scale(), ox = (float)ui_ox();
-    const float wpx = ui_w() * sc + 2.0f * ox, hpx = ui_h() * sc;
-    const float x0 = (0.01f * wpx - ox) / sc, y0 = 0.06f * hpx / sc + 4.0f;
+    const float wpx = ui_w() * sc + 2.0f * ox, hpx = ui_h() * sc, in = HLE_OSD_IN * fminf(wpx, hpx);
+    const float x0 = (in - ox) / sc, y0 = (in + HLE_OSD_H * hpx) / sc + 4.0f;
     /* the columns: labels, values, the rest */
     float lw = 0.0f, vw = 0.0f, ew = 0.0f;
     for (int i = 0; i < nr; i++) {

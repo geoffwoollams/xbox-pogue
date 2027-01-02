@@ -36,7 +36,7 @@ extern "C" {
 #define NC_GPU_TOP       (NC_GPU_INSTANCE + NC_GPU_PAD)
 #define NC_KCALL_VECTOR  0x3Fu
 /* In the KPCR's page, past its fields (guest code reads it at fs:): 1 while
- * DPCs are queued (timer.c), for the guest-code KfLowerIrql (kernel.c). */
+ * DPCs are queued (timer.c), for the guest-code KfLowerIrql (irql_code.h). */
 #define NC_KPCR_DPC_PENDING 0x800u
 #define NC_KORDINAL_MAX  512u
 #define NC_KORDINAL_THREAD_RETURN 0x3FFu  /* a thread's start routine returned */
@@ -256,7 +256,7 @@ struct NcKernel {
     NcFrame *frame;            /* the frame of the kernel call being run */
     bool in_call;              /* inside a kernel function (fault reports use frame) */
     uint32_t call_pop;         /* stack bytes the kernel call being run pops */
-    bool redirected;           /* it continues in a callout */
+    bool redirected;           /* this exit's call continues in a callout */
     uint32_t kpcr_va;
     uint32_t type_va[NC_OB_TYPES];
 
@@ -402,6 +402,8 @@ void nc_mm_log_use(NcKernel *k, const char *why);
 /* mm.c: frees the contiguous blocks that code in [lo, hi) allocated (a mod's
  * buffers once its code is gone); returns their bytes. */
 uint32_t nc_mm_contig_free_callers(NcKernel *k, uint32_t lo, uint32_t hi);
+/* mm.c: the contiguous block of that size, 0: there is none, or several. */
+uint32_t nc_mm_contig_of_size(uint32_t size);
 /* paging.c: the page directory CR3 names (allocated on first use), and
  * applying what the title wrote to it after INVLPG or a CR3 reload. */
 uint32_t nc_paging_cr3(NcKernel *k);
@@ -464,8 +466,8 @@ uint32_t nc_ke_frame_flips(uint64_t *last_ns, uint64_t *now_ns);
 /* The running thread (its own code) waits as a frame latency hold does, for
  * a flip past seq or max_ns, its registers kept: false if it can't wait */
 bool nc_ke_flip_hold(NcKernel *k, uint32_t seq, uint64_t max_ns);
-/* the holds so far that ended at their deadline, the flip they waited for
- * not come (any thread) */
+/* the holds so far that ended at their longest, the flip they waited for not
+ * come (any thread) */
 uint32_t nc_ke_frame_holds_timed_out(void);
 
 void nc_ps_register(NcKernel *k);
@@ -548,9 +550,11 @@ void nc_kernel_set_video(int64_t flags, int av_pack);
 void nc_kernel_set_language(int language);
 /* ... set for the game itself (a console EEPROM made new doesn't take it) */
 void nc_kernel_set_language_fixed(bool fixed);
-/* ex.c: the console's audio setting (XC_AUDIO_FLAGS): stereo, or Dolby
- * Digital on (the games mix six channels). Before the title starts. */
-void nc_kernel_set_audio(bool surround);
+/* ex.c: the console's audio setting (XC_AUDIO_FLAGS): stereo, mono, Dolby
+ * Surround, or Dolby Digital on (the games mix six channels). Before the
+ * title starts. */
+enum { NC_AUDIO_STEREO, NC_AUDIO_MONO, NC_AUDIO_SURROUND, NC_AUDIO_51 };
+void nc_kernel_set_audio(int setting);
 /* ... as the title sees it (XC_AUDIO_FLAGS), for the savestates: a title may
  * read it again at any time (kstate.c) */
 uint32_t nc_kernel_audio_flags(NcKernel *k);
@@ -792,9 +796,11 @@ unsigned nc_io_cache_partitions(void);
  * context the guest CPU starts from. */
 void nc_kstate_capture_frame(NcKernel *k, const NcFrame *f, bool idle);
 const NcCpuContext *nc_kstate_start_context(NcKernel *k);
-/* The title's own shape (16:9 or 4:3) from its presentation parameters in RAM
- * (ex.c): at each display mode, and once a state has loaded */
+/* The title's own shape (16:9 or 4:3) from its presentation parameters (ex.c):
+ * at each display mode, and once a state has loaded. _device: D3D making or
+ * resetting a device, the parameters on the frames above. */
 void nc_kernel_av_title_scan(NcKernel *k, NcFrame *f);
+void nc_kernel_av_device(NcKernel *k, NcFrame *f, bool made);
 /* Refreshes KeTickCount, KeInterruptTime and KeSystemTime. */
 void nc_ke_update_time(NcKernel *k);
 /* The same at a kernel entry, from the published time (no clock read) when
@@ -817,7 +823,12 @@ uint64_t nc_timer_poll(NcKernel *k, bool *fired);
 /* Queues a DPC with its system arguments; false if it was already queued. */
 bool nc_dpc_queue(NcKernel *k, uint32_t dpc, uint32_t arg1, uint32_t arg2);
 bool nc_dpc_pending(void);
-/* The queue's state where guest code reads it (NC_KPCR_DPC_PENDING). */
+/* Timers or waits' timeouts ran out with the IRQL raised: they come as it
+ * goes below DISPATCH_LEVEL, as the DPCs do. */
+void nc_timer_ran_out(NcKernel *k);
+/* Whether anything waits for that: DPCs queued, or what ran out meanwhile. */
+bool nc_dpc_waiting(void);
+/* That, where guest code reads it (NC_KPCR_DPC_PENDING). */
 void nc_dpc_sync(NcKernel *k);
 /* Readies the DPC thread for the next queued DPC (scheduler, below DISPATCH_LEVEL). */
 void nc_dpc_dispatch(NcKernel *k);
@@ -836,6 +847,21 @@ bool nc_xc_security_sector(NcKernel *k, uint8_t *d, uint32_t n);
 /* Where the hard disk's partitions live on the host (PartitionN under it). */
 void nc_io_set_hdd_root(const char *path);
 const char *nc_io_hdd_root(void);
+/* The folder partition part's own (PartitionN) and its raw head
+ * (raw-partitionN.bin) are in: that one, or the memory's for the cache
+ * drives' (core/memfs.h). */
+const char *nc_io_part_root(int part);
+/* The app's, with no title running: a session of the hard disk's folder hdd
+ * begins, its cache drives as the last one left them (clear: empty). A
+ * title's relaunch, or a restart, goes on with them as they are. */
+void nc_io_cache_drives_begin(const char *hdd, bool clear);
+/* ... and is over: kept for the next one, on a thread of its own. */
+void nc_io_cache_drives_end(void);
+/* That done, ms at most (true: nothing is being kept) */
+bool nc_io_cache_drives_wait(int ms);
+/* A savestate brought its own (state/cache.c): this session's drives aren't
+ * the console's to keep. */
+void nc_io_cache_drives_state(void);
 #ifdef XBASED_UWP
 /* the raw sectors' files (<hdd>/raw-partitionN.bin), kept open for the run,
  * closed: before something else rewrites or removes them (a state's) */
@@ -932,9 +958,12 @@ void nc_intr_register(NcKernel *k);
 /* Delivers the highest-priority deliverable asserted line (readies the ISR
  * thread and asks for a switch). cpu_enabled: the running code has IF set. */
 bool nc_intr_dispatch(NcKernel *k, bool cpu_enabled);
-/* Whether an ISR or a DPC runs, or is to run, before any thread can. What
- * only the time brings (a timer, a wait's timeout) waits for them, not for
- * good: seen is runs at its last look (runs_timers, runs_waits). */
+/* Whether it would deliver one now, the running code with IF set */
+bool nc_intr_due(const NcKernel *k);
+/* Whether an ISR or a DPC runs, or is to run, before any thread can, or the
+ * title runs at DISPATCH_LEVEL or above. What only the time brings (a timer,
+ * a wait's timeout) waits for them, for the first two not for good: seen is
+ * runs at its last look (runs_timers, runs_waits). */
 bool nc_intr_first(const NcKernel *k, uint32_t seen);
 /* An ISR returned to the stub. */
 void nc_intr_return(NcKernel *k);

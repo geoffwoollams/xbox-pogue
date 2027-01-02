@@ -2,8 +2,10 @@
  * xbased native core — kernel area, kernel calls and system ops.
  */
 #include "native/kernel/kernel.h"
+#include "native/kernel/irql_code.h"
 #include "native/state/save.h"
 #include "native/dev/dev.h"
+#include "native/dev/usb.h"
 #include "native/core/devenv.h"
 #include "native/core/mmio.h"
 #include "native/core/mods.h"
@@ -200,20 +202,7 @@ static void install_fast_paths(NcKernel *k, uint8_t *km)
     /* The IRQL is the KPCR's byte at fs:[0x24], which the kernel reads there
      * too: raising it and reading it need no kernel (a guest spun on
      * KfRaiseIrql ~50k times a second, each a kernel entry). Lowering enters
-     * the kernel only for what that may let run: queued DPCs (lowering below
-     * DISPATCH_LEVEL with fs:[NC_KPCR_DPC_PENDING] set) or interrupts held
-     * above DISPATCH_LEVEL (lowering from there). KIRQL in CL (fastcall). */
-    static const uint8_t lower_irql[] = {
-        0x64, 0x80, 0x3D, 0x24, 0x00, 0x00, 0x00, 0x02, /* cmp byte fs:[0x24], 2 */
-        0x77, 0x17,                               /* ja kernel                  */
-        0x80, 0xF9, 0x02,                         /* cmp cl, 2                  */
-        0x73, 0x0A,                               /* jae set                    */
-        0x64, 0x80, 0x3D, (uint8_t)NC_KPCR_DPC_PENDING, (uint8_t)(NC_KPCR_DPC_PENDING >> 8),
-        0x00, 0x00, 0x00,                         /* cmp byte fs:[DPC_PENDING], 0 */
-        0x75, 0x08,                               /* jne kernel                 */
-        0x64, 0x88, 0x0D, 0x24, 0x00, 0x00, 0x00, /* set: mov fs:[0x24], cl     */
-        0xC3,                                     /* ret                        */
-    };
+     * it only for what waits for that (irql_code.h). */
     static const uint8_t raise_irql[] = {
         0x64, 0x0F, 0xB6, 0x05, 0x24, 0x00, 0x00, 0x00, /* movzx eax, byte fs:[0x24] */
         0x64, 0x88, 0x0D, 0x24, 0x00, 0x00, 0x00, /* mov fs:[0x24], cl          */
@@ -358,7 +347,7 @@ static void install_fast_paths(NcKernel *k, uint8_t *km)
                 {"RtlLeaveCriticalSection", leave, sizeof(leave)},
                 {"RtlLowerChar", lower, sizeof(lower)},
                 {"RtlUpperChar", upper, sizeof(upper)},
-                {"KfLowerIrql", lower_irql, sizeof(lower_irql)},
+                {"KfLowerIrql", k_lower_irql, sizeof(k_lower_irql)},
                 {"KfRaiseIrql", raise_irql, sizeof(raise_irql)},
                 {"KeRaiseIrqlToDpcLevel", raise_dpc, sizeof(raise_dpc)},
                 {"KeRaiseIrqlToSynchLevel", raise_synch, sizeof(raise_synch)},
@@ -1247,6 +1236,9 @@ static void clock_tick(NcKernel *k)
     const bool timer_due = k->timer_due_ns && now >= k->timer_due_ns && !nc_intr_first(k, k->runs_timers);
     const bool wait_due = k->wait_due_ns && now >= k->wait_due_ns && !nc_intr_first(k, k->runs_waits);
     const bool slice_due = k->slice_due_ns && now >= k->slice_due_ns;
+    if (*pcr_irql(k) >= 2 && ((k->timer_due_ns && now >= k->timer_due_ns) || (k->wait_due_ns && now >= k->wait_due_ns))) {
+        nc_timer_ran_out(k);            /* KfLowerIrql comes in for them */
+    }
     if (!timer_due && !wait_due && !slice_due) {
         return;
     }
@@ -1338,6 +1330,8 @@ static void slow_note(const char *what, uint32_t at, const uint32_t *args, uint6
     }
 }
 
+static bool g_dpcs_first;   /* the last call gave way to the DPCs (kcall) */
+
 static void kcall(NcKernel *k, NcFrame *f, unsigned ordinal)
 {
     nc_ke_tick_time(k);
@@ -1364,7 +1358,7 @@ static void kcall(NcKernel *k, NcFrame *f, unsigned ordinal)
             /* As KfLowerIrql: DPCs queued while the routine ran at its IRQL
              * (KeSynchronizeExecution's, at the interrupt's) run now. They
              * waited for the next interrupt: Halo's vblank DPC a vblank late. */
-            if (*pcr_irql(k) < 2 && nc_dpc_pending()) {
+            if (*pcr_irql(k) < 2 && nc_dpc_waiting()) {
                 k->resched = true;
             }
         }
@@ -1405,6 +1399,17 @@ static void kcall(NcKernel *k, NcFrame *f, unsigned ordinal)
         nc_ps_terminate_current(k, NC_STATUS_SUCCESS);
         return;
     }
+    /* A timer that clock_tick has just ended queued its DPC. On a console that
+     * one ran at the clock's interrupt, before the title came this far: it
+     * runs now, and the call after it (EIP stays at the trampoline). After
+     * the call instead, a DPC that sets its timer again would do so behind
+     * the KeCancelTimer that was to end it. */
+    if (nc_dpc_pending() && !g_dpcs_first && !k->in_dpc && !k->in_isr && *pcr_irql(k) < 2) {
+        g_dpcs_first = true;            /* (once a call) */
+        return;
+    }
+    g_dpcs_first = false;
+
     const NcKExport *e = nc_kernel_export(ordinal);
     if (!e || e->abi == NC_KABI_DATA) {
         nc_kernel_request_stop(k, f, "call to kernel ordinal %u (not a function) from %08x",
@@ -1943,6 +1948,14 @@ bool nc_kernel_sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
 static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
 {
     NcKernel *k = opaque;
+    /* The last exit's: its call went on in a callout (an APC's routine at a
+     * wait's end). Kept till the next kernel call, as it was, the exits in
+     * between read as if they were in it too: a frame latency hold asked for
+     * there was dropped, so the game made two frames in a vblank and none in
+     * the next (Tomb Raider: Legend, which reads its level from the disc as it
+     * is played: 2 frames in 100, one that hardly moves and one that moves
+     * twice as far), and a wait in a loop kept a host core busy. */
+    k->redirected = false;
 #if XBASED_DIAG
     g_sysop_kind[(unsigned)op & 63]++;
     if ((++g_sysops & 0xFFF) == 0) {
@@ -2158,6 +2171,9 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
         if (nc_x86mmio_hook(k, f, eip)) {
             break;
         }
+        if (eip == nc_usb_asks_at) {
+            nc_dev_ohci_asked();
+        }
         if (k->hle_hook) {
             k->hle_hook(k, f);
         } else {
@@ -2202,6 +2218,13 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
      * (a DPC, or code that raised the IRQL); it happens when the IRQL drops.
      * An ISR's entry is the exception. */
     const uint8_t irql = *pcr_irql(k);
+    /* A DPC still in the queue, or a timer that ran out, with the IRQL low:
+     * left there by the KfLowerIrql of a version before 1.4.11 (irql_code.h),
+     * which its savestates bring along. The console's clock interrupt would
+     * run it within a millisecond. */
+    if (irql < 2 && !k->in_dpc && nc_dpc_waiting()) {
+        k->resched = true;
+    }
     if (k->resched && !k->stop && (k->force_switch || !(running && irql >= 2))) {
         nc_ps_schedule(k, f);
     }
@@ -2264,6 +2287,7 @@ void nc_kernel_end(NcKernel *k)
     memset(g_int_eips, 0, sizeof(g_int_eips));
     memset(&g_stats, 0, sizeof(g_stats));
 #endif
+    g_dpcs_first = false;
     g_clock_ticks = 0;
     memset(&g_nc_sched, 0, sizeof(g_nc_sched));
     memset(&g_klogs, 0, sizeof(g_klogs));

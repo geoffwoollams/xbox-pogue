@@ -8,8 +8,9 @@
  * DeferredContext 0x10, SystemArgument1 0x14, SystemArgument2 0x18.
  *
  * Inserted timers are kept on the host with a host-monotonic due time. They
- * are checked on kernel calls and while the scheduler idles; an expired timer
- * is signaled, queues its DPC and, if periodic, is inserted again.
+ * are checked on kernel calls, at the clock's ticks and while the scheduler
+ * idles, below DISPATCH_LEVEL only (nc_intr_first); an expired timer is
+ * signaled, queues its DPC and, if periodic, is inserted again.
  *
  * DPCs run as guest code on a kernel thread that outranks every guest thread,
  * at DISPATCH_LEVEL: DeferredRoutine(Dpc, DeferredContext, SystemArgument1,
@@ -56,6 +57,7 @@ static unsigned g_ntimers;
 static uint32_t g_dpcs[MAX_DPCS];
 static uint64_t g_dpc_t[MAX_DPCS];      /* when each went in (host ns) */
 static unsigned g_dpc_head, g_ndpcs;
+static bool g_ran_out;                  /* (nc_timer_ran_out) */
 
 /* DPC timing: the one running, and the one before it. A DPC that waits long
  * to run holds up what it does (the HLE GPU's vblank DPC presents frames). */
@@ -90,12 +92,25 @@ static void next_due(NcKernel *k)
 
 /* ----------------------------------------------------------------- DPCs */
 
-/* Whether DPCs are queued, where the guest-code KfLowerIrql reads it
- * (fs:NC_KPCR_DPC_PENDING): it enters the kernel only then. Kept with the
- * queue, on the guest CPU's thread. */
+bool nc_dpc_waiting(void)
+{
+    return g_ndpcs != 0 || g_ran_out;
+}
+
+/* Whether anything waits for the IRQL to drop, where the guest-code
+ * KfLowerIrql reads it (fs:NC_KPCR_DPC_PENDING): it enters the kernel only
+ * then. Kept with the queue, on the guest CPU's thread. */
 void nc_dpc_sync(NcKernel *k)
 {
-    *(uint8_t *)nc_vm_host(k->vm, k->kpcr_va + NC_KPCR_DPC_PENDING) = g_ndpcs != 0;
+    *(uint8_t *)nc_vm_host(k->vm, k->kpcr_va + NC_KPCR_DPC_PENDING) = nc_dpc_waiting();
+}
+
+void nc_timer_ran_out(NcKernel *k)
+{
+    if (!g_ran_out) {
+        g_ran_out = true;
+        nc_dpc_sync(k);
+    }
 }
 
 bool nc_dpc_queue(NcKernel *k, uint32_t dpc, uint32_t arg1, uint32_t arg2)
@@ -314,6 +329,10 @@ static bool timer_set(NcKernel *k, uint32_t timer, int64_t due, uint32_t period_
 uint64_t nc_timer_poll(NcKernel *k, bool *fired)
 {
     *fired = false;
+    if (g_ran_out && *irql(k) < DISPATCH_LEVEL) {
+        g_ran_out = false;              /* looked at now, or after the ISRs and DPCs there are */
+        nc_dpc_sync(k);
+    }
     if (!k->timer_due_ns) {
         return 0;
     }
@@ -470,6 +489,7 @@ void nc_timer_end(void)
     memset(g_dpcs, 0, sizeof(g_dpcs));
     memset(g_dpc_t, 0, sizeof(g_dpc_t));
     g_dpc_head = g_ndpcs = 0;
+    g_ran_out = false;
     memset(&g_dpc_run, 0, sizeof(g_dpc_run));
 }
 
@@ -534,5 +554,6 @@ bool nc_timr_state_load(NcRd *r, unsigned v)
         g_dpc_t[i] = e.queued_ns;
     }
     g_ndpcs = st.ndpcs;
+    g_ran_out = false;                  /* the next look finds them */
     return !r->fail;
 }

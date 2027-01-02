@@ -277,10 +277,10 @@ void nc_cpu_guest_tsc_set(NcCpu *cpu, uint64_t count)
                       (uint64_t)((((unsigned __int128)count << 32) + f->tsc_ratio - 1) / f->tsc_ratio);
 }
 
-void nc_cpu_tsc_rate(NcCpu *cpu, unsigned n)
+void nc_cpu_tsc_rate(NcCpu *cpu, uint64_t rate)
 {
     const uint64_t c = nc_cpu_guest_tsc(cpu, nc_cpu_host_cycles());
-    nc_cpu_frame(cpu)->tsc_ratio = nc_tsc_ratio_q32() * n;
+    nc_cpu_frame(cpu)->tsc_ratio = (uint64_t)(((unsigned __int128)nc_tsc_ratio_q32() * rate) >> 32);
     nc_cpu_guest_tsc_set(cpu, c);
 }
 

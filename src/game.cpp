@@ -118,6 +118,7 @@ void Crashed(int number, siginfo_t* info, void* context)
     sem_post(&s_driver_crashed);
     for (;;) pause();
   }
+  run_finish_log(500);
   char log[160];
   const mcontext_t& at = static_cast<ucontext_t*>(context)->uc_mcontext;
 #ifdef __aarch64__
@@ -493,6 +494,11 @@ void DrawOverlay()
 
 int s_lock = -1; // the data folder's lock
 
+void Unlock()
+{
+  if (s_lock >= 0) flock(s_lock, LOCK_UN);
+}
+
 // What the process leaves is cleared away by its last thread: gigabytes of the console's memory, and the graphics driver's
 // files. That would be one of xbased's, whose low priority can't be raised again: on a busy computer it took 14 seconds. So
 // there is a process beside this one with the same memory and files, of normal priority, that ends after it
@@ -502,7 +508,8 @@ int s_lock = -1; // the data folder's lock
   if (leaving.exchange(true)) _exit(status); // another thread is at it, and stuck there
   alignas(16) static char stack[16384];
   static pollfd self;
-  if (s_lock >= 0) flock(s_lock, LOCK_UN);
+  Unlock();
+  run_finish_log(500);
   self = {int(syscall(SYS_pidfd_open, getpid(), 0)), POLLIN, 0};
   const auto wait = [](void*) {
     for (const int pipe : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) close(pipe); // whoever reads them waits for their end
@@ -591,6 +598,17 @@ void LetWindowGo()
   Leave(status);
 }
 
+// Some games leave hundreds of megabytes. They can be started again meanwhile, and a disk too slow for it isn't waited for:
+// the game copies them from the disc again
+void KeepCacheDrives()
+{
+  constexpr int AT_MOST = 8000; // (watch.cpp ends the program by force after 12 seconds)
+  Unlock();
+  const uint64_t start = SDL_GetTicks();
+  const bool kept = run_keep_cache_drives(AT_MOST);
+  if (const int took = int(SDL_GetTicks() - start); !kept || took >= 100) Log("the cache drives are %s after %d ms", kept ? "kept" : "not kept", took);
+}
+
 // The program ends with the game: what has to be kept is finished, and nothing else is waited for (watch.h)
 std::atomic<bool> s_failed; // with r.error
 [[noreturn]] void Quit()
@@ -604,6 +622,7 @@ std::atomic<bool> s_failed; // with r.error
   FinishSaving();
   s_over = r.error.empty();
   run_quit();
+  KeepCacheDrives();
   Log("ended after %d s", int(SDL_GetTicks() / 1000));
   if (!r.error.empty()) Fail(r.error_code.c_str(), r.error);
   End(r.error.empty() ? 0 : 1);
@@ -621,6 +640,7 @@ void QuitWithoutWindow()
     {
       while (r.saves) SDL_Delay(5);
       run_quit();
+      KeepCacheDrives();
       Log("ended after %d s, without the window's thread", int(SDL_GetTicks() / 1000));
       if (s_failed) Fail(r.error_code.c_str(), r.error), std::fflush(stdout);
       LeaveNow(s_failed ? 1 : 0);
@@ -1071,6 +1091,17 @@ bool Lock(const fs::path& path)
   return s_lock >= 0 && flock(s_lock, LOCK_EX | LOCK_NB) == 0;
 }
 
+// Earlier versions had the cache drives in folders
+void RemoveOldCacheDrives(const fs::path& hard_disk)
+{
+  std::error_code error;
+  for (int i = 3; i <= 5; ++i)
+  {
+    fs::remove_all(hard_disk / ("Partition" + std::to_string(i)), error);
+    fs::remove(hard_disk / ("raw-partition" + std::to_string(i) + ".bin"), error);
+  }
+}
+
 // Shaders made by another version may not be right for this one
 void ClearOldShaders(const fs::path& folder)
 {
@@ -1104,7 +1135,7 @@ int Play(const Launch& launch)
   std::error_code error;
   bool good = true;
   for (const fs::path& folder : {r.data, r.states, shaders, PatchFolder()}) fs::create_directories(folder, error), good = good && !access(folder.c_str(), W_OK);
-  for (int i = 0; i <= 5; ++i)
+  for (int i = 0; i <= 2; ++i)
   {
     const fs::path folder = r.hard_disk / ("Partition" + std::to_string(i));
     fs::create_directories(folder, error), good = good && !access(folder.c_str(), W_OK);
@@ -1153,6 +1184,7 @@ int Play(const Launch& launch)
   nickname_start(&nickname);
   r.options = CoreOptions(scale, run_disc_can_be_fast(r.game.title_id));
   run_set_hard_disk(hard_disk.c_str());
+  std::thread(RemoveOldCacheDrives, r.hard_disk).detach();
   UseContent(launch.content, r.game, r.hard_disk);
   run_show_fps(On("show_fps"));
   run_set_volume(StoredVolume());

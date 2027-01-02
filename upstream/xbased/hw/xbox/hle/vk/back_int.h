@@ -70,6 +70,9 @@ typedef struct HleVkSurf {
     /* asynchronous pipeline builds (vk/draw.c target_note): the last swap a
      * draw targeted it and the one before (swap count + 1, 0: never) */
     uint64_t drawn_cur, drawn_prev;
+    /* a depth buffer written since its last whole clear by what a driver may
+     * not have in its low-resolution depth (HLE_QUIRK_LRZ_OLD) */
+    bool lrz_old;
 } HleVkSurf;
 
 /* A pass or copy may write s: its wgen changes (zread.c converts again). */
@@ -216,12 +219,17 @@ void hle_draw_slot(unsigned slot);
 /* The command buffer's pipeline / dynamic state is no longer what the draws
  * recorded: a new command buffer, or another pipeline bound into it. */
 void hle_draw_state_lost(void);
+/* A pass begins: its first draw records its depth and stencil tests
+ * whatever the last one's were (HLE_QUIRK_DEPTH_AFTER_PASS). */
+void hle_draw_depth_lost(void);
 /* A clear inside a pass (vkCmdClearAttachments): set 0 bound again for the
  * next draw. MoltenVK 1.4.1 and 1.4.2 lose it there (their issue 2872). */
 void hle_draw_set0_lost(void);
 void hle_draw_ff_diag(void);
 /* Retired textures: destroyed once the timeline reaches their last use;
  * parked ones get the value of the submit that closes the recording. */
+/* Target s's image into face f of cube texture id (HleCmdCopy.face) */
+bool hle_draw_tex_face(uint32_t id, uint32_t f, HleVkSurf *s, VkCommandBuffer cb);
 void hle_draw_tex_reap(uint64_t completed);
 bool hle_draw_tex_due(void);    /* retired textures the last reap left (a few at a time) */
 void hle_draw_tex_stamp(uint64_t value);

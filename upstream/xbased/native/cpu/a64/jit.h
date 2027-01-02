@@ -58,7 +58,7 @@ struct JitState {
     uint32_t shadow_reset;      /* the predictions go at the next restore */
     uint32_t exit_info;         /* why the code left (EXIT_*), for the C side */
     uint64_t lr_save;           /* the in-place interpreter stub's return */
-    uint64_t grp_win;           /* vm.c's window table (nc_vm_grp_win), 0 without host pages larger than 4 KiB */
+    uint64_t grp_own;           /* NcCpuConfig.grp_own, 0 without host pages larger than 4 KiB */
     uint64_t spill[4];
     alignas(64) NcFrame f;
 };
@@ -84,6 +84,13 @@ static inline void fpsr_flags(a64::Asm &a, unsigned d, unsigned t)
     a.orr(d, d, t, false, a64::LSL, 1);
 }
 
+/* ... and of an FPSR read already */
+static inline uint32_t fpsr_x86(uint32_t fpsr)
+{
+    const uint32_t d = (fpsr & 1) | (fpsr & 0x1E) << 1;
+    return d | (d & 0x10) << 1;
+}
+
 static inline JitState *js_of(NcFrame *f)
 {
     return (JitState *)((uint8_t *)f - offsetof(JitState, f));
@@ -102,7 +109,7 @@ enum : int32_t {
     JS_EXIT = JS_OFF(exit_info),
     JS_SPILL = JS_OFF(spill),
     JS_LR = JS_OFF(lr_save),
-    JS_GRP_WIN = JS_OFF(grp_win),
+    JS_GRP_OWN = JS_OFF(grp_own),
 };
 enum {
     F_GREGS = offsetof(NcFrame, gregs),
@@ -176,8 +183,9 @@ struct Block {
     uint32_t *code = nullptr, *code_end = nullptr;
     uint32_t *entry = nullptr;      /* where it's run from: code, or the look at its guest code first (self_check) */
     bool bypass = false, dead = false, probe = false;
-    bool checked = false;   /* made with its accesses through the window table (grp_checked) */
-    uint16_t slow = 0;      /* its accesses the host made for it (nc_cpu_grp_slow) */
+    bool checked = false;   /* made with its accesses through grp_own (grp_checked) */
+    uint16_t slow = 0;      /* its accesses the host made for it since slow_ms (nc_cpu_grp_slow) */
+    uint32_t slow_ms = 0;
     bool variant = false;   /* made for another x87 precision or rounding than the eip's first block */
     uint16_t fcw_pc = 0;    /* the x87 precision and rounding it was made for (FCW & 0xF00, blocks with x87 arithmetic) */
     uint32_t *pc_fail = nullptr;    /* the branch taken for another precision */

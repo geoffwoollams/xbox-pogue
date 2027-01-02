@@ -15,17 +15,21 @@
 #define JIT_PAGE 4096u
 
 #ifdef XBASED_UWP
+#include "native/core/nc.h"
+
 /* the app container's own (api-ms-win-core-memory-l1-1-3): the plain
  * VirtualAlloc can't make executable pages there */
 WINBASEAPI PVOID WINAPI VirtualAllocFromApp(PVOID BaseAddress, SIZE_T Size, ULONG AllocationType, ULONG Protection);
 WINBASEAPI BOOL WINAPI VirtualProtectFromApp(PVOID Address, SIZE_T Size, ULONG NewProtection, PULONG OldProtection);
 #endif
 
-bool nc_jit_wx(void)
+bool nc_jit_wx(const void *p)
 {
 #ifdef XBASED_UWP
-    return true;
+    MEMORY_BASIC_INFORMATION m;
+    return !VirtualQuery(p, &m, sizeof(m)) || m.Protect != PAGE_EXECUTE_READWRITE;
 #else
+    (void)p;
     return false;
 #endif
 }
@@ -33,7 +37,13 @@ bool nc_jit_wx(void)
 void *nc_jit_alloc(size_t size)
 {
 #if defined(XBASED_UWP)
-    return VirtualAllocFromApp(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void *p = VirtualAllocFromApp(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    ULONG old;
+    if (p && !VirtualProtectFromApp(p, size, PAGE_EXECUTE_READWRITE, &old)) {
+        nc_log("xbased-native", "code: no memory writable and executable at once (error %lu): each page in turn",
+               GetLastError());
+    }
+    return p;
 #elif defined(_WIN32)
     return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
 #else
@@ -60,7 +70,7 @@ bool nc_jit_manage(NcJit *j, void *p, size_t size)
     memset(j, 0, sizeof(*j));
     j->base = (uint8_t *)p;
     j->size = size;
-    if (!nc_jit_wx()) {
+    if (!nc_jit_wx(p)) {
         return true;
     }
     if (((uintptr_t)p & (JIT_PAGE - 1)) || (size & (JIT_PAGE - 1))) {

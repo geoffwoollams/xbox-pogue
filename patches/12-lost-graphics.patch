@@ -1,8 +1,8 @@
 diff --git a/hw/xbox/hle/vk/back.h b/hw/xbox/hle/vk/back.h
-index e057bb71ea..6345553f96 100644
+index 1b543906da..f42054af2d 100644
 --- a/hw/xbox/hle/vk/back.h
 +++ b/hw/xbox/hle/vk/back.h
-@@ -44,6 +44,10 @@ void hle_tl_wait(uint64_t value);
+@@ -49,6 +49,10 @@ bool hle_tl_wait_for(uint64_t value, uint64_t ns);
  /* The device lost (hle_vk_lose): every value counts as reached, so no
   * thread waits on the GPU any more. */
  void hle_tl_lose(void);
@@ -14,10 +14,10 @@ index e057bb71ea..6345553f96 100644
   * pa once it reaches value, before any thread sees the value (a readback
   * without zero-copy guest RAM; keep_hot: a target's image the guest's store
 diff --git a/hw/xbox/hle/vk/timeline.c b/hw/xbox/hle/vk/timeline.c
-index eaa019da70..7feed15c7a 100644
+index c6249f70cd..fb23456285 100644
 --- a/hw/xbox/hle/vk/timeline.c
 +++ b/hw/xbox/hle/vk/timeline.c
-@@ -19,6 +19,29 @@
+@@ -20,6 +20,29 @@
  
  #define T (g_hvk.t)
  
@@ -47,7 +47,7 @@ index eaa019da70..7feed15c7a 100644
  static struct {
      VkSemaphore sem;
      uint64_t submitted, completed, timeouts;
-@@ -352,7 +375,7 @@ static void wait_failed(VkResult r, const char *what, uint64_t value)
+@@ -334,7 +357,7 @@ static void wait_failed(VkResult r, const char *what, uint64_t value)
  static void *watch_thread(void *opaque)
  {
      uint64_t done = 0;
@@ -56,7 +56,7 @@ index eaa019da70..7feed15c7a 100644
          hle_event_reset(&g_tl.ev);
          if (done >= hle_atomic_read(&g_tl.submitted)) {
              hle_event_wait(&g_tl.ev);
-@@ -373,7 +396,7 @@ static void *watch_thread(void *opaque)
+@@ -355,7 +378,7 @@ static void *watch_thread(void *opaque)
              return NULL;
          }
          uint64_t v = 0;
@@ -64,8 +64,8 @@ index eaa019da70..7feed15c7a 100644
 +        sem_value(g_tl.sem, &v);
          done = v;
          publish(v);
-         if (g_tl.on_complete) {
-@@ -393,13 +416,19 @@ VkResult hle_tl_sem_wait(VkSemaphore sem, uint64_t value, uint64_t timeout_ns)
+         /* (looked at again: a submit in between found no mark to end) */
+@@ -383,13 +406,19 @@ VkResult hle_tl_sem_wait(VkSemaphore sem, uint64_t value, uint64_t timeout_ns)
      if (likely(!hle_quirk(HLE_QUIRK_NO_SEM_WAIT))) {
          VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
                                     .semaphoreCount = 1, .pSemaphores = &sem, .pValues = &value };
@@ -87,16 +87,17 @@ index eaa019da70..7feed15c7a 100644
          if (r != VK_SUCCESS) {
              return r;
          }
-@@ -472,8 +501,11 @@ void hle_tl_wait(uint64_t value)
-         if (r != VK_SUCCESS && r != VK_TIMEOUT) {
-             wait_failed(r, "vkWaitSemaphores", value);  /* completed: all (hle_tl_lose) */
-         }
-+        if (hle_vk_lost()) {
-+            break;
-+        }
-         uint64_t v = 0;
--        T.vkGetSemaphoreCounterValue(g_hvk.dev, g_tl.sem, &v);
-+        sem_value(g_tl.sem, &v);
-         publish(v);
+@@ -471,8 +500,12 @@ bool hle_tl_wait_for(uint64_t value, uint64_t ns)
+     if (r != VK_SUCCESS && r != VK_TIMEOUT) {
+         wait_failed(r, "vkWaitSemaphores", value);  /* completed: all (hle_tl_lose) */
      }
++    if (hle_vk_lost()) {
++        hle_hitch_leave(pa);
++        return true;
++    }
+     uint64_t v = 0;
+-    T.vkGetSemaphoreCounterValue(g_hvk.dev, g_tl.sem, &v);
++    sem_value(g_tl.sem, &v);
+     publish(v);
      hle_hitch_leave(pa);
+     return hle_tl_completed() >= value;

@@ -510,7 +510,9 @@ int nc_jmp_lines(const char *path, const uint8_t *x, uint32_t len, uint32_t titl
     const uint32_t cert = rd32(x + 0x118) - rd32(x + 0x104);
     const uint32_t sold = cert < len && len - cert >= 0xA4 ? rd32(x + cert + 0xA0) & 7u : 0;
     /* (the file name's region too, "Game {kind} (PAL) [author]": a header
-     * left saying another, Blade II's PAL widescreen patch's "NTSC") */
+     * left saying another, Blade II's PAL widescreen patch's "NTSC". Over a
+     * header that says any: Far Cry Instincts' 60 fps patch, "Global" and
+     * named (NTSC), wrote its byte into other code of the German release) */
     uint32_t regions = j.regions;
     const char *base = path;
     for (const char *c = path; *c; c++) {
@@ -524,7 +526,8 @@ int nc_jmp_lines(const char *path, const uint8_t *x, uint32_t len, uint32_t titl
     if (ge && ge - g < 120) {
         char grp[128];
         snprintf(grp, sizeof(grp), "%.*s", (int)(ge - g - 1), g + 1);
-        regions |= region_mask(grp);
+        const uint32_t named = region_mask(grp);
+        regions = named && regions == 7 ? named : regions | named;
     }
     if (offsets && !j.ncrc && regions && sold && !(regions & sold)) {
         snprintf(why, wn, "its offsets are another region's release's (%s)",

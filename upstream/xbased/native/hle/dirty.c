@@ -42,7 +42,7 @@ static uint8_t *g_hdirty;
 static void stale_open(uint32_t pa, bool write)
 {
     for (unsigned k = 0; k < 16 && nc_vm_noaccess_has(g_vm, pa); k++) {
-        hle_mem_stale_access_rw(pa, write);
+        hle_mem_stale_access_rw(pa, write, NULL);
     }
 }
 
@@ -90,6 +90,7 @@ void nc_hle_dirty_init(NcVm *vm)
     nc_vm_write_hook = hle_va_store;
     nc_vm_read_hook = va_load;
     nc_vm_free_hook = freed;
+    __atomic_store_n(&nc_irq_rise_hook, hle_mem_guest_irq, __ATOMIC_RELEASE);
     /* overlapped file reads: the reader waits for the GPU, not the guest */
     nc_vm_dma = (NcVmDma){hle_mem_write_fence, hle_mem_wait_fence, hle_host_mem_set_dirty};
 }
@@ -183,6 +184,15 @@ void hle_host_mem_rearm(uint32_t pa, uint32_t len)
     protect_runs(pa, len, true);
 }
 
+/* Pages just opened to the guest's stores, counted as written again. The
+ * write that opened them was counted while they were still closed: a look at
+ * them between the two takes that count in and finds them closed, and the
+ * stores from here on have no count of their own. */
+static void opened(uint32_t pa, uint32_t len)
+{
+    hle_mem_host_wrote(pa, len);
+}
+
 /* A host write: every view of the page writable (the host writes through
  * the guest's), untracked until protected again. */
 static void make_dirty(uint32_t pa)
@@ -202,10 +212,14 @@ static void open_view(uint32_t pa, void *at)
 {
 #ifdef NC_VM_GROUPS
     if (g_nc_grp > 1) {
-        /* (its host page opens once its neighbours allow it: vm.c) */
+        /* (the page's own view; or its host page, which opens once its
+         * neighbours allow it: vm.c) */
+        const bool own = nc_vm_own_open(g_vm, at);
         const uint64_t va = nc_vm_guest_of(g_vm, at);
         if (va != UINT64_MAX) {
-            nc_vm_grp_open(g_vm, (uint32_t)va);
+            if (!own) {
+                nc_vm_grp_open(g_vm, (uint32_t)va);
+            }
             __atomic_store_n(&g_vm->wp[pa / NC_PAGE], NC_WP_WRITTEN, __ATOMIC_RELEASE);
             return;
         }
@@ -276,7 +290,9 @@ void hle_host_mem_set_dirty(uint32_t pa, uint32_t len)
     hle_mem_host_wrote(pa, len);        /* counted as its pages' writes */
     code_written(pa, len);
     unguard_written(pa, len);
-    protect_runs(pa, len, false);
+    if (protect_runs(pa, len, false)) {
+        opened(pa, len);
+    }
     nc_irq_ram_written(pa, len);        /* (a spin-wait reading it ends its wait) */
 }
 
@@ -309,8 +325,27 @@ void hle_host_mem_noaccess(uint32_t pa, uint32_t len, bool on)
 /* A guest store to a clean page: the first-write barrier, then the write. */
 static void first_write(uint32_t pa, uint32_t len)
 {
-    hle_mem_first_write(pa, len);
+    hle_mem_first_write(pa, len, NULL);
     make_dirty(pa);
+    opened(pa, 1);
+}
+
+/* A store made beside the bytes the GPU's work holds on its page
+ * (mem/barrier.h hle_mem_store_beside), the page still protected: dirty to
+ * the trackers through g_hdirty. After the store: a look at the page between
+ * the two sees it at the next. */
+static void beside_stored(uint32_t pa, uint32_t len)
+{
+    hle_mem_beside_stored(pa, len);
+    if (g_hdirty) {
+        __atomic_store_n(&g_hdirty[pa / NC_PAGE], 1, __ATOMIC_RELEASE);
+    }
+}
+
+static void beside_storing(uint32_t pa, uint32_t len)
+{
+    nc_core_code_written(pa);
+    hle_mem_beside_storing(pa, len);
 }
 
 /* A store the host makes for the guest into [pa, pa + len), within a page
@@ -319,6 +354,11 @@ static void guest_stored(uint32_t pa, uint32_t len)
 {
     nc_core_code_written(pa);
     if (g_vm->wp[pa / NC_PAGE] == NC_WP_CLEAN) {
+        if (hle_mem_store_beside(pa, pa + len)) {
+            hle_mem_beside_storing(pa, len);
+            beside_stored(pa, len);
+            return;
+        }
         first_write(pa, len);
     } else if (g_vm->wp[pa / NC_PAGE] == NC_WP_WRITTEN) {
         make_dirty(pa);
@@ -500,18 +540,18 @@ static void dirty_sample(uint32_t pa)
 static __thread uintptr_t t_open_at;
 static __thread unsigned t_open_again;
 
-bool nc_hle_dirty_fault(const siginfo_t *info, void *ucontext)
+int nc_hle_dirty_fault(const siginfo_t *info, void *ucontext, const HleGuestWait *w)
 {
     if (!g_vm) {
-        return false;
+        return NC_DIRTY_NOT;
     }
     const uint64_t guest = nc_vm_guest_of(g_vm, info->si_addr);
     if (guest == UINT64_MAX) {
-        return false;
+        return NC_DIRTY_NOT;
     }
     const uint32_t pa = nc_vm_phys(g_vm, (uint32_t)guest);
     if (pa == UINT32_MAX || pa >= g_vm->phys_end) {
-        return false;
+        return NC_DIRTY_NOT;
     }
     if (nc_vm_noaccess_has(g_vm, pa)) {
         /* a read or write of memory an image is newer than (the frame on
@@ -525,13 +565,13 @@ bool nc_hle_dirty_fault(const siginfo_t *info, void *ucontext)
         const bool known = nc_ram_access_span(g_vm, info, ucontext, &lo, &hi, &store);
         const int nb = known ? hle_mem_stale_neighbour(lo, hi) : 0;
         if (nb == 2 || (nb == 1 && nc_ram_emulate(g_vm, info, ucontext, guest_stored))) {
-            return true;                    /* (2: the page given back, the access runs again) */
+            return NC_DIRTY_SERVED;         /* (2: the page given back, the access runs again) */
         }
-        hle_mem_stale_access_rw(pa, known ? store : !nc_ram_fault_reads(info, ucontext));
-        return true;
+        return hle_mem_stale_access_rw(pa, known ? store : !nc_ram_fault_reads(info, ucontext), w)
+                   ? NC_DIRTY_SERVED : NC_DIRTY_LEFT;
     }
     if (nc_vm_guest_ro_has(g_vm, (uint32_t)guest)) {
-        return false; /* a store to a page the title made read-only: its own fault (core.c) */
+        return NC_DIRTY_NOT; /* a store to a page the title made read-only: its own fault (core.c) */
     }
     const uint8_t wp = __atomic_load_n(&g_vm->wp[pa / NC_PAGE], __ATOMIC_ACQUIRE);
     if (!wp) {
@@ -548,18 +588,18 @@ bool nc_hle_dirty_fault(const siginfo_t *info, void *ucontext)
             t_open_again = 0;
         }
         if (t_open_again++ < 4) {
-            return true;
+            return NC_DIRTY_SERVED;
         }
         if (g_open_logged++ < 8) {
             nc_log("xbased-native-watch", "write fault at guest %08x (pa %08x), a page tracking "
                    "doesn't hold protected", (uint32_t)guest, pa);
         }
-        return false;
+        return NC_DIRTY_NOT;
     }
     t_open_at = 0;                      /* a tracked page's fault: the count above starts again */
     if (wp == NC_WP_WRITTEN) {
         open_view(pa, info->si_addr);   /* written through another view already */
-        return true;
+        return NC_DIRTY_SERVED;
     }
     dirty_sample(pa);
     nc_core_code_written(pa);           /* code over which a store came: translated again */
@@ -568,11 +608,24 @@ bool nc_hle_dirty_fault(const siginfo_t *info, void *ucontext)
     }
     if (g_all_views) {
         first_write(pa, 4);
-        return true;
+        return NC_DIRTY_SERVED;
     }
-    hle_mem_first_write(pa, 4);
+    /* Beside what the GPU's work holds on the page (a small target, 128
+     * bytes, in the middle of the title's own data): made through the host's
+     * view, the page left closed, nothing waited for. */
+    uint32_t lo, hi;
+    bool store;
+    if (hle_mem_uses_part(pa) && nc_ram_access_span(g_vm, info, ucontext, &lo, &hi, &store) && store &&
+        hle_mem_store_beside(lo, hi) && nc_ram_emulate(g_vm, info, ucontext, beside_storing)) {
+        beside_stored(lo, hi - lo);
+        return NC_DIRTY_SERVED;
+    }
+    if (!hle_mem_first_write(pa, 4, w)) {
+        return NC_DIRTY_LEFT;
+    }
     open_view(pa, info->si_addr);
-    return true;
+    opened(pa, 1);
+    return NC_DIRTY_SERVED;
 }
 
 /* The run's end, phase 1 (nc_hle_stop: the vCPU gone, the decoder too):
@@ -609,6 +662,7 @@ void nc_hle_dirty_end(void)
     nc_vm_write_hook = NULL;
     nc_vm_read_hook = NULL;
     nc_vm_free_hook = NULL;
+    __atomic_store_n(&nc_irq_rise_hook, NULL, __ATOMIC_RELEASE);
     nc_vm_dma = (NcVmDma){0};
     g_vm = NULL;
     free(g_hdirty);

@@ -11,9 +11,10 @@
  * hub and moves a packet each way every 1 ms frame (ohci.c's isochronous
  * TDs).
  *
- * Here the microphone is the system's default recording device and the
- * earpiece its default playback device (beside the game's sound), through
- * SDL's audio streams, converted to and from the title's rate. A packet
+ * Here the microphone and the earpiece (beside the game's sound) are the
+ * devices the settings chose, else the system's default ones (sounddev.c),
+ * converted to and from the title's rate, the earpiece at the settings'
+ * volume (voice.volume). A packet
  * carries the frame's share of the rate (16 kHz: 16 samples; 11025 Hz: 11
  * or 12, as the frames add up); the microphone short of it, silence fills
  * it, and more than 100 ms waiting (the title stopped reading) is dropped.
@@ -26,6 +27,7 @@
  * writes the earpiece's samples there (16-bit mono at the log's rate).
  */
 #include "native/core/devenv.h"
+#include "native/dev/sounddev.h"
 #include "native/dev/usb.h"
 
 #include <stdio.h>
@@ -33,9 +35,6 @@
 #include <string.h>
 
 #include <SDL3/SDL.h>
-#ifdef XBASED_UWP
-#include "native/compat/uwp/uwp.h"
-#endif
 
 #define EP_OUT 4
 #define EP_IN  5
@@ -66,17 +65,32 @@ typedef struct Comm {
     unsigned rate;
     uint64_t in_frames, out_frames;     /* packets, for each one's share of the rate */
     uint64_t in_packets, out_packets, in_short;
-    SDL_AudioStream *mic, *ear;
+    NcSound mic, ear;
+    float gain;                         /* the earpiece's, as its stream has it */
     bool opened;
-    SDL_AudioSpec wav_spec;             /* NC_VOICE_IN_WAV: the file, looped through mic */
+    SDL_AudioSpec wav_spec;             /* NC_VOICE_IN_WAV: the file, looped through a stream of its own */
+    SDL_AudioStream *wav_st;
     uint8_t *wav;
     uint32_t wav_len;
     FILE *out_raw;                      /* NC_VOICE_OUT_RAW */
-    bool audio;                         /* SDL's audio started for it (let go at the run's stop) */
     struct Comm *next;                  /* the run's communicators (nc_comm_stop, nc_comm_end) */
 } Comm;
 
 static Comm *g_comms;
+
+static SDL_AtomicInt g_volume = {100};  /* percent */
+
+void nc_comm_set_volume(int percent)
+{
+    SDL_SetAtomicInt(&g_volume, percent < 0 ? 0 : percent > 200 ? 200 : percent);
+}
+
+/* the microphone's stream (the test's file in its place), held */
+static SDL_AudioStream *mic_hold(Comm *c)
+{
+    SDL_AudioStream *st = nc_sound_hold(&c->mic);
+    return c->wav_st ? c->wav_st : st;
+}
 
 /* samples in the packet of frame n at the rate */
 static unsigned frame_samples(unsigned rate, uint64_t n)
@@ -87,14 +101,18 @@ static unsigned frame_samples(unsigned rate, uint64_t n)
 static void streams_format(Comm *c)
 {
     const SDL_AudioSpec spec = {SDL_AUDIO_S16LE, 1, (int)c->rate};
-    if (c->mic) {
-        SDL_SetAudioStreamFormat(c->mic, NULL, &spec);  /* the device's side stays its own */
-        SDL_ClearAudioStream(c->mic);
+    SDL_AudioStream *st = mic_hold(c);
+    if (st) {
+        SDL_SetAudioStreamFormat(st, NULL, &spec);  /* the device's side stays its own */
+        SDL_ClearAudioStream(st);
     }
-    if (c->ear) {
-        SDL_SetAudioStreamFormat(c->ear, &spec, NULL);
-        SDL_ClearAudioStream(c->ear);
+    nc_sound_release();
+    st = nc_sound_hold(&c->ear);
+    if (st) {
+        SDL_SetAudioStreamFormat(st, &spec, NULL);
+        SDL_ClearAudioStream(st);
     }
+    nc_sound_release();
 }
 
 #ifndef XBASED_UWP
@@ -117,13 +135,11 @@ static void streams_open(Comm *c)
         return;
     }
     c->opened = true;
-#ifndef XBASED_UWP
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+    if (!nc_sound_up()) {
         nc_log("xbased-native-usb", "communicator: no audio (%s)", SDL_GetError());
         return;
     }
-    c->audio = true;
-#endif
+    char about[256];
     const SDL_AudioSpec spec = {SDL_AUDIO_S16LE, 1, (int)c->rate};
 #ifdef XBASED_DEVCTL
     const char *wav = nc_devenv("NC_VOICE_IN_WAV");
@@ -132,7 +148,7 @@ static void streams_open(Comm *c)
 #endif
     if (wav && wav[0]) {
         if (SDL_LoadWAV(wav, &c->wav_spec, &c->wav, &c->wav_len)) {
-            c->mic = SDL_CreateAudioStream(&c->wav_spec, &spec);
+            c->wav_st = SDL_CreateAudioStream(&c->wav_spec, &spec);
             nc_log("xbased-native-usb", "communicator: the microphone is %s (%d Hz, %d channel(s))", wav,
                    c->wav_spec.freq, c->wav_spec.channels);
         } else {
@@ -144,27 +160,21 @@ static void streams_open(Comm *c)
          * wait on it), and XAudio2 has no microphone */
         nc_log("xbased-native-usb", "communicator: no microphone on the Xbox");
 #else
-        c->mic = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, NULL, NULL);
-        if (c->mic) {
-            SDL_SetAudioStreamPutCallback(c->mic, mic_put, c);
-            SDL_ResumeAudioStreamDevice(c->mic);
-            nc_log("xbased-native-usb", "communicator: the microphone is the system's");
+        if (nc_sound_open(&c->mic, NC_SOUND_MIC, &spec, 0, mic_put, c)) {
+            nc_sound_pause(&c->mic, false);
+            nc_sound_about(&c->mic, about, sizeof(about));
+            nc_log("xbased-native-usb", "communicator: the microphone is %s", about);
         } else {
             nc_log("xbased-native-usb", "communicator: no microphone (%s)", SDL_GetError());
         }
 #endif
     }
-#ifdef XBASED_UWP
-    c->ear = uwp_audio_open(&spec, 0, NULL, NULL);     /* (uwp_audio.c) */
-    if (c->ear) {
-        uwp_audio_pause(c->ear, false);
+    if (nc_sound_open(&c->ear, NC_SOUND_VOICE, &spec, 0, NULL, NULL)) {
+        c->gain = 1.0f;
+        nc_sound_pause(&c->ear, false);
+        nc_sound_about(&c->ear, about, sizeof(about));
+        nc_log("xbased-native-usb", "communicator: its earpiece is %s, at %d%%", about, SDL_GetAtomicInt(&g_volume));
     } else {
-#else
-    c->ear = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-    if (c->ear) {
-        SDL_ResumeAudioStreamDevice(c->ear);
-    } else {
-#endif
         nc_log("xbased-native-usb", "communicator: no earpiece output (%s)", SDL_GetError());
     }
 }
@@ -202,17 +212,19 @@ static int comm_data(NcUsbDev *d, bool in, int ep, uint8_t *buf, int len)
         int n = (int)frame_samples(c->rate, c->in_frames++) * 2;
         n = n > len ? len : n;
         int got = 0;
-        if (c->mic) {
-            if (c->wav && SDL_GetAudioStreamAvailable(c->mic) < n) {
-                SDL_PutAudioStreamData(c->mic, c->wav, (int)c->wav_len);    /* the file again */
+        SDL_AudioStream *mic = mic_hold(c);
+        if (mic) {
+            if (c->wav && SDL_GetAudioStreamAvailable(mic) < n) {
+                SDL_PutAudioStreamData(mic, c->wav, (int)c->wav_len);   /* the file again */
             }
             const int max_q = (int)c->rate * 2 / 10;
-            if (!c->wav && SDL_GetAudioStreamAvailable(c->mic) > max_q) {
-                SDL_ClearAudioStream(c->mic);   /* not read for 100 ms: from now on */
+            if (!c->wav && SDL_GetAudioStreamAvailable(mic) > max_q) {
+                SDL_ClearAudioStream(mic);      /* not read for 100 ms: from now on */
             }
-            got = SDL_GetAudioStreamData(c->mic, buf, n);
+            got = SDL_GetAudioStreamData(mic, buf, n);
             got = got < 0 ? 0 : got;
         }
+        nc_sound_release();
         if (got < n) {
             memset(buf + got, 0, (size_t)(n - got));
             c->in_short++;
@@ -228,12 +240,19 @@ static int comm_data(NcUsbDev *d, bool in, int ep, uint8_t *buf, int len)
         c->out_packets++;
         c->out_frames++;
         if (len > 0) {
-            if (c->ear) {
-                if (SDL_GetAudioStreamQueued(c->ear) > (int)c->rate * 2 / 5) {
-                    SDL_ClearAudioStream(c->ear);   /* 200 ms behind: caught up */
+            SDL_AudioStream *ear = nc_sound_hold(&c->ear);
+            if (ear) {
+                const float gain = (float)SDL_GetAtomicInt(&g_volume) / 100.0f;
+                if (c->gain != gain) {
+                    c->gain = gain;
+                    SDL_SetAudioStreamGain(ear, gain);
                 }
-                SDL_PutAudioStreamData(c->ear, buf, len);
+                if (SDL_GetAudioStreamQueued(ear) > (int)c->rate * 2 / 5) {
+                    SDL_ClearAudioStream(ear);  /* 200 ms behind: caught up */
+                }
+                SDL_PutAudioStreamData(ear, buf, len);
             }
+            nc_sound_release();
             if (c->out_raw) {
                 fwrite(buf, 1, (size_t)len, c->out_raw);
             }
@@ -247,12 +266,16 @@ static void comm_reset(NcUsbDev *d)
 {
     Comm *c = d->opaque;
     c->in_frames = c->out_frames = 0;
-    if (c->mic && !c->wav) {
-        SDL_ClearAudioStream(c->mic);
+    SDL_AudioStream *st = nc_sound_hold(&c->mic);
+    if (st) {
+        SDL_ClearAudioStream(st);
     }
-    if (c->ear) {
-        SDL_ClearAudioStream(c->ear);
+    nc_sound_release();
+    st = nc_sound_hold(&c->ear);
+    if (st) {
+        SDL_ClearAudioStream(st);
     }
+    nc_sound_release();
 }
 
 NcUsbDev *nc_comm_new(void)
@@ -280,39 +303,24 @@ NcUsbDev *nc_comm_new(void)
         c->out_raw = fopen(raw, "wb");
     }
 #endif
-    nc_log("xbased-native-usb", "communicator in player 1's controller (slot A)%s", c->out_raw ? ", earpiece to a file" : "");
+    nc_log("xbased-native-usb", "communicator%s", c->out_raw ? ", earpiece to a file" : "");
     return &c->dev;
 }
 
 /* The run's end, phase 1 (nc_dev_stop, after OHCI's frame thread is
  * joined): the system's microphone and earpiece closed (no callback of
- * theirs comes after it), the earpiece's file closed, SDL's audio let go of
- * as much as each one took it. */
+ * theirs comes after it), the earpiece's file closed */
 void nc_comm_stop(void)
 {
     for (Comm *c = g_comms; c; c = c->next) {
-        if (c->mic) {
-            SDL_DestroyAudioStream(c->mic);
-            c->mic = NULL;
-        }
-        if (c->ear) {
-#ifdef XBASED_UWP
-            uwp_audio_close(c->ear);
-#else
-            SDL_DestroyAudioStream(c->ear);
-#endif
-            c->ear = NULL;
-        }
+        nc_sound_close(&c->mic);
+        nc_sound_close(&c->ear);
+        SDL_DestroyAudioStream(c->wav_st);
+        c->wav_st = NULL;
         if (c->out_raw) {
             fclose(c->out_raw);
             c->out_raw = NULL;
         }
-#ifndef XBASED_UWP
-        if (c->audio) {
-            SDL_QuitSubSystem(SDL_INIT_AUDIO);
-            c->audio = false;
-        }
-#endif
     }
 }
 

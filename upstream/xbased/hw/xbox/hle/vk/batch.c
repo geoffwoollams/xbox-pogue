@@ -8,7 +8,9 @@
  * draw: each strip's vertices as 32-bit indices in a per-frame-slot buffer,
  * the strips separated by primitive restart, so the GPU draws exactly the
  * same triangles. vertexOffset is the run's first vertex, so gl_VertexIndex
- * keeps the value each draw gave it.
+ * keeps the value each draw gave it. A driver that can't turn restart on by
+ * draw (the Xbox's Direct3D 12, Qualcomm's own) has the strips sewn, filled
+ * ones only (pb/strips.h): Blinx ran at 13 fps on a phone with Qualcomm's.
  *
  * The held draws are recorded before anything else: every recording command
  * in the device table goes through a wrapper (batch_wrap.h) that records them
@@ -18,6 +20,7 @@
 #include "hw/xbox/hle/vk/batch.h"
 
 #include "hw/xbox/hle/hle.h"
+#include "hw/xbox/hle/pb/strips.h"
 #include "hw/xbox/hle/vk/vkdev.h"
 
 #include "native/core/devenv.h"
@@ -39,7 +42,7 @@ static struct VolkDeviceTable R;    /* the real entry points */
  * run held is recorded before its command buffer ends (a run's end submits
  * every recording, render thread). */
 static struct {
-    bool on;
+    bool on, sew;                   /* sew: no restart by draw */
     VkBuffer buf;
     VkDeviceMemory mem;
     uint32_t *map;
@@ -50,6 +53,7 @@ static struct {
     uint32_t first, count;          /* its first draw, as it came */
     uint32_t base;                  /* vertexOffset of the merged draw */
     uint32_t istart, n;             /* its indices (absolute index, count); n = 0: not written */
+    uint32_t last;                  /* the last of them */
     uint32_t draws;
     uint64_t batches, merged;
 } g_b;
@@ -64,9 +68,13 @@ static void flush(void)
         return;
     }
     R.vkCmdBindIndexBuffer(cb, g_b.buf, (VkDeviceSize)g_b.istart * 4, VK_INDEX_TYPE_UINT32);
-    R.vkCmdSetPrimitiveRestartEnable(cb, VK_TRUE);
+    if (!g_b.sew) {
+        R.vkCmdSetPrimitiveRestartEnable(cb, VK_TRUE);
+    }
     R.vkCmdDrawIndexed(cb, g_b.n, 1, 0, (int32_t)g_b.base, 0);
-    R.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+    if (!g_b.sew) {
+        R.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+    }
     hle_draw_ibuf_lost();               /* the draw path's index buffer is no longer bound */
     g_b.batches++;
     g_b.merged += g_b.draws;
@@ -88,20 +96,23 @@ void hle_batch_install(struct VolkDeviceTable *t)
     wrap_table(t);
 }
 
-/* Writes a strip's indices (relative to the run's base) at the slot's head. */
-static bool put(uint32_t first, uint32_t count, bool restart)
+/* Writes a strip's indices (relative to the run's base) at the slot's head,
+ * after what keeps it apart from the one before it (next). */
+static bool put(uint32_t first, uint32_t count, bool next)
 {
-    uint32_t need = count + (restart ? 1 : 0);
+    const uint32_t gap = !next ? 0 : g_b.sew ? hle_strips_gap(g_b.n) : 1, need = gap + count;
     if (g_b.pos + need > SLOT_INDICES || first < g_b.base) {
         return false;
     }
     uint32_t *p = g_b.map + g_b.slot_base + g_b.pos;
-    if (restart) {
-        *p++ = RESTART;
+    const uint32_t at = first - g_b.base;
+    for (uint32_t i = 0; i < gap; i++) {
+        *p++ = !g_b.sew ? RESTART : i ? at : g_b.last;
     }
     for (uint32_t i = 0; i < count; i++) {
-        p[i] = first - g_b.base + i;
+        p[i] = at + i;
     }
+    g_b.last = at + count - 1;
     g_b.pos += need;
     g_b.n += need;
     return true;
@@ -109,7 +120,7 @@ static bool put(uint32_t first, uint32_t count, bool restart)
 
 bool hle_batch_draw(VkCommandBuffer cb, VkPrimitiveTopology prim, uint32_t first, uint32_t count)
 {
-    if (!g_b.on || !count) {
+    if (!g_b.on || !count || (g_b.sew && prim != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)) {
         return false;
     }
     if (g_b.cb == cb && g_b.prim == prim) {
@@ -179,10 +190,7 @@ void hle_batch_init(void)
         hle_log("xbased-hle-back", "strip batching %s", g_b.buf ? "on" : "off");
         return;
     }
-    if (!g_hvk.caps.eds2) {             /* restart is the pipelines' then, off (vk/draw.c) */
-        hle_log("xbased-hle-back", "strip batching off: no dynamic primitive restart");
-        return;
-    }
+    g_b.sew = !g_hvk.caps.eds2;         /* (restart is the pipelines' then, off: vk/draw.c) */
     const VkDeviceSize size = (VkDeviceSize)SLOTS * SLOT_INDICES * 4;
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
@@ -210,7 +218,7 @@ void hle_batch_init(void)
     R.vkBindBufferMemory(g_hvk.dev, g_b.buf, g_b.mem, 0);
     R.vkMapMemory(g_hvk.dev, g_b.mem, 0, size, 0, (void **)&g_b.map);
     g_b.on = g_b.map != NULL;
-    hle_log("xbased-hle-back", "strip batching %s (%u KiB of indices per frame slot)", g_b.on ? "on" : "off",
-            SLOT_INDICES * 4 / 1024);
+    hle_log("xbased-hle-back", "strip batching %s (%u KiB of indices per frame slot)%s", g_b.on ? "on" : "off",
+            SLOT_INDICES * 4 / 1024, g_b.sew ? ", without primitive restart" : "");
 }
 

@@ -12,9 +12,16 @@
 
 static HlePageUse g_pu;
 static HlePageFree g_pf;
+/* The GPU's uses of part of a page (use_mark): the bytes each has there */
+static HlePartUse g_parts;          /* under g_parts_lock */
+static int g_parts_lock;
+static uint64_t g_parts_max;        /* the last value marked there (atomic) */
+static uint64_t g_beside_v;         /* hle_mem_store_beside: the use the last ones were beside, */
+static unsigned g_beside_n;         /* ... and how many */
 static uint64_t g_ram, g_ram_cap;   /* reachable, backed (hle_barrier_bound) */
 static uint64_t (*g_completed)(void);
 static void (*g_wait)(uint64_t);
+static bool (*g_wait_for)(uint64_t, uint64_t);
 static void (*g_flush)(uint64_t);
 static uint32_t *g_contended;       /* bit per page: a first write there waited */
 static HleBarrierStats g_st;
@@ -95,10 +102,31 @@ void hle_barrier_bound(uint64_t ram_size)
     }
 }
 
-void hle_barrier_set_waiter(uint64_t (*completed)(void), void (*wait)(uint64_t))
+void hle_barrier_set_waiter(uint64_t (*completed)(void), void (*wait)(uint64_t),
+                            bool (*wait_for)(uint64_t value, uint64_t ns))
 {
     g_completed = completed;
     g_wait = wait;
+    g_wait_for = wait_for;
+}
+
+/* The guest's thread waits for the GPU to reach v. False: left for an
+ * interrupt (HleGuestWait), looked for every so often: nothing wakes a wait
+ * in the driver but the GPU. */
+#define GUEST_WAIT_NS 1000000ull
+
+static bool guest_wait(uint64_t v, const HleGuestWait *w)
+{
+    if (!w || !g_wait_for) {
+        g_wait(v);
+        return true;
+    }
+    do {
+        if (w->due(w->opaque)) {
+            return false;
+        }
+    } while (!g_wait_for(v, GUEST_WAIT_NS));
+    return true;
 }
 
 void hle_barrier_set_flush(void (*flush)(uint64_t value))
@@ -189,12 +217,146 @@ uint64_t hle_mem_wseq_sum(uint32_t pa, uint32_t len, uint32_t *first, uint32_t *
     return s;
 }
 
+static void parts_lock(void)
+{
+    while (__atomic_exchange_n(&g_parts_lock, 1, __ATOMIC_ACQUIRE)) {
+        sched_yield();
+    }
+}
+
+static void parts_unlock(void)
+{
+    __atomic_store_n(&g_parts_lock, 0, __ATOMIC_RELEASE);
+}
+
+static bool part_mark(uint32_t pa, uint32_t len, uint64_t value)
+{
+    const uint64_t done = g_completed ? g_completed() : 0;
+    parts_lock();
+    const bool ok = hle_partuse_mark(&g_parts, pa, len, value, done);
+    if (ok && value > g_parts_max) {
+        __atomic_store_n(&g_parts_max, value, __ATOMIC_RELEASE);
+    }
+    parts_unlock();
+    return ok;
+}
+
+/* The GPU uses [pa, pa + len) up to value: its own pages whole, one it shares
+ * with other data (its first, its last) by its bytes there. Far Cry
+ * Instincts keeps data of its own beside a 16 x 2 target, 128 bytes, that it
+ * draws every frame: counted whole, that page held each frame's first store
+ * to the data until the GPU had drawn the frame, 10 to 16 ms where the GPU is
+ * slow, the vertical blank's interrupt waiting too. */
+static void use_mark(uint32_t pa, uint32_t len, uint64_t value)
+{
+    uint64_t lo = pa, hi = (uint64_t)pa + len;
+    if (lo & 4095) {
+        const uint64_t e = MIN(hi, (lo | 4095) + 1);
+        if (part_mark(pa, (uint32_t)(e - lo), value)) {
+            lo = e;
+        }
+    }
+    if ((hi & 4095) && lo < hi) {
+        const uint64_t s = MAX(lo, hi & ~4095ull);
+        if (part_mark((uint32_t)s, (uint32_t)(hi - s), value)) {
+            hi = s;
+        }
+    }
+    if (lo < hi) {
+        hle_pageuse_mark(&g_pu, (uint32_t)lo, (uint32_t)(hi - lo), value);
+    }
+    g_pu.max = MAX(g_pu.max, value);    /* (something is armed: hle_mem_first_write) */
+}
+
+/* The last GPU use of the bytes [pa, pa + len) */
+static uint64_t use_get(uint32_t pa, uint32_t len)
+{
+    uint64_t v = hle_pageuse_get(&g_pu, pa, len);
+    if (g_completed && __atomic_load_n(&g_parts_max, __ATOMIC_ACQUIRE) > g_completed()) {
+        parts_lock();
+        v = MAX(v, hle_partuse_get(&g_parts, pa, len));
+        parts_unlock();
+    }
+    return v;
+}
+
+/* ... of any byte on the pages [pa, pa + len) reaches */
+static uint64_t use_get_pages(uint32_t pa, uint32_t len)
+{
+    const uint32_t lo = pa & ~4095u;
+    return use_get(lo, (uint32_t)((((uint64_t)pa + len + 4095) & ~4095ull) - lo));
+}
+
+/* So many stores beside one use and the submission it goes with is asked for
+ * (a decoder may keep it open for as long as the title pushes nothing) */
+#define BESIDE_FLUSH 32
+
+bool hle_mem_uses_part(uint32_t pa)
+{
+    return g_completed && __atomic_load_n(&g_parts_max, __ATOMIC_ACQUIRE) > g_completed() &&
+           hle_pageuse_get(&g_pu, pa, 1) <= g_completed();
+}
+
+bool hle_mem_store_beside(uint32_t lo, uint32_t hi)
+{
+    if (hi <= lo || hi > g_ram || lo >> 12 != (hi - 1) >> 12 || !hle_mem_uses_part(lo)) {
+        return false;
+    }
+    const uint64_t done = g_completed();
+    parts_lock();
+    const uint64_t v = hle_partuse_get(&g_parts, lo & ~4095u, 4096);
+    const bool beside = v > done && hle_partuse_get(&g_parts, lo, hi - lo) <= done;
+    parts_unlock();
+    if (beside) {
+        if (v != g_beside_v) {
+            g_beside_v = v;
+            g_beside_n = 0;
+        }
+        void (*flush)(uint64_t) = ++g_beside_n == BESIDE_FLUSH ? __atomic_load_n(&g_flush, __ATOMIC_ACQUIRE) : NULL;
+        if (flush) {
+            flush(v);
+        }
+    }
+    return beside;
+}
+
+/* A store to [pa, pa + len) comes, of whose page the bytes `span` (g_cspan)
+ * were copied for a draw that a later draw, not yet decoded, may read again:
+ * into them, those draws come first, as the console's GPU, close behind the
+ * pushes, would have read them */
+static bool copied_store(uint32_t span, uint32_t pa, uint32_t len)
+{
+    if ((pa & 4095) >= span >> 16 || (pa & 4095) + len <= (span & 0xFFFF)) {
+        return false;
+    }
+    void (*catch_up)(void) = __atomic_load_n(&g_catch_up, __ATOMIC_ACQUIRE);
+    if (catch_up) {
+        catch_up();
+    }
+    return true;
+}
+
+void hle_mem_beside_storing(uint32_t pa, uint32_t len)
+{
+    /* (the page stays closed to stores, and armed for its copied bytes till
+     * one of them is into those) */
+    if (g_cspan && copied_store(__atomic_load_n(&g_cspan[pa >> 12], __ATOMIC_ACQUIRE), pa, len)) {
+        __atomic_store_n(&g_cspan[pa >> 12], 0, __ATOMIC_RELEASE);
+    }
+}
+
+void hle_mem_beside_stored(uint32_t pa, uint32_t len)
+{
+    wseq_bump(pa, len);
+    g_st.beside++;
+}
+
 void hle_barrier_arm(uint32_t pa, uint32_t len, uint64_t value)
 {
     if (!len || (uint64_t)pa + len > g_ram) {
         return;
     }
-    hle_pageuse_mark(&g_pu, pa, len, value);
+    use_mark(pa, len, value);
     uint64_t lo = pa & ~4095u;
     uint64_t hi = ((uint64_t)pa + len + 4095) & ~4095ull;
     hle_host_mem_test_and_clear(hle_ram_addr_base() + lo, hi - lo);
@@ -234,12 +396,14 @@ static struct {
     bool guard;                                 /* a target's (hle_barrier_guard); else a frame's */
     bool open;                                  /* guard: its pages given back, though armed again
                                                    while the guest waited (till its next arming) */
+    bool reads, told;                           /* guard: hle_barrier_guard_reads' */
     uint32_t gen;                               /* guard: g_guard_gen at its last arming */
     uint64_t v;                                 /* guard: its image's landing (0: none asked) */
 } g_na[STALE_RANGES + GUARD_RANGES];
 static unsigned g_nna;
 static uint32_t g_guard_gen;                    /* (stale lock) */
 static uint32_t g_guard_drops = 1;              /* guards dropped or opened (atomic) */
+static uint32_t g_guard_told;                   /* hle_barrier_reads_told (atomic) */
 static uint64_t (*g_guard_fill)(uint32_t pa, uint32_t len, bool read);
 /* The guest's accesses beside a guard's bytes on its edge pages
  * (hle_mem_stale_neighbour), each a fault the host serves (a few us): a
@@ -395,6 +559,11 @@ void hle_barrier_set_stale(uint32_t pa, uint32_t len, void (*fill)(uint32_t pa, 
         }
     } else if (nst && na_find_kind(pa, len, false) < 0) {
         unsigned first = 0;
+        for (unsigned i = g_nna; i-- > 0;) {
+            if (!g_na[i].guard && g_na[i].pa == pa) {
+                na_drop(i);                 /* the same frame, more or fewer of its rows drawn */
+            }
+        }
         if (na_count(false, &first) == STALE_RANGES) {
             na_drop(first);                 /* the oldest, if no other room */
         }
@@ -403,6 +572,7 @@ void hle_barrier_set_stale(uint32_t pa, uint32_t len, void (*fill)(uint32_t pa, 
         g_na[g_nna].len = len;
         g_na[g_nna].guard = false;
         g_na[g_nna].open = false;
+        g_na[g_nna].reads = g_na[g_nna].told = false;
         g_na[g_nna++].v = 0;
     }
     __atomic_store_n(&g_stale, nst, __ATOMIC_RELEASE);
@@ -414,7 +584,7 @@ void hle_barrier_set_guard_fill(uint64_t (*fill)(uint32_t pa, uint32_t len, bool
     __atomic_store_n(&g_guard_fill, fill, __ATOMIC_RELEASE);
 }
 
-void hle_barrier_guard(uint32_t pa, uint32_t len)
+static void guard(uint32_t pa, uint32_t len, bool reads, bool told)
 {
     if (!len || (uint64_t)pa + len > g_ram) {
         return;
@@ -424,6 +594,8 @@ void hle_barrier_guard(uint32_t pa, uint32_t len)
     if (i >= 0) {
         g_na[i].gen = ++g_guard_gen;        /* drawn again: a landing asked for is older */
         g_na[i].v = 0;
+        g_na[i].reads = reads && g_na[i].reads;     /* (a colour target's over the same bytes stays one) */
+        g_na[i].told = told;
         if (g_na[i].open) {
             g_na[i].open = false;
             na_close(pa, len);
@@ -438,10 +610,27 @@ void hle_barrier_guard(uint32_t pa, uint32_t len)
         g_na[g_nna].len = len;
         g_na[g_nna].guard = true;
         g_na[g_nna].open = false;
+        g_na[g_nna].reads = reads;
+        g_na[g_nna].told = told;
         g_na[g_nna].gen = ++g_guard_gen;
         g_na[g_nna++].v = 0;
     }
     stale_unlock();
+}
+
+void hle_barrier_guard(uint32_t pa, uint32_t len)
+{
+    guard(pa, len, false, false);
+}
+
+void hle_barrier_guard_reads(uint32_t pa, uint32_t len, bool told)
+{
+    guard(pa, len, true, told);
+}
+
+uint32_t hle_barrier_reads_told(void)
+{
+    return __atomic_load_n(&g_guard_told, __ATOMIC_ACQUIRE);
 }
 
 void hle_barrier_guard_landing(uint32_t pa, uint32_t len, uint64_t v)
@@ -605,6 +794,8 @@ static struct {
         bool decoded;                   /* the decoder reached it */
     } e[RPT_PENDING];
     uint32_t seq;
+    int64_t left_ns[RPT_PAGES];         /* a wait left for an interrupt: since when it waits */
+    uint32_t left_frame[RPT_PAGES];     /* ... in which frame */
     uint64_t waits, ns, timeouts, held, lost;
 } g_rpt;
 static int g_rpt_lock;
@@ -749,18 +940,28 @@ static bool rpt_late(unsigned pg, uint32_t frame, bool *ahead)
     return late;
 }
 
-/* The guest's access to a report page (its thread): true if it was one. */
-static bool rpt_access(uint32_t pa)
+/* (g_rpt_waiting: the guest waits below) */
+void hle_mem_guest_irq(void)
+{
+    if (__atomic_load_n(&g_rpt_waiting, __ATOMIC_ACQUIRE)) {
+        hle_sem_post(&g_rpt_sem);
+    }
+}
+
+/* The guest's access to a report page (its thread): whether it was one, and
+ * its wait left for an interrupt (HleGuestWait) */
+enum { RPT_NOT, RPT_SERVED, RPT_LEFT };
+static int rpt_access(uint32_t pa, const HleGuestWait *w)
 {
     uint32_t (*scout)(void) = __atomic_load_n(&g_rpt_scout, __ATOMIC_ACQUIRE);
     if (!scout) {
-        return false;
+        return RPT_NOT;
     }
     rpt_lock();
     int pg = rpt_page(pa);
     rpt_unlock();
     if (pg < 0) {
-        return false;
+        return RPT_NOT;
     }
     /* what the guest pushed since its last PUT counted too: the frame it is
      * in now */
@@ -770,7 +971,10 @@ static bool rpt_access(uint32_t pa)
     bool late = rpt_late((unsigned)pg, frame, &ahead);
     rpt_unlock();
     if (late) {
-        const int64_t t0 = hle_now_ns();
+        const int64_t now = hle_now_ns();
+        /* (one left for an interrupt goes on: its limits are the whole wait's) */
+        const int64_t t0 = g_rpt.left_ns[pg] && g_rpt.left_frame[pg] == frame ? g_rpt.left_ns[pg] : now;
+        bool left = false;
         hle_host_guest_hold(true);              /* the guest's time stands still meanwhile */
         while (hle_sem_trywait(&g_rpt_sem)) {
             /* posts left from an earlier wait */
@@ -804,15 +1008,21 @@ static bool rpt_access(uint32_t pa)
                 late = false;
             }
             rpt_unlock();
-            if (!late) {
+            left = late && w && w->due(w->opaque);
+            if (!late || left) {
                 break;
             }
-            hle_sem_timedwait(&g_rpt_sem, 2);   /* a write, or 2 ms */
+            hle_sem_timedwait(&g_rpt_sem, 2);   /* a write, an interrupt, or 2 ms */
         }
         __atomic_store_n(&g_rpt_waiting, 0, __ATOMIC_RELEASE);
         hle_host_guest_hold(false);
-        g_rpt.waits++;
-        g_rpt.ns += (uint64_t)(hle_now_ns() - t0);
+        g_rpt.left_ns[pg] = left ? t0 : 0;
+        g_rpt.left_frame[pg] = frame;
+        g_rpt.waits += !left;
+        g_rpt.ns += (uint64_t)(hle_now_ns() - now);
+        if (left) {
+            return RPT_LEFT;
+        }
     }
     /* (the stale lock first, never inside the report one) */
     stale_lock();
@@ -826,7 +1036,7 @@ static bool rpt_access(uint32_t pa)
         }
     }
     rpt_unlock();
-    return true;
+    return RPT_SERVED;
 }
 
 static bool rpt_page_shut(uint32_t pa)
@@ -846,14 +1056,18 @@ void hle_barrier_report_stats(uint64_t *waits, uint64_t *ns, uint64_t *timeouts,
     *held = g_rpt.held;
 }
 
-void hle_mem_stale_access_rw(uint32_t pa, bool write)
+bool hle_mem_stale_access_rw(uint32_t pa, bool write, const HleGuestWait *w)
 {
-    if (rpt_access(pa)) {
+    const int rpt = rpt_access(pa, w);
+    if (rpt == RPT_LEFT) {
+        return false;
+    }
+    if (rpt == RPT_SERVED) {
         stale_lock();
         const bool covered = na_page_covered(pa >> 12, -1);
         stale_unlock();
         if (!covered) {
-            return;
+            return true;
         }
     }
     stale_lock();
@@ -864,9 +1078,17 @@ void hle_mem_stale_access_rw(uint32_t pa, bool write)
             hle_host_mem_noaccess(pa & ~4095u, 4096, false);
         }
         stale_unlock();
-        return;
+        return true;
     }
     const uint32_t lo = g_na[i].pa, len = g_na[i].len;
+    if (g_na[i].guard && g_na[i].reads && (write || g_na[i].told)) {
+        if (!write) {
+            __atomic_add_fetch(&g_guard_told, 1, __ATOMIC_RELEASE);
+        }
+        na_drop((unsigned)i);
+        stale_unlock();
+        return true;
+    }
     if (g_na[i].guard) {
         /* A target's memory, older than its image: its landing (the one
          * asked for already, or one asked for now: read, the guest reads
@@ -882,14 +1104,18 @@ void hle_mem_stale_access_rw(uint32_t pa, bool write)
         if (!v && fill) {
             v = fill(lo, len, !write);
         }
+        bool there = true;
         if (v && g_completed && v > g_completed()) {
             void (*flush)(uint64_t) = __atomic_load_n(&g_flush, __ATOMIC_ACQUIRE);
             if (flush) {
                 flush(v);
             }
-            g_wait(v);
+            there = guest_wait(v, w);
         }
         hle_host_guest_hold(false);
+        if (!there) {
+            return false;                       /* (the landing asked for is the guard's: g_na v) */
+        }
         stale_lock();
         const int j = na_find_kind(lo, len, true);
         if (j >= 0 && g_na[j].gen == gen) {
@@ -900,7 +1126,7 @@ void hle_mem_stale_access_rw(uint32_t pa, bool write)
             na_open_pages(lo, len, j, true);
         }
         stale_unlock();
-        return;
+        return true;
     }
     na_drop((unsigned)i);
     /* A frame no longer on screen as well: the console's back buffer holds the
@@ -919,15 +1145,16 @@ void hle_mem_stale_access_rw(uint32_t pa, bool write)
      * the guest's time standing still */
     hle_host_guest_hold(true);
     __atomic_load_n(&g_stale_fill, __ATOMIC_ACQUIRE)(lo, len);
-    const uint64_t v = hle_pageuse_get(&g_pu, lo, len);
+    const uint64_t v = use_get(lo, len);
     if (g_completed && v > g_completed()) {
         void (*flush)(uint64_t) = __atomic_load_n(&g_flush, __ATOMIC_ACQUIRE);
         if (flush) {
             flush(v);
         }
-        g_wait(v);
+        g_wait(v);                      /* (whole: the pages are open already) */
     }
     hle_host_guest_hold(false);
+    return true;
 }
 
 void hle_barrier_arm_keep(uint32_t pa, uint32_t len, uint64_t value)
@@ -950,7 +1177,7 @@ void hle_barrier_arm_src(uint32_t pa, uint32_t len, uint64_t value)
         return;
     }
     const uint32_t lo = pa & ~4095u, hi = (uint32_t)(((uint64_t)pa + len + 4095) & ~4095ull);
-    hle_pageuse_mark(&g_pu, lo, hi - lo, value);
+    use_mark(pa, len, value);
     hle_host_mem_rearm(lo, hi - lo);
 }
 
@@ -964,7 +1191,7 @@ uint64_t hle_mem_write_fence(uint32_t pa, uint32_t len)
     if (!g_completed || (!g_pu.max && !g_watch) || !len || (uint64_t)pa + len > g_ram) {
         return 0;
     }
-    const uint64_t v = hle_pageuse_get(&g_pu, pa, len);
+    const uint64_t v = use_get(pa, len);
     if (!v || v <= g_completed()) {
         return 0;
     }
@@ -984,38 +1211,30 @@ void hle_mem_wait_fence(uint64_t value)
     }
 }
 
-void hle_mem_first_write(uint64_t ram_addr, unsigned size)
+bool hle_mem_first_write(uint64_t ram_addr, unsigned size, const HleGuestWait *w)
 {
     uint64_t base = hle_ram_addr_base();
     if (ram_addr < base || ram_addr - base >= g_ram) {
-        return;
+        return true;
     }
     uint32_t pa = (uint32_t)(ram_addr - base);
     wseq_bump(pa, MAX(size, 1u));
-    /* A store into bytes copied for a draw that a later draw, not yet
-     * decoded, may read again: those draws come first, as the console's GPU,
-     * close behind the pushes, would have read them. The page is dirty from
-     * here on; the next copy arms it again. */
+    /* (the page is dirty from here on; the next copy arms it again) */
     const uint32_t span = g_cspan ? __atomic_exchange_n(&g_cspan[pa >> 12], 0, __ATOMIC_ACQ_REL) : 0;
-    if (span && (pa & 4095) >= (span & 0xFFFF) && (pa & 4095) < (span >> 16)) {
-        void (*catch_up)(void) = __atomic_load_n(&g_catch_up, __ATOMIC_ACQUIRE);
-        if (catch_up) {
-            catch_up();
-        }
-    }
+    copied_store(span, pa, 1);
     if (!g_pu.max && !g_watch) {
         if (span) {
-            return;                     /* armed for the catch-up only */
+            return true;                /* armed for the catch-up only */
         }
         /* Nothing was ever armed, so no HLE bit should be clean. A trap here
          * means the dirty client is not maintained (Step 1(c)). */
         if (g_st.unarmed++ == 0) {
             hle_log("xbased-hle-mem", "barrier: UNARMED trap at pa=%08x", pa);
         }
-        return;
+        return true;
     }
     g_st.traps++;
-    uint64_t v = hle_pageuse_get(&g_pu, pa, size);
+    const uint64_t v = use_get_pages(pa, MAX(size, 1u));    /* (the pages open whole) */
     g_st.armed += v != 0;
     if (g_completed && v > g_completed()) {
         int64_t t0 = hle_now_ns();
@@ -1026,9 +1245,17 @@ void hle_mem_first_write(uint64_t ram_addr, unsigned size)
         if (flush) {
             flush(v);
         }
-        g_wait(v);
+        const bool there = guest_wait(v, w);
         hle_host_guest_hold(false);
         g_st.wait_ns += hle_now_ns() - t0;
+        if (!there) {
+            uint32_t none = 0;
+            if (span) {                 /* copied for a draw still: the store is to come */
+                __atomic_compare_exchange_n(&g_cspan[pa >> 12], &none, span, false, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE);
+            }
+            return false;
+        }
         if (g_contended) {
             __atomic_fetch_or(&g_contended[(pa >> 12) >> 5], 1u << ((pa >> 12) & 31),
                               __ATOMIC_RELAXED);
@@ -1037,6 +1264,7 @@ void hle_mem_first_write(uint64_t ram_addr, unsigned size)
          * store comes after it */
         wseq_bump(pa, MAX(size, 1u));
     }
+    return true;
 }
 
 unsigned hle_barrier_wait_pages(uint32_t *pages, unsigned max)
@@ -1073,6 +1301,10 @@ void hle_barrier_end(void)
     g_hot = g_inner = NULL;
     g_nbr_n = NULL;
     g_ram = g_ram_cap = 0;
+    memset(&g_parts, 0, sizeof(g_parts));
+    g_parts_lock = 0;
+    g_parts_max = g_beside_v = 0;
+    g_beside_n = 0;
     __atomic_store_n(&g_flush, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_catch_up, NULL, __ATOMIC_RELEASE);
     g_synced = false;
@@ -1087,6 +1319,7 @@ void hle_barrier_end(void)
     g_nna = 0;
     g_guard_gen = 0;
     g_guard_drops = 1;
+    g_guard_told = 0;
     g_guard_fill = NULL;
     g_nbr_served = g_nbr_hot = 0;
     g_stale_lock = 0;

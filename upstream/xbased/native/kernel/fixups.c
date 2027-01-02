@@ -184,8 +184,9 @@ static bool ubam_boot_fixup(NcKernel *k)
  * second call alone moves the reference, which then stays in range. Found by
  * its bytes (both regions use the id); debug.xbased.ssamlerp=0 leaves it.
  *
- * The same call begins each frame, and the stub holds it to the flips too.
- * The loop waits on nothing but the visibility tests (its flares), read back
+ * The loop's first read of the clock, the one the frame's ticks are counted
+ * from, goes to a stub too, which holds the frame to the flips. The loop
+ * waits on nothing but the visibility tests (its flares), read back
  * one or two frames later, the age changing as the view turns. Here the GPU
  * draws a frame at once and then waits at its flip for the pace's next slot,
  * so a test two frames old is always in, and the frame reading one began
@@ -199,9 +200,17 @@ static bool ubam_boot_fixup(NcKernel *k)
  * one flip that came right after it (a third of a step), till the next or a
  * step from the last frame's start, since that flip may have been the last
  * frame's own (two in a row after a load or a hitch, and a wait for a third
- * had ended at 50 ms); debug.xbased.ssampace=0 lets them begin as they come. */
+ * had ended at 50 ms); debug.xbased.ssampace=0 lets them begin as they come.
+ * The hold was in the first call's stub once, after that read: a frame held
+ * for most of a step counted its ticks from when it had begun to wait, one
+ * not held from its own time, so by how long a frame had waited its tick
+ * came or came a frame late, and the second call moved the reference 10 ms
+ * and back (a step and a half, then half a step, in up to four images of a
+ * hundred, the flips even). */
 #define SSAM_TITLE 0x54540004u
 #define SSAM_STUB  62
+#define SSAM_START 9    /* the frame's start: int 3Fh FRAME_START ; jmp the timer */
+#define SSAM_NEAR  0x100u /* the loop's first read of the clock is this near before the first call */
 
 static int g_ssam_pace = -1;        /* frame starts held to the flips (-1: not read yet) */
 static uint64_t g_ssam_start_ns;    /* the last frame's start (the flips' clock) */
@@ -262,16 +271,44 @@ static bool ssam_setlerp(NcKernel *k, uint32_t fn)
            code_has(k, fn, 0x200, ret8, sizeof(ret8));
 }
 
-/*   int 3Fh FRAME_START (the frame's start, nc_kernel_frame_start)
+/* The call of the loop's first read of the clock before the first lerp's
+ * (0: not found): lea eax, [ebp+now] ; push eax ; call the timer ; test byte
+ * [once], 1, with the ticks counted from that local past the first lerp */
+static uint32_t ssam_clock_site(NcKernel *k, uint32_t lerp)
+{
+    if (!section_mapped(k->vm, lerp - SSAM_NEAR, SSAM_NEAR)) {
+        return 0;
+    }
+    const uint8_t *b = nc_vm_host(k->vm, lerp - SSAM_NEAR);
+    uint32_t found = 0;
+    for (uint32_t i = 0; i + 19 <= SSAM_NEAR; i++) {
+        const uint8_t *p = b + i;
+        const uint8_t count[6] = {0xdf, 0xad, p[2], p[3], p[4], p[5]}; /* fild qword [ebp+now] */
+        if (p[0] != 0x8d || p[1] != 0x85 || p[6] != 0x50 || p[7] != 0xe8 || p[12] != 0xf6 || p[13] != 0x05 ||
+            p[18] != 1 || !code_has(k, lerp, 0x40, count, sizeof(count))) {
+            continue;
+        }
+        if (found) {
+            return 0;
+        }
+        found = lerp - SSAM_NEAR + i + 7;
+    }
+    return found;
+}
+
+static const uint8_t k_ssam_start[4] = {0xCD, NC_KCALL_VECTOR, NC_KORDINAL_FRAME_START & 0xFF,
+                                        NC_KORDINAL_FRAME_START >> 8};
+static const uint8_t k_nops[4] = {0x90, 0x90, 0x90, 0x90};
+
+/*   start: int 3Fh FRAME_START, or four nops (the frame has begun already)
  *   push ebx ; mov ebx, ecx ; push the reference's six words (+18h..+30h)
  *   push the time (its two words) ; mov ecx, ebx ; call the function
  *   pop the six words back ; pop ebx ; ret 8 */
-static void ssam_stub_bytes(uint32_t stub, uint32_t fn, uint8_t b[SSAM_STUB])
+static void ssam_stub_bytes(uint32_t stub, uint32_t fn, const uint8_t start[4], uint8_t b[SSAM_STUB])
 {
     static const uint8_t offs[6] = {0x30, 0x2c, 0x28, 0x20, 0x1c, 0x18};
-    unsigned n = 0;
-    b[n++] = 0xCD, b[n++] = NC_KCALL_VECTOR;
-    b[n++] = NC_KORDINAL_FRAME_START & 0xFF, b[n++] = NC_KORDINAL_FRAME_START >> 8;
+    unsigned n = 4;
+    memcpy(b, start, 4);
     b[n++] = 0x53;
     b[n++] = 0x8b, b[n++] = 0xd9;
     for (unsigned i = 0; i < 6; i++) {
@@ -299,40 +336,81 @@ static bool ssam_pace_on(void)
     return g_ssam_pace;
 }
 
-/* the call site patched now: its address (code there may need translating again) */
-static uint32_t ssam_lerp_fixup(NcKernel *k)
+/* Code written over: translated already where a savestate was loaded */
+static void put_code(NcKernel *k, uint32_t va, const void *b, uint32_t len)
+{
+    memcpy(nc_vm_host(k->vm, va), b, len);
+    if (k->cpu) {
+        nc_cpu_invalidate(k->cpu, va, len);
+    }
+}
+
+static void put_target(NcKernel *k, uint32_t call, uint32_t to)
+{
+    const uint32_t rel = to - (call + 5);
+    put_code(k, call + 1, &rel, 4);
+}
+
+/* The loop's first read of the clock begins the frame: false, not found */
+static bool ssam_start_fixup(NcKernel *k, uint32_t lerp)
+{
+    const uint32_t site = ssam_clock_site(k, lerp);
+    const uint32_t timer = site ? rel_target(k, site) : 0;
+    if (!site || timer - NC_KERNEL_VA < NC_KERNEL_SIZE) {
+        return site != 0;                       /* (a savestate's, patched when it was saved) */
+    }
+    const uint32_t stub = nc_kernel_code_alloc(k, SSAM_START);
+    if (!stub) {
+        return false;
+    }
+    uint8_t b[SSAM_START];
+    unsigned n = 4;
+    memcpy(b, k_ssam_start, 4);
+    put_rel(b, &n, 0xE9, stub, timer);
+    put_code(k, stub, b, n);
+    put_target(k, site, stub);
+    nc_log("xbased-native", "fixups: Serious Sam's frames begin (%08x, stub %08x) %s", site, stub,
+           ssam_pace_on() ? "after a flip" : "as they come");
+    return true;
+}
+
+static void ssam_fixup(NcKernel *k)
 {
     if (k->title_id != SSAM_TITLE) {
-        return 0;
+        return;
     }
     char v[NC_PROP_VALUE_MAX] = "";
     hle_prop_get("debug.xbased.ssamlerp", v);
     uint32_t fn = 0;
     const uint32_t site = strcmp(v, "0") ? ssam_site(k, &fn) : 0;
     if (!site) {
-        return 0;
+        return;
     }
-    if (!ssam_setlerp(k, fn)) {
-        /* patched already (a savestate of a run that did it): its stub stays */
-        if (fn < NC_KERNEL_VA) {
-            nc_log("xbased-native", "fixups: Serious Sam's lerp call isn't this code: left as it is");
-        }
-        return 0;
-    }
-    const uint32_t stub = nc_kernel_code_alloc(k, SSAM_STUB);
-    if (!stub) {
-        return 0;
+    const bool done = fn - NC_KERNEL_VA < NC_KERNEL_SIZE; /* a savestate of a run that did it, its stub with it */
+    if (!done && !ssam_setlerp(k, fn)) {
+        nc_log("xbased-native", "fixups: Serious Sam's lerp call isn't this code: left as it is");
+        return;
     }
     g_ssam_start_ns = 0;
     g_ssam_start_flips = 0;
+    const bool begun = ssam_start_fixup(k, site);
+    if (done) {
+        /* (one of up to 1.4.10 began the frame) */
+        if (begun && !memcmp(nc_vm_host(k->vm, fn), k_ssam_start, 4)) {
+            put_code(k, fn, k_nops, 4);
+        }
+        return;
+    }
+    const uint32_t stub = nc_kernel_code_alloc(k, SSAM_STUB);
+    if (!stub) {
+        return;
+    }
     uint8_t b[SSAM_STUB];
-    ssam_stub_bytes(stub, fn, b);
-    memcpy(nc_vm_host(k->vm, stub), b, SSAM_STUB);
-    const uint32_t rel = stub - (site + 5);
-    memcpy(nc_vm_host(k->vm, site + 1), &rel, 4);
-    nc_log("xbased-native", "fixups: Serious Sam's first lerp of a frame (%08x) keeps its reference (stub %08x)%s",
-           site, stub, ssam_pace_on() ? ", its frames begin after a flip" : "");
-    return site;
+    ssam_stub_bytes(stub, fn, begun ? k_nops : k_ssam_start, b);
+    put_code(k, stub, b, SSAM_STUB);
+    put_target(k, site, stub);
+    nc_log("xbased-native", "fixups: Serious Sam's first lerp of a frame (%08x) keeps its reference (stub %08x)",
+           site, stub);
 }
 
 /* Serious Sam's frame start (its stub's int): on, or held till the next flip
@@ -368,7 +446,7 @@ void nc_kernel_frame_start(NcKernel *k, NcFrame *f)
 void nc_kernel_title_fixups(NcKernel *k, const HleXbeInfo *xbe)
 {
     ubam_boot_fixup(k);
-    ssam_lerp_fixup(k);
+    ssam_fixup(k);
     for (unsigned i = 0; i < xbe->nsections; i++) {
         const HleXbeSection *s = &xbe->sections[i];
         if (s->vsize && section_mapped(k->vm, s->va, s->vsize)) {
@@ -717,10 +795,7 @@ void nc_kernel_loaded_fixups(NcKernel *k)
     if (ubam_boot_fixup(k) && k->cpu) {
         nc_cpu_invalidate(k->cpu, UBAM_CHECK, 5);
     }
-    const uint32_t ssam = ssam_lerp_fixup(k);
-    if (ssam && k->cpu) {
-        nc_cpu_invalidate(k->cpu, ssam, 5);
-    }
+    ssam_fixup(k);
 }
 
 void nc_kernel_apu_spin(NcKernel *k, NcFrame *f)

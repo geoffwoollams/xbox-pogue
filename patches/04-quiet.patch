@@ -1,8 +1,8 @@
 diff --git a/native/core/mmio.c b/native/core/mmio.c
-index 499d01dc93..73a24d38e0 100644
+index cb0ed09688..13a70948a7 100644
 --- a/native/core/mmio.c
 +++ b/native/core/mmio.c
-@@ -921,14 +921,6 @@ bool nc_mmio_fault(const NcVm *vm, const siginfo_t *info, void *ucontext)
+@@ -1009,14 +1009,6 @@ bool nc_mmio_fault(const NcVm *vm, const siginfo_t *info, void *ucontext)
  
      g_total++;
      count(first, a.write, v);

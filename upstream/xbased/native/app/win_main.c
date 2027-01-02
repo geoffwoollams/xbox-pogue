@@ -35,6 +35,7 @@
 #include "native/app/ui/pointer.h"
 #include "native/app/ui/ui.h"
 #include "hw/xbox/hle/calib.h"
+#include "hw/xbox/hle/vk/back.h"
 #include "hw/xbox/hle/vk/swapchain.h"
 #include "hw/xbox/hle/vk/display.h"
 #include "native/app/ui/xbox_data.h"
@@ -42,12 +43,14 @@
 #include "native/app/win_aslr.h"
 #include "native/core/nbd_image.h"
 #include "native/core/gdox_image.h"
+#include "native/core/memfs.h"
 #include "native/core/ram_image.h"
 #include "native/net/net.h"
 #include "native/core/fold_image.h"
 #ifdef __ANDROID__
 #include "native/app/gpu_driver.h"
 #include "native/app/touch.h"
+#include "native/app/touch_kbd.h"
 #include "native/compat/android/android_app.h"
 #endif
 #include "native/app/win_session.h"
@@ -62,6 +65,7 @@
 #include "native/app/leakcheck.h"
 #include "native/app/win_mods.h"
 #include "native/app/presets.h"
+#include "native/app/screen.h"
 #include "native/app/shader_opts.h"
 #include "native/dev/dev.h"
 #include "native/core/cheats.h"
@@ -71,6 +75,7 @@
 #include "native/core/mods.h"
 #include "native/core/vm.h"   /* nc_vm_reserve_early */
 #include "native/core/options.h"
+#include "native/dev/sounddev.h"
 #include "native/dev/usb.h"
 #include "native/arcade/card.h"
 #include "native/arcade/jvs.h"
@@ -130,7 +135,6 @@ static void audio_pause(bool on)
     nc_audio_set_paused(on || g_disc_out);
 }
 void nc_audio_set_volume(float v);
-void nc_apu_set_hrtf(bool on);      /* dev/apu/apu.c */
 /* native/dev/ohci.c */
 void nc_dev_ohci_set_pads(unsigned mask);
 /* native/dev/xid.c (usb.h) */
@@ -418,13 +422,36 @@ static void game_options(const char *disc)
     }
 }
 
+/* The folders versions before 1.4.10 had the cache drives in (hundreds of
+ * megabytes), gone: they're in memory now, and what's kept in one file. */
+static int SDLCALL old_cache(void *hdd)
+{
+    const int n = cfg_old_game_cache(hdd);
+    if (n > 0) {
+        nc_log("xbased-app", "the cache drives' old files on the disk removed: %d", n);
+    }
+    SDL_free(hdd);
+    return 0;
+}
+
 static void make_hdd(const char *root)
 {
     char p[1024];
     mkdir(root, 0775);
-    for (int i = 0; i <= 5; i++) {
+    for (int i = 0; i <= 2; i++) {
         snprintf(p, sizeof(p), "%s/Partition%d", root, i);
         mkdir(p, 0775);
+    }
+    static bool s_old;
+    if (!s_old && nc_mem_path(nc_io_part_root(3))) {
+        s_old = true;
+        char *hdd = SDL_strdup(root);
+        SDL_Thread *t = hdd ? SDL_CreateThread(old_cache, "old cache", hdd) : NULL;
+        if (t) {
+            SDL_DetachThread(t);
+        } else {
+            SDL_free(hdd);
+        }
     }
 }
 
@@ -515,6 +542,32 @@ static void gpu_early_wait(void)
 
 static bool g_again;    /* xbased starts again as it closes (gpu_lost_exit) */
 
+/* What the last game left on its cache drives, on the disk before the
+ * process ends: once for a title that comes back to it (Halo's 700 MB, a
+ * second or two; ten times that on a slow drive), next to nothing after. The
+ * window goes first, and the wait has a limit: without the rest of it the
+ * game copies its files again next time. Another xbased started meanwhile
+ * isn't kept waiting. */
+static void drives_wait(void)
+{
+#ifdef XBASED_SOLE_APP
+    const uint64_t most = 5000;
+#else
+    const uint64_t most = 30000;
+#endif
+    const uint64_t t0 = SDL_GetTicks();
+    bool shown = SDL_IsMainThread();
+    while (!nc_io_cache_drives_wait(100) && SDL_GetTicks() - t0 < most && !xs_raise_asked()) {
+        int n = 0;
+        SDL_Window **w = shown ? SDL_GetWindows(&n) : NULL;
+        for (int i = 0; w && i < n; i++) {
+            SDL_HideWindow(w[i]);
+        }
+        SDL_free(w);
+        shown = false;
+    }
+}
+
 /* xbased closes: the shaders built since their last write written, then
  * the process ends at once. On Windows ExitProcess would first run every
  * DLL's detach (the GPU driver's, the gamepads', the audio's) with the
@@ -528,6 +581,9 @@ static _Noreturn void app_exit(int code)
 #endif
     nc_hle_save_caches();
     nc_io_closes_wait(3000);    /* the last game's files, on the disk */
+    if (!code && !g_again) {
+        drives_wait();
+    }
 #ifdef XBASED_UWP
     dash_save_wait();       /* the settings the in-game menu saved: written */
 #endif
@@ -535,6 +591,7 @@ static _Noreturn void app_exit(int code)
     og_pad_stop();
 #endif
     xs_wl_settle();
+    nc_log_flush(1000);
     fflush(NULL);
 #ifdef XBASED_SOLE_APP
     if (!g_again || !uwp_restart()) {
@@ -851,23 +908,22 @@ static bool pad_guide_held(SDL_Gamepad *pad)
     return pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_GUIDE);
 }
 
-/* The pad whose Back + button shortcut went: let go for the game until
- * Back and that button are both up (Back + X no X in the game, even with
- * Back let go first) */
-static SDL_Gamepad *g_back_pad;
-static int g_back_btn;
+/* The pad whose Back + button shortcut went, or L3's or R3's: let go for the
+ * game until the two are up (Back + X no X in the game, even with Back let
+ * go first) */
+static SDL_Gamepad *g_two_pad;
+static int g_two[2];
 
 static bool pad_in_shortcut(SDL_Gamepad *pad)
 {
     if (!pad) {
         return false;
     }
-    if (pad == g_back_pad) {
-        if (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK) ||
-            SDL_GetGamepadButton(pad, (SDL_GamepadButton)im_face(g_back_btn))) {
+    if (pad == g_two_pad) {
+        if (im_pad_held(pad, g_two[0]) || im_pad_held(pad, g_two[1])) {
             return true;
         }
-        g_back_pad = NULL;
+        g_two_pad = NULL;
     }
     return pad_guide_held(pad);
 }
@@ -1013,6 +1069,8 @@ static struct {
     uint32_t buttons;       /* the mouse's buttons down there (SDL_BUTTON_MASK) */
     uint64_t shot[6];       /* a click's press held for the game till then (ns), by button: a quick
                              * click's down and up in one loop would be no shot at all */
+    SDL_FingerID finger;    /* the finger on the game beside the touch screen's controls (gun_finger), 0 none */
+    uint64_t gap;           /* the trigger let go till then (ns): another finger's shot with the first still down */
     bool mouse;             /* a gun follows the mouse now (gun_pointer) */
     int mp;                 /* its port (gun_sights) */
     bool stick[4];          /* each port's gun aimed with a gamepad's sight now */
@@ -1084,11 +1142,41 @@ static void gun_pointer(bool on)
 #endif
 }
 
+#ifdef __ANDROID__
+/* A finger on the game while the touch screen's controls play, beside them:
+ * the gun pointed there and fired while it stays down, as the fingers' own
+ * mouse does without the controls (that one is the first finger's alone: a
+ * thumb on a control left the others none). taken: the controls' */
+static void gun_finger(const SDL_TouchFingerEvent *f, bool taken)
+{
+    if (f->type == SDL_EVENT_FINGER_DOWN && !taken && touch_shown()) {
+        const uint64_t now = SDL_GetTicksNS();
+        g_gun.gap = g_gun.finger ? now + 40000000u : now;
+        g_gun.finger = f->fingerID;     /* (the last one down) */
+        g_gun.buttons |= SDL_BUTTON_LMASK;
+        g_gun.shot[SDL_BUTTON_LEFT] = g_gun.gap + 80000000u;
+    }
+    if (!g_gun.finger || f->fingerID != g_gun.finger) {
+        return;
+    }
+    int w = 0, h = 0;
+    SDL_GetWindowSize(g_play_win, &w, &h);
+    g_gun.mx = f->x * (float)w;
+    g_gun.my = f->y * (float)h;
+    g_gun.moved = true;
+    if (f->type == SDL_EVENT_FINGER_UP || f->type == SDL_EVENT_FINGER_CANCELED) {
+        g_gun.finger = 0;
+        g_gun.buttons &= ~SDL_BUTTON_LMASK;
+    }
+}
+#endif
+
 /* s: the port's report, made from the gun's inputs as bound. keys and
- * mouse: the keyboard and mouse's player's; pad: its gamepad (a port with
- * neither keys nor a gamepad has no sight of its own to move: the mouse's,
- * while the window is in front, or none) */
-static void gun_update(int p, NcPadState *s, const bool *keys, SDL_Gamepad *pad, bool mouse)
+ * mouse: the keyboard and mouse's player's (mouse: the touch screen's too);
+ * pad: its gamepad; touch: the touch screen's controller plays it (a port
+ * with none of them has no sight of its own to move: the mouse's, while the
+ * window is in front, or none) */
+static void gun_update(int p, NcPadState *s, const bool *keys, SDL_Gamepad *pad, bool mouse, bool touch)
 {
     const uint64_t now = SDL_GetTicksNS();
     const float dt = g_gun.at[p] ? fminf((float)(now - g_gun.at[p]) / 1e9f, 0.1f) : 0.0f;
@@ -1101,6 +1189,9 @@ static void gun_update(int p, NcPadState *s, const bool *keys, SDL_Gamepad *pad,
                 mb |= SDL_BUTTON_MASK(b);
             }
         }
+        if (now < g_gun.gap) {
+            mb &= ~SDL_BUTTON_LMASK;
+        }
     }
 #ifdef XBASED_DEVCTL
     if (p == 0 && g_dev_gun.on) {
@@ -1109,6 +1200,11 @@ static void gun_update(int p, NcPadState *s, const bool *keys, SDL_Gamepad *pad,
 #endif
     float v[IG_INPUTS];
     im_gun_inputs(&g_map, p, keys, pad, mb, v);
+#ifdef __ANDROID__
+    if (touch) {
+        touch_gun(v);
+    }
+#endif
 #ifdef XBASED_DEVCTL
     if (p == 0 && g_dev_gun.on) {
         /* (dev control) 0x100 its Start, 0x200 its Back, 0x400 white, 0x800 black */
@@ -1122,7 +1218,7 @@ static void gun_update(int p, NcPadState *s, const bool *keys, SDL_Gamepad *pad,
      * the screen in about half a second pushed all the way */
     const float vx = v[IG_AIM_RIGHT] - v[IG_AIM_LEFT], vy = v[IG_AIM_DOWN] - v[IG_AIM_UP];
     const float m = fminf(1.0f, sqrtf(vx * vx + vy * vy));
-    const bool aims = pad != NULL || keys != NULL;
+    const bool aims = pad != NULL || keys != NULL || touch;
     /* pushed past a third just now, not resting there (a stick or an axis
      * held off its middle takes the aim from the mouse once, not each time) */
     const bool pushed = m > 0.3f && g_gun.at[p] && g_gun.push[p] <= 0.3f;
@@ -1394,16 +1490,32 @@ static void update_pads(bool focused)
 #endif
     bool sbc_seen = false, mouse_gun = false;
     int forced_wk = -1;     /* the wheel a Chihiro game's motor drives */
+    const bool usb_kb = nc_kbd_on();    /* the title has the keyboard as one (#939) */
+    if (usb_kb) {
+#ifdef __ANDROID__
+        bool down[SDL_SCANCODE_COUNT];      /* and the touch screen's */
+        touch_kbd_keys(focused ? keys : NULL, down);
+        nc_kbd_set(down);
+#else
+        nc_kbd_set(focused ? keys : NULL);
+#endif
+    }
     for (unsigned i = 0; i < 4; i++) {
         NcPadState s;
         memset(&s, 0, sizeof(s));
         SDL_Gamepad *pad = pads ? player_pad((int)i) : NULL;
-        /* the keyboard: player 1 on auto, any player set to it */
-        const bool kb = focused && (g_map.device[i] == -1 || (i == 0 && g_map.device[i] == 0));
-        ImPad m;
-        im_mouse_buttons(g_mbuttons, g_mgrab);
         /* a wheel, or the port showing one: the wheel's inputs (#556) */
         const int wk = pads ? player_wheel((int)i) : -1;
+        /* the keyboard: player 1 on auto, any player set to it; while the
+         * title has it as a USB one, player 1 on auto with another controller
+         * leaves it to the writing */
+        bool other = pad || wk >= 0;
+#ifdef __ANDROID__
+        other |= (int)i == touch_p;
+#endif
+        const bool kb = focused && (g_map.device[i] == -1 || (i == 0 && g_map.device[i] == 0 && !(usb_kb && other)));
+        ImPad m;
+        im_mouse_buttons(g_mbuttons, g_mgrab);
         const int kind = im_kind_of(g_map.kind[i], g_map.kind_global[i], (int)i, wk >= 0, g_title_id);
         if (kind == IM_KIND_SBC) {
             /* the Steel Battalion controller (#373) */
@@ -1413,11 +1525,15 @@ static void update_pads(bool focused)
         }
         if (kind == IM_KIND_GUN) {
             /* a light gun: its own inputs */
-            gun_update((int)i, &s, kb ? keys : NULL, pad_in_shortcut(pad) ? NULL : pad, kb);
+            bool touch = false;
+#ifdef __ANDROID__
+            touch = (int)i == touch_p && touch_shown();
+#endif
+            gun_update((int)i, &s, kb ? keys : NULL, pad_in_shortcut(pad) ? NULL : pad, kb || touch, touch);
             if (i == 0) {
                 nc_auto_pad(&s);
             }
-            if (kb && g_gun.mx >= 0 && !g_gun.stick[i] && !mouse_gun) {
+            if ((kb || touch) && g_gun.mx >= 0 && !g_gun.stick[i] && !mouse_gun) {
                 mouse_gun = true;
                 g_gun.mp = (int)i;
             }
@@ -1446,22 +1562,24 @@ static void update_pads(bool focused)
             memcpy(s.analog, m.analog, sizeof(s.analog));
         }
 #ifdef __ANDROID__
-        if ((int)i == touch_p) {
-            touch_pad(&s);      /* the touch screen's controller over the rest */
+        if ((int)i == touch_p && kind != IM_KIND_GUN) {
+            touch_pad(&s);      /* the touch screen's controller over the rest (a gun's: gun_update) */
         }
 #endif
         nc_pad_set(i, &s);
         uint16_t l = 0, r = 0;
         nc_pad_rumble(i, &l, &r);
-        l = pads ? im_rumble(&g_map, l) : 0;   /* at the strength set (#543) */
-        r = pads ? im_rumble(&g_map, r) : 0;
+        SDL_Gamepad *rp = pad ? pad : player_pad((int)i);
+        const int what = kind == IM_KIND_GUN ? IM_SHAKE_GUN : wk >= 0 && !rp ? IM_SHAKE_WHEEL : IM_SHAKE_PAD;
+        l = pads ? im_rumble(&g_map, what, l) : 0;   /* at the strength set (#543) */
+        r = pads ? im_rumble(&g_map, what, r) : 0;
         /* player 1's wheel with force feedback: a Chihiro game's motor
-         * turns it, at the rumble's strength (its shakes come with it) */
+         * turns it, at its own strength (its shakes come with it) */
         bool forced = false;
         if (i == 0 && wk >= 0) {
             NcWheelForce f;
             nc_wheel_force(&f);
-            const float gain = (float)im_rumble(&g_map, 32768) / 32768.0f;
+            const float gain = (float)im_rumble(&g_map, IM_SHAKE_WHEEL, 16384) / 16384.0f;
             forced = wh_force(wk, f.on && gain > 0 ? &f : NULL, gain);
             forced_wk = forced ? wk : -1;
         }
@@ -1470,7 +1588,6 @@ static void update_pads(bool focused)
             touch_rumble(l, r);     /* (the device's own: while its touch controller plays, or always, #836) */
         }
 #endif
-        SDL_Gamepad *rp = pad ? pad : player_pad((int)i);
         if ((rp || (wk >= 0 && !forced)) && (l != g_rumble[i][0] || r != g_rumble[i][1])) {
             if (rp) {
                 SDL_RumbleGamepad(rp, l, r, l || r ? 1000 : 0);
@@ -1669,7 +1786,6 @@ static bool g_uncap;    /* the run's frame rate setting (fast forward goes back 
 static bool g_online;
 static int g_crop[4];   /* cropl=, cropr=, cropt=, cropb= of the run's options (croph=, cropv= two at once) */
 static int g_maxfps = -1;   /* maxfps=: an uncapped game's limit (-1 the display's refresh, 0 none) */
-static bool g_fs60;         /* fsrate=60: full screen in the panel's highest mode a multiple of 60 Hz */
 
 #ifdef __linux__
 /* Linux: the window's display mode, the vblank's check on the period the
@@ -1699,67 +1815,6 @@ static void display_nominal(SDL_Window *w)
 }
 #endif
 
-/* The display's refresh rate (Hz, rounded; 60 if unknown) */
-static int display_hz(SDL_Window *w)
-{
-    const SDL_DisplayMode *m = SDL_GetDesktopDisplayMode(w ? SDL_GetDisplayForWindow(w) : SDL_GetPrimaryDisplay());
-    const int hz = m && m->refresh_rate > 0 ? (int)(m->refresh_rate + 0.5f) : 60;
-    return hz < 60 ? 60 : hz;
-}
-
-/* Full screen, fsrate=60: the display's highest mode at its desktop size
- * whose refresh is a whole number of 60 Hz (59.94 too), no faster than the
- * desktop's: 120 Hz on a 144 or 165 Hz panel, 240 on a 280. The emulated
- * vblank then keeps to the panel's (nv2a.c), and every frame shows for as
- * long as on the console; at 144 Hz a 30 fps game's frames showed 28 and 35
- * ms in turn. Already a multiple, or none: the desktop's, borderless. */
-static void fs_mode(SDL_Window *w)
-{
-    if (!g_fs60) {
-        SDL_SetWindowFullscreenMode(w, NULL);
-        return;
-    }
-    const SDL_DisplayID d = SDL_GetDisplayForWindow(w);
-    const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(d);
-    if (!dm || dm->refresh_rate <= 0) {
-        SDL_SetWindowFullscreenMode(w, NULL);
-        return;
-    }
-    /* the desktop's own rate: a run started again (a state loaded) comes
-     * up while the last one's mode is still on the panel, and took that
-     * for the desktop's (the game then stayed at the desktop's 280 Hz) */
-    const char *was = getenv("XBASED_DESKTOP_HZ");
-    const float r0 = was && atof(was) > 0 ? (float)atof(was) : dm->refresh_rate;
-    if (!was) {
-        char hz[24];
-        snprintf(hz, sizeof(hz), "%.3f", r0);
-        setenv("XBASED_DESKTOP_HZ", hz, 1);  /* for the runs this one starts */
-    }
-    const int k0 = (int)(r0 / 60.0f + 0.5f);
-    if (k0 >= 1 && k0 <= 4 && fabsf(r0 - 60.0f * (float)k0) <= 0.01f * 60.0f * (float)k0) {
-        SDL_SetWindowFullscreenMode(w, NULL);  /* the desktop's is one */
-        return;
-    }
-    int n = 0;
-    SDL_DisplayMode **ms = SDL_GetFullscreenDisplayModes(d, &n);
-    const SDL_DisplayMode *best = NULL;
-    for (int i = 0; ms && i < n; i++) {
-        const SDL_DisplayMode *m = ms[i];
-        const int k = (int)(m->refresh_rate / 60.0f + 0.5f);
-        if (m->w == dm->w && m->h == dm->h && k >= 1 && k <= 4 && m->refresh_rate <= r0 + 0.5f &&
-            fabsf(m->refresh_rate - 60.0f * (float)k) <= 0.01f * 60.0f * (float)k &&
-            (!best || m->refresh_rate > best->refresh_rate)) {
-            best = m;
-        }
-    }
-    SDL_SetWindowFullscreenMode(w, best);
-    nc_log("xbased-app", "full screen: %s", best ? "the panel's highest mode a multiple of 60 Hz" : "the desktop's");
-    if (best) {
-        nc_log("xbased-app", "full screen mode %dx%d at %.2f Hz (the desktop's %.2f)", best->w, best->h,
-               best->refresh_rate, r0);
-    }
-    SDL_free(ms);
-}
 static int g_fps_cap;   /* ... its limit, uncapped (0: none) */
 static float g_volume = 1.0f;
 #ifdef XBASED_UWP
@@ -1912,6 +1967,31 @@ void nc_win_dev_mouse(float dx, float dy, uint32_t buttons, int held)
     }
     g_mbuttons = g_mgrab ? buttons : 0;
     im_mouse_move(dx, dy);
+}
+
+/* (dev control) a finger on the screen, or Android's back (win_devctl.h) */
+void nc_win_dev_touch(const char *what, int finger, float x, float y)
+{
+    SDL_Event e = {0};
+    if (!strcmp(what, "back")) {
+        e.type = SDL_EVENT_KEY_DOWN;
+        e.key.key = SDLK_AC_BACK;
+        e.key.down = true;
+        SDL_PushEvent(&e);
+        return;
+    }
+    int n = 0;
+    SDL_Window **win = SDL_GetWindows(&n);
+    e.type = !strcmp(what, "down") ? SDL_EVENT_FINGER_DOWN
+             : !strcmp(what, "up") ? SDL_EVENT_FINGER_UP
+                                   : SDL_EVENT_FINGER_MOTION;
+    e.tfinger.windowID = n ? SDL_GetWindowID(win[0]) : 0;
+    e.tfinger.touchID = 1;
+    e.tfinger.fingerID = (SDL_FingerID)finger + 1;
+    e.tfinger.x = x;
+    e.tfinger.y = y;
+    SDL_free(win);
+    SDL_PushEvent(&e);
 }
 #endif
 
@@ -2131,7 +2211,7 @@ static void overlay_tick(void)
         ui_begin();
         const float w = fminf(ui_w() * 0.94f, ui_h() * 0.78f / 0.6f), h = w * 0.6f;
         const float x = (ui_w() - w) / 2, y = (ui_h() - h) / 2 - 18;
-        sbc_draw(x, y, w, 1.0f, g_sbp.sel, lights, NULL, sw, gear, tuner);
+        sbc_draw(x, y, w, g_sbp.sel, lights, NULL, sw, gear, tuner);
         ui_text_fit(ui_w() / 2, y + h + 18, T(S_SB_HINT), 18, UI_FONT_REGULAR, UI_GREEN_HI, UI_ALIGN_CENTER, w);
         nc_osd_draw();
         ui_overlay_submit(false);
@@ -2175,7 +2255,7 @@ static void overlay_tick(void)
     }
     /* the light guns' sights, the frame rate's panel (#699) */
 #ifdef __ANDROID__
-    if (gun_sights(false) || nc_osd_panel() || touch_shown()) {
+    if (gun_sights(false) || nc_osd_panel() || touch_shown() || touch_kbd_shown()) {
         ui_begin();
         gun_sights(true);
         touch_draw();
@@ -2401,11 +2481,17 @@ static void cfg_calib(const Config *global, const Config *game, HleCalib *c)
 /* The settings the in-game menu changes with the game going on (#567), as
  * the files said when the run started or they last applied: each applies as
  * it changes (the full screen shortcut's window stays as it is otherwise). */
+typedef struct {
+    char sound[NC_SOUND_KINDS][NC_SOUND_NAME], screen[SCREEN_NAME];
+    int voice;
+} LiveDevices;
+
 static struct {
     bool seen;
     int aniso, devtime, maxfps, scale;
     bool fs, fs60;
     char shaders[16];
+    LiveDevices dev;
 } g_live;
 static int g_cap_own;   /* the game's own frame limit (fpscap=), over maxfps */
 
@@ -2429,6 +2515,27 @@ static void live_read(const Config *global, const Config *game, int *aniso, int 
     snprintf(shaders, sn, "%s", cfg_eff(global, game, "shaders", "hybrid"));
 }
 
+/* a device chosen by its name: the game's over the global one, "" the
+ * system's own */
+static void live_name(const Config *global, const Config *game, const char *key, char *out, size_t n)
+{
+    const char *v = cfg_get(game, key);
+    v = v ? v : cfg_get(global, key);
+    snprintf(out, n, "%s", v ? v : "");
+}
+
+/* the devices it's heard on and its screen */
+static void live_devices(const Config *global, const Config *game, LiveDevices *d)
+{
+    static const char *const keys[NC_SOUND_KINDS] = {"audio.device", "voice.mic", "voice.device"};
+    memset(d, 0, sizeof(*d));
+    for (int i = 0; i < NC_SOUND_KINDS; i++) {
+        live_name(global, game, keys[i], d->sound[i], sizeof(d->sound[i]));
+    }
+    live_name(global, game, "monitor", d->screen, sizeof(d->screen));
+    d->voice = atoi(cfg_eff(global, game, "voice.volume", "100"));
+}
+
 /* the run's start: what its settings' files say */
 static void live_baseline(void)
 {
@@ -2440,6 +2547,7 @@ static void live_baseline(void)
     cfg_load(&game, path);
     live_read(&global, &game, &g_live.aniso, &g_live.devtime, &g_live.maxfps, &g_live.scale, &g_live.fs, &g_live.fs60,
               g_live.shaders, sizeof(g_live.shaders));
+    live_devices(&global, &game, &g_live.dev);
     g_live.seen = true;
 }
 
@@ -2463,12 +2571,22 @@ static void live_apply(const Config *global, const Config *game)
         g_live.devtime = devtime;
         nc_io_set_device_time(devtime);
     }
+    LiveDevices dev;
+    live_devices(global, game, &dev);
+    if (memcmp(&dev, &g_live.dev, sizeof(dev))) {
+        g_live.dev = dev;
+        for (int i = 0; i < NC_SOUND_KINDS; i++) {
+            nc_sound_choose(i, dev.sound[i]);
+        }
+        nc_comm_set_volume(dev.voice);
+        screen_choose(dev.screen);
+    }
     if (maxfps != g_live.maxfps) {
         g_live.maxfps = maxfps;
         g_maxfps = maxfps;
         if (g_uncap && g_cap_own <= 0) {
             /* an unlocked game's limit (main's), never under 60 */
-            g_fps_cap = maxfps == 0 ? 0 : maxfps < 0 ? display_hz(g_nw.sdl_window) : maxfps < 60 ? 60 : maxfps;
+            g_fps_cap = maxfps == 0 ? 0 : maxfps < 0 ? screen_hz(g_nw.sdl_window) : maxfps < 60 ? 60 : maxfps;
             ff_apply();
             nc_log("xbased-app", "frame rate uncapped, at most %d fps (the in-game menu)", g_fps_cap);
         }
@@ -2478,9 +2596,7 @@ static void live_apply(const Config *global, const Config *game)
         g_live.fs = fs;
         g_live.fs60 = fs60;
         if (g_nw.sdl_window) {
-            g_fs60 = fs60;
-            fs_mode(g_nw.sdl_window);
-            SDL_SetWindowFullscreen(g_nw.sdl_window, fs);
+            screen_full(g_nw.sdl_window, fs, fs60);
         }
         nc_log("xbased-app", "%s (the in-game menu)", fs ? fs60 ? "full screen, a multiple of 60 Hz" : "full screen"
                                                        : "windowed");
@@ -2533,7 +2649,7 @@ static const Config *cfg_base(void)
     static Config base;
     static const char *const defs[][2] = {
         {"aspect", "auto"},  {"overscan", "0"}, {"fxaa", "0"},   {"upscale", "bilinear"}, {"downsample", "0"},
-        {"vsync", "1"},      {"showfps", "0"},  {"volume", "100"}, {"hrtf", "1"},
+        {"vsync", "1"},      {"showfps", "0"},  {"volume", "100"},
 #ifdef XBASED_UWP
         {"mutebg", "0"},
 #else
@@ -2547,6 +2663,8 @@ static const Config *cfg_base(void)
     }
     return &base;
 }
+
+static void devices_chosen(void);
 
 /* What applies at once of the settings (the picture's shape and filters,
  * the volume): the game's over the global ones, those over the defaults
@@ -2622,9 +2740,6 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
             g_mute_bg = atoi(v) != 0;
         }
 #endif
-        if ((v = cfg_get(c, "hrtf"))) {
-            nc_apu_set_hrtf(atoi(v) != 0);
-        }
     }
     nc_present_set_crop(crop[0], crop[1], crop[2], crop[3]);
     /* once, the one that wins: the in-game menu applies these each frame,
@@ -2690,6 +2805,7 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
         for (unsigned i = 0; i < 4; i++) {
             nc_pad_set(i, &none);
         }
+        nc_kbd_set(NULL);
         nc_log("xbased-app", "in-game menu over a network game: the game goes on, its controllers let go");
     } else {
         pause_core(true);
@@ -2698,8 +2814,11 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
     mouse_hold(false);      /* the menu's pointer */
     gun_pointer(false);
     g_gun.buttons = 0;
+    g_gun.finger = 0;
 #ifdef __ANDROID__
+    touch_edit(false);
     touch_release_all();    /* (the fingers on it lift in the menu) */
+    touch_kbd_show(false);
 #endif
     memset(g_gun.shot, 0, sizeof(g_gun.shot));
     int slot = 0;
@@ -2752,9 +2871,6 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
     touch_reload(&global);
 #endif
     pads_changed();
-    if (nc_speed() > 1) {
-        ff_apply();     /* (fast forward's own speed, changed with it on) */
-    }
     apply_cfg(&global, &game, true);
     if (act == DASH_INGAME_SAVE) {
         save_state(slot);
@@ -2847,6 +2963,7 @@ static void log_setup(bool console)
     freopen(path, "a", stderr);
 #endif
     setvbuf(stderr, NULL, _IONBF, 0);
+    nc_log_start();
 #ifndef _WIN32
     nc_crash_install();
 #endif
@@ -3008,11 +3125,83 @@ static SDL_Keymod mods_held(SDL_Keymod m)
 
 /* Fast forward: its shortcut held, or the toggle's on (#404), never in
  * online mode or a network game (the others' consoles go at theirs): the
- * console ff.speed times as fast (#910), whatever it is at (nc_speed_set,
- * #871: the frame rate lifted alone, before, sped up only the games that go
- * by their frames), its sign in the picture's corner. The frame rate's limit
- * goes meanwhile. */
+ * console as fast as the device can (ff_pace), whatever it is at
+ * (nc_speed_set, #871: the frame rate lifted alone, before, sped up only the
+ * games that go by their frames), its sign in the picture's corner. The
+ * frame rate's limit goes meanwhile. */
 static bool g_ff_hold, g_ff_on;
+
+/* How many times as fast: the most the device gets anything out of. Asked
+ * for more than it can do, the console's vblanks, timers and sound, as many
+ * times more, take the time its game needs (Area 51's intro held to two
+ * hardware threads: 120 frames a second at 4 times, 155 at 8, 140 at 16, 83
+ * at 32). The game's frames alone tell, whatever its own frame rate is: a
+ * step down that keeps them is taken, one up that brings more too, any other
+ * goes back, each tried after a longer while. No frame at all (a load) tells
+ * nothing. The speed found stays for the next time. */
+enum { FF_LOOK_MS = 750, FF_WAIT = 8, FF_WAIT_MOST = 64 };
+static const uint8_t k_ff_step[] = {2, 3, 5, 7, 11, 16, 24, 32};
+
+static struct {
+    int step;               /* in k_ff_step */
+    int trial;              /* the step on trial: -1 down, 1 up, 0 none */
+    int next;               /* the one to try next */
+    int wait, waits;        /* looks left before it, and how many it takes after one that fails */
+    float ref;              /* the frames a second before the trial */
+    uint64_t at, frames;    /* the look's start */
+} g_ffp = {.step = 5, .next = -1, .waits = FF_WAIT};
+
+static void ff_look(void)
+{
+    g_ffp.at = SDL_GetTicks();
+    g_ffp.frames = hle_back_swap_count();
+}
+
+/* The next step on trial, or none if it is past an end */
+static void ff_try(float fps)
+{
+    const int to = g_ffp.step + g_ffp.next;
+    g_ffp.trial = 0;
+    if (to < 0 || to >= (int)SDL_arraysize(k_ff_step)) {
+        g_ffp.next = -g_ffp.next;
+        g_ffp.wait = g_ffp.waits;
+        return;
+    }
+    g_ffp.trial = g_ffp.next;
+    g_ffp.ref = fps;
+    g_ffp.step = to;
+}
+
+static void ff_pace(void)
+{
+    const uint64_t ms = SDL_GetTicks() - g_ffp.at;
+    if (nc_speed() <= 1 || ms < FF_LOOK_MS) {
+        return;
+    }
+    const uint64_t n = hle_back_swap_count() - g_ffp.frames;
+    ff_look();
+    if (!n || ms > 2 * FF_LOOK_MS) {
+        return;     /* a load, or a menu over the game meanwhile */
+    }
+    const float fps = (float)n * 1000 / (float)ms;
+    if (!g_ffp.trial) {
+        if (g_ffp.wait > 0) {
+            g_ffp.wait--;
+        } else {
+            ff_try(fps);
+        }
+    } else if (fps >= g_ffp.ref * (g_ffp.trial < 0 ? 0.97f : 1.04f)) {
+        g_ffp.waits = FF_WAIT;
+        ff_try(fps);    /* on the same way */
+    } else {
+        g_ffp.step -= g_ffp.trial;
+        g_ffp.next = -g_ffp.trial;
+        g_ffp.trial = 0;
+        g_ffp.wait = g_ffp.waits;
+        g_ffp.waits = SDL_min(g_ffp.waits * 2, FF_WAIT_MOST);
+    }
+    nc_speed_set(k_ff_step[g_ffp.step]);
+}
 
 static void ff_apply(void)
 {
@@ -3022,11 +3211,28 @@ static void ff_apply(void)
         snprintf(cap, sizeof(cap), "%d", on ? 0 : g_fps_cap);
         nc_prop_set("debug.xbased.fpscap", cap);
     }
-    nc_speed_set(on ? g_map.ff_speed : 1);
+    if (on && nc_speed() == 1) {
+        g_ffp.step -= g_ffp.trial;      /* (one cut short) */
+        g_ffp.trial = g_ffp.wait = 0;
+        ff_look();
+    }
+    nc_speed_set(on ? k_ff_step[g_ffp.step] : 1);
     hle_present_set_ff(on);
 }
 
-/* Each pass of the window's loop: off once a network game begins */
+/* the window on a screen of another refresh rate: an unlocked game's limit
+ * where that's the one (maxfps=refresh) */
+static void cap_to_screen(SDL_Window *win)
+{
+    if (g_uncap && g_cap_own <= 0 && g_maxfps < 0 && g_fps_cap != screen_hz(win)) {
+        g_fps_cap = screen_hz(win);
+        ff_apply();
+        nc_log("xbased-app", "frame rate uncapped, at most %d fps (the screen's)", g_fps_cap);
+    }
+}
+
+/* Each pass of the window's loop: off once a network game begins, its
+ * speed as the device keeps up */
 static void ff_tick(void)
 {
     if (nc_speed() > 1 && nc_net_in_play()) {
@@ -3034,6 +3240,7 @@ static void ff_tick(void)
         g_ff_hold = g_ff_on = false;
         ff_apply();
     }
+    ff_pace();
 }
 
 void nc_win_ff_toggle(void)
@@ -3087,8 +3294,7 @@ static void hotkey_do(SDL_Window *win, int h, bool down, int slot, bool *paused,
         cabinet_key(h == IM_HK_SERVICE, true);
         break;
     case IM_HK_FULL:
-        fs_mode(win);
-        SDL_SetWindowFullscreen(win, !(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN));
+        screen_toggle(win);
         break;
     case IM_HK_PAUSE:
         if (!*paused && nc_net_in_play()) {
@@ -3130,6 +3336,54 @@ static void hotkey_do(SDL_Window *win, int h, bool down, int slot, bool *paused,
     }
 }
 
+/* A trigger pulled, as a button (L3 + LT, #1000): each player's controller's; NULL another's */
+static bool *pad_pulled(SDL_Gamepad *gp, int b)
+{
+    static bool pulled[4][2];
+    for (int i = 0; gp && i < 4; i++) {
+        if (g_pads[i] == gp) {
+            return &pulled[i][b == IM_PB_RT];
+        }
+    }
+    return NULL;
+}
+
+/* The controller's shortcut that a button pressed now makes (b, as its label says) */
+static void pad_shortcut(SDL_Window *win, SDL_Gamepad *gp, int b, bool *paused, bool minimized)
+{
+    for (int h = 0; h < IM_HOTKEYS; h++) {
+        const int code = g_map.hk_pad[h];
+        if (!im_hkp_made(code, gp, b)) {
+            continue;
+        }
+        g_pad_held_hk = h;
+        g_pad_held_code = code;
+        if (im_hkp_two(code, g_two)) {
+            g_two_pad = gp;
+            /* (the other's press, if it came with this one, would make it
+             * again, or press something in the menu: #980) */
+            SDL_FlushEvent(SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+            bool *const pulled = g_two[1] >= IM_PB_LT ? pad_pulled(gp, g_two[1]) : NULL;
+            if (pulled) {
+                *pulled = true;
+            }
+        }
+        hotkey_do(win, h, true, 1, paused, minimized);
+        return;
+    }
+}
+
+/* A held shortcut (fast forward) ends with any of its buttons let go */
+static void pad_shortcut_up(SDL_Window *win, int b, bool *paused, bool minimized)
+{
+    int two[2];
+    if (g_pad_held_hk >= 0 && (im_hkp_two(g_pad_held_code, two) ? b == two[0] || b == two[1]
+                                                                : g_pad_held_code == im_hkp_alone(b))) {
+        hotkey_do(win, g_pad_held_hk, false, 1, paused, minimized);
+        g_pad_held_hk = -1;
+    }
+}
+
 /* -h, --help: what the command line takes (#226). Windows: into the console
  * it was started from, if any, else a message box. */
 static const char k_usage[] =
@@ -3146,6 +3400,7 @@ static const char k_usage[] =
     "  fullscreen=0|1       start in a window or full screen\n"
     "  scale=N              internal resolution (1 to 8)\n"
     "  aspect=auto|4:3|16:9|stretch\n"
+    "  audio=stereo|mono|surround|5.1\n"
     "  upscale=bilinear|fsr|nearest|integer, fxaa=0|1, crt=N\n"
     "  downsample=0|1|2|4   the picture averaged to the console's resolution (times N) first\n"
     "  shaders=hybrid|async|sync\n"
@@ -3345,7 +3600,7 @@ static void run_reset(void)
     SDL_SetAtomicInt(&g_saved_slot, 0);
     SDL_SetAtomicInt(&g_reload, 0);
     g_reload_path[0] = g_reload_tmp[0] = 0;
-    g_uncap = g_online = g_fs60 = false;
+    g_uncap = g_online = false;
     memset(g_crop, 0, sizeof(g_crop));
     g_maxfps = -1;
     g_fps_cap = g_cap_own = 0;
@@ -3365,13 +3620,14 @@ static void run_reset(void)
     g_front = true;
     g_pad_held_hk = -1;
     g_guide_alone = false;
-    g_back_pad = NULL;
+    g_two_pad = NULL;
     memset(g_hk_eaten, 0, sizeof(g_hk_eaten));
     g_hk_any_eaten = false;
     memset(&g_next, 0, sizeof(g_next));
     memset(&g_pre, 0, sizeof(g_pre));
     memset(&g_live, 0, sizeof(g_live));
     g_gun.buttons = 0;
+    g_gun.finger = 0;
     g_gun.mouse = false;
     memset(g_gun.shot, 0, sizeof(g_gun.shot));
     memset(g_gun.at, 0, sizeof(g_gun.at));
@@ -3469,6 +3725,9 @@ static void run_end(void)
                           : g_next.kind == NEXT_DASH ? "back to the dashboard" : "xbased closes");
     pthread_join(g_core_thread, NULL);
     nc_core_end(&g_core, relaunch);
+    if (g_next.kind != NEXT_AGAIN) {
+        nc_io_cache_drives_end();
+    }
     nc_present_run_end();   /* no frame of its to wait for: the overlay's changes shown as they come */
     end_watch_arm(false);
     g_session_paused_ms += paused_total();
@@ -3498,14 +3757,13 @@ static int run_abort(void)
     return run_over();
 }
 
-/* The window full screen or not as the options say (fullscreen=) */
+/* The window full screen or not, and in which mode, as the options say
+ * (fullscreen=, fsrate=) */
 static void window_fullscreen(SDL_Window *win)
 {
 #ifndef XBASED_UWP
-    if (!(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != !want_fullscreen()) {
-        fs_mode(win);       /* the full screen's mode before it's full screen */
-        SDL_SetWindowFullscreen(win, want_fullscreen());
-    }
+    const char *rate = opt_value("fsrate");
+    screen_full(win, want_fullscreen(), rate && !strcmp(rate, "60"));
 #else
     (void)win;
 #endif
@@ -3671,21 +3929,22 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
         touch_reload(&global);
 #endif
     }
+    devices_chosen();   /* the game's own over the dashboard's */
     char hdd[1024];
     hdd_dir(hdd, sizeof(hdd));
     make_hdd(hdd);
     {
-        /* cache.clear=1: the cache partitions emptied before each game, as
-         * a console's cache cleared (the game's files from the disc again,
-         * not an older copy; #308). Not on the title's own relaunch: the
-         * game is the same one, and what it copied to its cache before it
-         * is what it reads after (Splinter Cell Chaos Theory's 33 mission
-         * files copied after the briefing, its mission hung without them,
-         * #675) */
+        /* The cache partitions as the last session left them, or empty with
+         * cache.clear=1, and at a restart too then (the game's files from
+         * the disc again, not an older copy; #308). Not on the title's own
+         * relaunch: the game is the same one, and what it copied to its
+         * cache before it is what it reads after (Splinter Cell Chaos
+         * Theory's 33 mission files copied after the briefing, its mission
+         * hung without them, #675) */
         const char *cc = opt_value("cache.clear");
-        if (cc && strcmp(cc, "0") && !opt_flag("relaunch") && !anim) {
-            const int n = cfg_clear_game_cache(hdd);
-            nc_log("xbased-app", "game cache (partitions 3 to 5) cleared: %d file(s) removed", n < 0 ? 0 : n);
+        const bool clear = cc && strcmp(cc, "0");
+        if (!again || (clear && !opt_flag("relaunch") && !anim)) {
+            nc_io_cache_drives_begin(hdd, clear);
         }
     }
     if (!anim) {
@@ -3767,8 +4026,6 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
             nc_present_set_overscan(atoi(a + 9));
         } else if (!strncmp(a, "maxfps=", 7)) {
             g_maxfps = !strcmp(a + 7, "refresh") ? -1 : atoi(a + 7);
-        } else if (!strncmp(a, "fsrate=", 7)) {
-            g_fs60 = !strcmp(a + 7, "60");
         } else if (!strncmp(a, "crop", 4) && a[4] && a[5] == '=' && strchr("hvlrtb", a[4])) {
             static const char sides[] = "lrtb";
             const int v = atoi(a + 6);
@@ -3829,7 +4086,7 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
     if (opt.uncap && opt.fps_cap <= 0 && g_maxfps != 0) {
         /* uncapped with no limit of the game's own: the global one, never
          * under 60 (games without a frame cap of their own ran at hundreds) */
-        opt.fps_cap = g_maxfps < 0 ? display_hz(NULL) : g_maxfps < 60 ? 60 : g_maxfps;
+        opt.fps_cap = g_maxfps < 0 ? screen_hz(win) : g_maxfps < 60 ? 60 : g_maxfps;
     }
     nc_options_apply(&opt);
     g_uncap = opt.uncap;
@@ -3858,6 +4115,7 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
     window_fullscreen(win);
 #ifdef __ANDROID__
     touch_in_menus(false, true);    /* the touch controller the game's now */
+    touch_kbd_show(false);
 #endif
     {
         char path[MAX_PATH + 16];
@@ -3884,7 +4142,7 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
     pthread_attr_destroy(&attr);
     nc_osd_set_vcpu(g_core_thread);
 
-    bool paused = false, minimized = false, focused = true, told = false;
+    bool paused = false, minimized = false, focused = true;
     uint64_t raise_at = 0;
     (void)raise_at;
     const uint64_t run_t0 = SDL_GetTicks();
@@ -3894,12 +4152,12 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
 #ifdef __ANDROID__
             if (ev.type == SDL_EVENT_FINGER_DOWN || ev.type == SDL_EVENT_FINGER_MOTION ||
                 ev.type == SDL_EVENT_FINGER_UP || ev.type == SDL_EVENT_FINGER_CANCELED) {
-                touch_event(&ev);
+                gun_finger(&ev.tfinger, touch_kbd_event(&ev));  /* (the controller's too) */
                 continue;
             }
             /* the fingers' own mouse (SDL's, a pen's too: its fingers come
-             * as well) while the touch controller has them */
-            if (touch_shown() &&
+             * as well) while the touch controller or the keyboard has them */
+            if ((touch_shown() || touch_kbd_shown()) &&
                 ((ev.type == SDL_EVENT_MOUSE_MOTION &&
                   (ev.motion.which == SDL_TOUCH_MOUSEID || ev.motion.which == SDL_PEN_MOUSEID)) ||
                  ((ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
@@ -3924,8 +4182,15 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
 #ifdef __ANDROID__
                 if (ev.key.key == SDLK_AC_BACK) {
                     /* Android's back, the gesture's or a handheld's key (#813):
-                     * the menu (and no keyboard for it) */
-                    ingame_menu(win, &paused, minimized);
+                     * the menu (and no keyboard for it); out of the touch
+                     * controller's editor, the touch screen's keyboard */
+                    if (touch_kbd_shown()) {
+                        touch_kbd_show(false);
+                    } else if (touch_editing()) {
+                        touch_edit(false);
+                    } else {
+                        ingame_menu(win, &paused, minimized);
+                    }
                     break;
                 }
 #endif
@@ -3971,43 +4236,25 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
                 g_pad_last = true;
                 /* the controller's shortcuts: Guide with a button (Guide
                  * alone, a tap: on its release, nothing else pressed), the
-                 * touchpad, Share, Back with a button; and the menu with
-                 * Back and Start */
+                 * touchpad, Share, Back, L3 or R3 with a button; and the
+                 * menu with Back and Start */
                 if (!g_front && g_map.bg_ignore) {
                     break;      /* another program's (#592) */
                 }
                 SDL_Gamepad *gp = SDL_GetGamepadFromID(ev.gbutton.which);
                 const int b = im_face(ev.gbutton.button);   /* as its label says (pad.face) */
-                int code = IM_HKP_NONE;
                 if (b == SDL_GAMEPAD_BUTTON_GUIDE) {
                     g_guide_alone = true;
-                } else if (b == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
-                    code = IM_HKP_TOUCHPAD;
-                } else if (b == SDL_GAMEPAD_BUTTON_MISC1) {
-                    code = IM_HKP_SHARE;
-                } else if (im_hkp_alone(b)) {
-                    code = IM_HKP_ALONE + b;    /* a back paddle, an extra button (#813) */
                 } else if (pad_guide_held(gp)) {
-                    code = IM_HKP_WITH + b;
                     g_guide_alone = false;
-                } else if (gp && SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_BACK) &&
-                           SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_START)) {
+                } else if (im_pad_held(gp, SDL_GAMEPAD_BUTTON_BACK) && im_pad_held(gp, SDL_GAMEPAD_BUTTON_START)) {
+                    /* (the other's press, if it came with this one, would
+                     * close it: Start is Resume there, #980) */
+                    SDL_FlushEvent(SDL_EVENT_GAMEPAD_BUTTON_DOWN);
                     ingame_menu(win, &paused, minimized);
-                } else if (gp && b != SDL_GAMEPAD_BUTTON_BACK && SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_BACK)) {
-                    code = IM_HKP_BACK_WITH + b;
+                    break;
                 }
-                for (int h = 0; code != IM_HKP_NONE && h < IM_HOTKEYS; h++) {
-                    if (g_map.hk_pad[h] == code) {
-                        g_pad_held_hk = h;
-                        g_pad_held_code = code;
-                        if (code >= IM_HKP_BACK_WITH) {
-                            g_back_pad = gp;        /* the game doesn't get the button */
-                            g_back_btn = b;
-                        }
-                        hotkey_do(win, h, true, 1, &paused, minimized);
-                        break;
-                    }
-                }
+                pad_shortcut(win, gp, b, &paused, minimized);
                 break;
             }
             case SDL_EVENT_GAMEPAD_BUTTON_UP: {
@@ -4022,16 +4269,25 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
                         }
                     }
                 }
-                /* a held shortcut (fast forward) ends with either button let go */
-                if (g_pad_held_hk >= 0 &&
-                    (b == SDL_GAMEPAD_BUTTON_GUIDE || IM_HKP_WITH + b == g_pad_held_code ||
-                     IM_HKP_BACK_WITH + b == g_pad_held_code ||
-                     (b == SDL_GAMEPAD_BUTTON_BACK && g_pad_held_code >= IM_HKP_BACK_WITH) ||
-                     (b == SDL_GAMEPAD_BUTTON_TOUCHPAD && g_pad_held_code == IM_HKP_TOUCHPAD) ||
-                     (b == SDL_GAMEPAD_BUTTON_MISC1 && g_pad_held_code == IM_HKP_SHARE) ||
-                     IM_HKP_ALONE + b == g_pad_held_code)) {
-                    hotkey_do(win, g_pad_held_hk, false, 1, &paused, minimized);
-                    g_pad_held_hk = -1;
+                pad_shortcut_up(win, b, &paused, minimized);
+                break;
+            }
+            case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+                /* a trigger, as a button (L3 + LT, #1000) */
+                const int b = ev.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER    ? IM_PB_LT
+                              : ev.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER ? IM_PB_RT
+                                                                                : 0;
+                if (!b || (!g_front && g_map.bg_ignore)) {
+                    break;
+                }
+                SDL_Gamepad *gp = SDL_GetGamepadFromID(ev.gaxis.which);
+                bool *const pulled = pad_pulled(gp, b);
+                if (pulled && !*pulled && ev.gaxis.value > 16384) {
+                    *pulled = true;
+                    pad_shortcut(win, gp, b, &paused, minimized);
+                } else if (pulled && *pulled && ev.gaxis.value < 8192) {
+                    *pulled = false;
+                    pad_shortcut_up(win, b, &paused, minimized);
                 }
                 break;
             }
@@ -4083,8 +4339,13 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
             case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
                 win_size();
                 break;
-#if defined(_WIN32) && !defined(XBASED_UWP)
             case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+                cap_to_screen(win);
+#if defined(_WIN32) && !defined(XBASED_UWP)
+                nc_vsync_look();
+#endif
+                break;
+#if defined(_WIN32) && !defined(XBASED_UWP)
             case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
             case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
             case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
@@ -4198,6 +4459,7 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
             }
         }
         update_pads(focused);
+        screen_follow(win);
 #if NC_DEV_BUILD
         state_request_poll();
 #endif
@@ -4233,8 +4495,7 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
         /* the GPU can't draw the game (no Vulkan device, a driver lacking
          * what it needs): the game ran on with its sound over a black
          * window, the reason only in the log */
-        if (!told && nc_hle_fatal_kind() == NC_FATAL_DRIVER) {
-            told = true;
+        if (nc_hle_fatal_kind() == NC_FATAL_DRIVER) {
             pause_core(true);           /* (its sound went on under the box, #378) */
             audio_pause(true);
             fatal_box("xbased", nc_hle_fatal());
@@ -4245,8 +4506,7 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
          * controllers, behind the last picture, and not even the in-game
          * menu was drawn. Started from the dashboard, xbased starts again
          * there; on its own (a launcher's), it closes */
-        if (!told && nc_hle_gpu_lost_why()) {
-            told = true;
+        if (nc_hle_gpu_lost_why()) {
             pause_core(true);
             audio_pause(true);
             fatal_box("xbased", run_over() == NEXT_DASH && gpu_lost_again() ?
@@ -4278,15 +4538,17 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
                 run_next(run_over(), NULL);
                 break;
             }
-            if (!told) {
-                told = true;
-                const char *why = nc_hle_fatal();
-                if (why) {
-                    fatal_box("xbased", why);
-                    run_next(run_over(), NULL);
-                    break;
-                }
+            /* it couldn't start, or the game itself crashed: that one stayed
+             * behind its last picture, with no menu to leave it by (#1006) */
+            const char *why = nc_hle_fatal();
+            if (why || run_over() != NEXT_DASH) {
+                audio_pause(true);
+                fatal_box("xbased", why ? why : T(S_GAME_CRASHED));
+            } else {
+                dash_notice(T(S_GAME_CRASHED));
             }
+            run_next(run_over(), NULL);
+            break;
         }
         overlay_tick();
         reload_poll();
@@ -4344,7 +4606,7 @@ static int game_session(SDL_Window *win, bool xbox_dash, const char *disc)
  * the dashboard's is 1280x720, and a game started from it stays in it */
 static void game_window_size(int *w, int *h)
 {
-    const SDL_DisplayID d = SDL_GetPrimaryDisplay();
+    const SDL_DisplayID d = screen_now();
     float k = 1.0f;
 #ifdef _WIN32
     k = d ? SDL_GetDisplayContentScale(d) : 1.0f;
@@ -4402,6 +4664,18 @@ static void pad_mappings(void)
     }
 }
 
+/* The devices and the screen the settings chose, before anything is on them
+ * (the dashboard's settings tell of others: dash.c) */
+static void devices_chosen(void)
+{
+    nc_sound_choose(NC_SOUND_OUT, opt_value("audio.device"));
+    nc_sound_choose(NC_SOUND_MIC, opt_value("voice.mic"));
+    nc_sound_choose(NC_SOUND_VOICE, opt_value("voice.device"));
+    const char *v = opt_value("voice.volume");
+    nc_comm_set_volume(v ? atoi(v) : 100);
+    screen_choose(opt_value("monitor"));
+}
+
 /* The one window, the dashboard's and every game's, and its presenter:
  * the game's pictures and, over them, the interface (the dashboard, the
  * in-game menu, the transitions, the notices) as its overlay. */
@@ -4441,17 +4715,12 @@ static SDL_Window *window_up(bool game)
         fatal_box("xbased", SDL_GetError());
         return NULL;
     }
-#if defined(_WIN32) && !defined(XBASED_UWP)
-    if (game) {
-        SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-    }
+#ifdef _WIN32
+    screen_start(win, game);
+#else
+    screen_start(win, false);
 #endif
-#ifndef XBASED_UWP
-    fs_mode(win);       /* the full screen's mode before it's full screen */
-    if (want_fullscreen()) {
-        SDL_SetWindowFullscreen(win, true);
-    }
-#endif
+    window_fullscreen(win);
     SDL_ShowWindow(win);
 #if defined(_WIN32) && !defined(XBASED_UWP)
     /* the gamepads looked for behind the window, while the GPU's device is
@@ -4758,6 +5027,7 @@ int main(int argc, char *argv[])
      * window's loop says which), not SDL's quit */
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     nc_win_thread_name("window");
+    devices_chosen();
     /* (a game first: its own window's size; the dashboard first: the dashboard's) */
     SDL_Window *win = window_up(xbox_dash || (disc && strcmp(disc, "none")));
     if (!win) {
@@ -4783,6 +5053,7 @@ int main(int argc, char *argv[])
             char exe[MAX_PATH];
             GetModuleFileNameA(NULL, exe, sizeof(exe));
             dash_run(win, exe);
+            play_pointer_off();     /* (a game opened with the mouse: its pointer stayed till it moved) */
             if (nc_hle_gpu_lost_why()) {
                 gpu_lost_exit();
             }

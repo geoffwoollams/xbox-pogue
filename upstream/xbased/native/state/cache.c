@@ -24,7 +24,12 @@
  * FileBasicInformation), and could rewrite a cache file at its old size and
  * time; the ctime moves with every write and every time set, and no one
  * sets it.
+ *
+ * The drives themselves are in memory (core/memfs.h, whose files' change
+ * times are never the same twice); the store is on the disk, beside the
+ * states.
  */
+#include "native/core/memfs.h"
 #include "native/kernel/kernel.h"
 #include "native/state/save.h"
 
@@ -124,8 +129,9 @@ static void blob_path(const char *bdir, const uint8_t h[16], bool gz, char *out,
     snprintf(out, n, "%s/%s%s", bdir, x, gz ? ".gz" : "");
 }
 
-/* A gzip file's last word: its content's size (mod 2^32). */
-static bool gz_size_is(const char *p, uint64_t size)
+/* The file p holds size bytes, gz: gzipped (its last word is its content's
+ * size, mod 2^32) */
+static bool holds(const char *p, bool gz, uint64_t size)
 {
     const int fd = open(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -133,8 +139,13 @@ static bool gz_size_is(const char *p, uint64_t size)
     }
     struct stat sb;
     uint8_t t[4];
-    const bool ok = fstat(fd, &sb) == 0 && sb.st_size >= 18 && pread(fd, t, 4, sb.st_size - 4) == 4 &&
-                    (uint32_t)(t[0] | t[1] << 8 | t[2] << 16 | (uint32_t)t[3] << 24) == (uint32_t)size;
+    bool ok = false;
+    if (fstat(fd, &sb) == 0) {
+        const uint64_t n = nc_state_file_len(fd, (uint64_t)sb.st_size);
+        ok = !gz ? n == size
+                 : n >= 18 && pread(fd, t, 4, (off_t)(n - 4)) == 4 &&
+                       (uint32_t)(t[0] | t[1] << 8 | t[2] << 16 | (uint32_t)t[3] << 24) == (uint32_t)size;
+    }
     close(fd);
     return ok;
 }
@@ -144,16 +155,12 @@ enum { BLOB_NONE, BLOB_RAW, BLOB_GZ };
 /* The store's copy of content h (size bytes): out its path. */
 static int blob_find(const char *bdir, const uint8_t h[16], uint64_t size, char *out, size_t n)
 {
-    struct stat sb;
     blob_path(bdir, h, true, out, n);
-    if (gz_size_is(out, size)) {
+    if (holds(out, true, size)) {
         return BLOB_GZ;
     }
     blob_path(bdir, h, false, out, n);
-    if (stat(out, &sb) == 0 && (uint64_t)sb.st_size == size) {
-        return BLOB_RAW;
-    }
-    return BLOB_NONE;
+    return holds(out, false, size) ? BLOB_RAW : BLOB_NONE;
 }
 
 static void index_load(const char *bdir)
@@ -255,6 +262,25 @@ static bool write_all(int fd, const void *p, size_t n)
     return true;
 }
 
+/* the n bytes at off of a drive's file */
+static bool write_at(int fd, const void *p, size_t n, uint64_t off)
+{
+    const uint8_t *q = p;
+    while (n) {
+        const ssize_t w = nc_fs_pwrite(fd, q, n < WRITE_PIECE ? n : WRITE_PIECE, (int64_t)off);
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            return false;
+        }
+        q += w;
+        off += (uint64_t)w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
 #define CHUNK (1u << 20)
 
 /* A file gzipped on PZ_THREADS threads, PZ_PIECE bytes each, as pigz does:
@@ -307,8 +333,37 @@ static void *pz_piece(void *arg)
     return NULL;
 }
 
-/* src (size bytes) to the gzip file out, hashed meanwhile (XXH3-128 into st) */
-static bool pz_file(int in, uint64_t size, int out, XXH3_state_t *st)
+/* The first size bytes of file in, hashed (XXH3-128, as a blob is named) */
+static bool hash_file(int in, uint64_t size, uint8_t hash[16])
+{
+    uint8_t *buf = malloc(CHUNK);
+    XXH3_state_t *st = XXH3_createState();
+    bool ok = buf && st && XXH3_128bits_reset(st) == XXH_OK;
+    for (uint64_t at = 0; ok && at < size;) {
+        const ssize_t n = nc_fs_pread(in, buf, size - at < CHUNK ? (size_t)(size - at) : CHUNK, (int64_t)at);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        ok = n > 0;
+        if (ok) {
+            XXH3_128bits_update(st, buf, (size_t)n);
+            at += (uint64_t)n;
+        }
+    }
+    if (ok) {
+        XXH128_canonical_t c;
+        XXH128_canonicalFromHash(&c, XXH3_128bits_digest(st));
+        memcpy(hash, c.digest, 16);
+    }
+    if (st) {
+        XXH3_freeState(st);
+    }
+    free(buf);
+    return ok;
+}
+
+/* file in (size bytes) to the gzip file out */
+static bool pz_file(int in, uint64_t size, int out)
 {
     static const uint8_t head[10] = {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 3};
     uint8_t *buf = malloc(PZ_DICT + (size_t)PZ_THREADS * PZ_PIECE);
@@ -324,7 +379,7 @@ static bool pz_file(int in, uint64_t size, int out, XXH3_state_t *st)
         const uint64_t left = size - done, round = (uint64_t)PZ_THREADS * PZ_PIECE;
         size_t have = 0, want = (size_t)(left < round ? left : round);
         while (ok && have < want) {
-            const ssize_t r = read(in, data + have, want - have);
+            const ssize_t r = nc_fs_pread(in, data + have, want - have, (int64_t)(done + have));
             if (r < 0 && errno == EINTR) {
                 continue;
             }
@@ -334,7 +389,6 @@ static bool pz_file(int in, uint64_t size, int out, XXH3_state_t *st)
         if (!ok) {
             break;
         }
-        XXH3_128bits_update(st, data, have);
         const bool final = done + have == size;
         unsigned n = 0;
         for (size_t at = 0; at < have || (!n && final); at += PZ_PIECE, n++) {
@@ -378,43 +432,35 @@ static bool pz_file(int in, uint64_t size, int out, XXH3_state_t *st)
 }
 
 /* src hashed, and its bytes stored as a gzip blob unless that content is
- * there; *stored, *packed: bytes new to the store, as read and as written. */
+ * there (most of a session's first save: the game copied to its drives what
+ * it did in the last one, and hashing is a hundredth of the packing);
+ * *stored, *packed: bytes new to the store, as read and as written. */
 static bool store_file(const char *src, const char *bdir, uint8_t hash[16], uint64_t *stored, uint64_t *packed)
 {
-    char tmp[700];
-    snprintf(tmp, sizeof(tmp), "%s/.tmp", bdir);
-    const int in = open(src, O_RDONLY | O_CLOEXEC);
-    const int out = in >= 0 ? open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
-    struct stat isb;
-    XXH3_state_t *st = XXH3_createState();
-    bool ok = in >= 0 && out >= 0 && fstat(in, &isb) == 0 && st && XXH3_128bits_reset(st) == XXH_OK &&
-              pz_file(in, (uint64_t)isb.st_size, out, st);
-    const uint64_t n = ok ? (uint64_t)isb.st_size : 0;
-    if (ok) {
-        XXH128_canonical_t c;
-        XXH128_canonicalFromHash(&c, XXH3_128bits_digest(st));
-        memcpy(hash, c.digest, 16);
+    char tmp[700], final[700];
+    struct stat sb;
+    const int in = nc_fs_open(src, O_RDONLY | O_CLOEXEC);
+    bool ok = in >= 0 && nc_fs_fstat(in, &sb) == 0;
+    const uint64_t n = ok ? (uint64_t)sb.st_size : 0;
+    ok = ok && hash_file(in, n, hash);
+    if (ok && blob_find(bdir, hash, n, final, sizeof(final)) == BLOB_NONE) {
+        snprintf(tmp, sizeof(tmp), "%s/.tmp", bdir);
+        const int out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        ok = out >= 0 && pz_file(in, n, out);
+        if (out >= 0) {
+            ok = close(out) == 0 && ok;
+        }
+        blob_path(bdir, hash, true, final, sizeof(final));
+        *packed += ok && stat(tmp, &sb) == 0 ? (uint64_t)sb.st_size : 0;
+        ok = ok && rename(tmp, final) == 0;
+        if (ok) {
+            *stored += n;
+        } else {
+            unlink(tmp);
+        }
     }
     if (in >= 0) {
-        close(in);
-    }
-    if (out >= 0) {
-        ok = close(out) == 0 && ok;
-    }
-    if (st) {
-        XXH3_freeState(st);
-    }
-    char final[700];
-    struct stat sb;
-    if (ok && blob_find(bdir, hash, n, final, sizeof(final)) != BLOB_NONE) {
-        unlink(tmp);                        /* that content is stored already */
-    } else if (ok) {
-        blob_path(bdir, hash, true, final, sizeof(final));
-        *packed += stat(tmp, &sb) == 0 ? (uint64_t)sb.st_size : 0;
-        ok = rename(tmp, final) == 0;
-        *stored += n;
-    } else {
-        unlink(tmp);
+        nc_fs_close(in);
     }
     return ok;
 }
@@ -427,7 +473,7 @@ static bool copy_blob(const char *src, int kind, uint64_t size, const char *dst)
     snprintf(tmp, sizeof(tmp), "%s.state-tmp", dst);
     const int in = open(src, O_RDONLY | O_CLOEXEC);
     gzFile gz = in >= 0 && kind == BLOB_GZ ? gzdopen(in, "rb") : NULL;   /* closes in */
-    const int out = in >= 0 ? open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0664) : -1;
+    const int out = in >= 0 ? nc_fs_open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC) : -1;
     uint8_t *buf = malloc(CHUNK);
     bool ok = in >= 0 && (kind != BLOB_GZ || (gz && gzbuffer(gz, 256u << 10) == 0)) && out >= 0 && buf;
     uint64_t n = 0;
@@ -440,12 +486,12 @@ static bool copy_blob(const char *src, int kind, uint64_t size, const char *dst)
             ok = r == 0;
             break;
         }
-        ok = write_all(out, buf, (size_t)r);
-        n += (uint64_t)r;
-        if (n > size) {
+        if (n + (uint64_t)r > size) {
             ok = false;                 /* more than the file it is said to be: not written out to its end */
             break;
         }
+        ok = write_at(out, buf, (size_t)r, n);
+        n += (uint64_t)r;
     }
     if (gz) {
         ok = gzclose(gz) == Z_OK && ok;
@@ -453,12 +499,12 @@ static bool copy_blob(const char *src, int kind, uint64_t size, const char *dst)
         close(in);
     }
     if (out >= 0) {
-        ok = close(out) == 0 && ok;
+        ok = nc_fs_close(out) == 0 && ok;
     }
     free(buf);
-    ok = ok && n == size && rename(tmp, dst) == 0;
+    ok = ok && n == size && nc_fs_rename(tmp, dst) == 0;
     if (!ok) {
-        unlink(tmp);
+        nc_fs_unlink(tmp);
     }
     return ok;
 }
@@ -474,84 +520,66 @@ typedef struct Walk {
     bool fail;              /* out of memory: the lists are incomplete */
 } Walk;
 
-#ifndef _WIN32
-static uint64_t ts_ns(const struct timespec *t)
+static void walk(const char *root, const char *rel, Walk *w);
+
+typedef struct WalkIn {
+    const char *root, *rel;
+    Walk *w;
+} WalkIn;
+
+/* An entry of folder in->rel, listed (a folder's own entries after it) */
+static void walk_entry(void *ud, const char *name, const NcMemInfo *i)
 {
-    return (uint64_t)t->tv_sec * 1000000000ull + (uint64_t)t->tv_nsec;
+    const WalkIn *in = ud;
+    Walk *w = in->w;
+    char sub[256];
+    if (w->fail || snprintf(sub, sizeof(sub), "%s%s%s", in->rel, in->rel[0] ? "/" : "", name) >= (int)sizeof(sub)) {
+        return;
+    }
+    if (i->dir) {
+        if (w->ndirs == w->capd) {
+            const unsigned cap = w->capd ? w->capd * 2 : 16;
+            NcCacheDir *dirs = realloc(w->dirs, cap * sizeof(*dirs));
+            if (!dirs) {
+                w->fail = true;
+                return;
+            }
+            w->dirs = dirs;
+            w->capd = cap;
+        }
+        snprintf(w->dirs[w->ndirs++].path, 256, "%s", sub);
+        walk(in->root, sub, w);
+        return;
+    }
+    if (w->nfiles == w->capf) {
+        const unsigned cap = w->capf ? w->capf * 2 : 32;
+        NcCacheFile *files = realloc(w->files, cap * sizeof(*files));
+        if (files) {
+            w->files = files;
+        }
+        uint64_t *ctime = files ? realloc(w->ctime, cap * sizeof(*ctime)) : NULL;
+        if (!ctime) {
+            w->fail = true;
+            return;
+        }
+        w->ctime = ctime;
+        w->capf = cap;
+    }
+    w->ctime[w->nfiles] = i->ctime_ns;
+    NcCacheFile *f = &w->files[w->nfiles++];
+    memset(f, 0, sizeof(*f));
+    snprintf(f->path, sizeof(f->path), "%s", sub);
+    f->size = i->size;
+    f->mtime_ns = i->mtime_ns;
 }
-#endif
 
 /* root's folders and files below rel, in pre-order (a folder before what's in it) */
 static void walk(const char *root, const char *rel, Walk *w)
 {
+    WalkIn in = {root, rel, w};
     char path[700];
     snprintf(path, sizeof(path), "%s%s%s", root, rel[0] ? "/" : "", rel);
-    DIR *d = opendir(path);
-    if (!d) {
-        return;
-    }
-    struct dirent *de;
-    while (!w->fail && (de = readdir(d))) {
-        if (de->d_name[0] == '.') {
-            continue;
-        }
-        char sub[256];
-        if (snprintf(sub, sizeof(sub), "%s%s%s", rel, rel[0] ? "/" : "", de->d_name) >= (int)sizeof(sub)) {
-            continue;
-        }
-        char full[960];
-        snprintf(full, sizeof(full), "%s/%s", root, sub);
-        struct stat sb;
-        if (lstat(full, &sb) != 0) {
-            continue;
-        }
-        if (S_ISDIR(sb.st_mode)) {
-            if (w->ndirs == w->capd) {
-                const unsigned cap = w->capd ? w->capd * 2 : 16;
-                NcCacheDir *dirs = realloc(w->dirs, cap * sizeof(*dirs));
-                if (!dirs) {
-                    w->fail = true;
-                    break;
-                }
-                w->dirs = dirs;
-                w->capd = cap;
-            }
-            snprintf(w->dirs[w->ndirs++].path, 256, "%s", sub);
-            walk(root, sub, w);
-        } else if (S_ISREG(sb.st_mode)) {
-            if (w->nfiles == w->capf) {
-                const unsigned cap = w->capf ? w->capf * 2 : 32;
-                NcCacheFile *files = realloc(w->files, cap * sizeof(*files));
-                if (files) {
-                    w->files = files;
-                }
-                uint64_t *ctime = files ? realloc(w->ctime, cap * sizeof(*ctime)) : NULL;
-                if (!ctime) {
-                    w->fail = true;
-                    break;
-                }
-                w->ctime = ctime;
-                w->capf = cap;
-            }
-#ifdef _WIN32
-            uint64_t mt_ns = 0, ct_ns = 0;
-            nc_stat_ns(full, &mt_ns, &ct_ns);
-            w->ctime[w->nfiles] = ct_ns;
-#else
-            w->ctime[w->nfiles] = ts_ns(&sb.st_ctim);
-#endif
-            NcCacheFile *f = &w->files[w->nfiles++];
-            memset(f, 0, sizeof(*f));
-            snprintf(f->path, sizeof(f->path), "%s", sub);
-            f->size = (uint64_t)sb.st_size;
-#ifdef _WIN32
-            f->mtime_ns = mt_ns;
-#else
-            f->mtime_ns = ts_ns(&sb.st_mtim);
-#endif
-        }
-    }
-    closedir(d);
+    nc_mem_each(path, walk_entry, &in);
 }
 
 static void walk_free(Walk *w)
@@ -565,13 +593,13 @@ static void walk_free(Walk *w)
 static uint32_t raw_read(int part, uint8_t *buf)
 {
     char p[600];
-    snprintf(p, sizeof(p), "%s/raw-partition%d.bin", nc_io_hdd_root(), part);
-    const int fd = open(p, O_RDONLY | O_CLOEXEC);
+    snprintf(p, sizeof(p), "%s/raw-partition%d.bin", nc_io_part_root(part), part);
+    const int fd = nc_fs_open(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return 0;
     }
-    const ssize_t n = pread(fd, buf, RAW_MAX, 0);
-    close(fd);
+    const ssize_t n = nc_fs_pread(fd, buf, RAW_MAX, 0);
+    nc_fs_close(fd);
     return n > 0 ? (uint32_t)n : 0;
 }
 
@@ -595,7 +623,7 @@ bool nc_cache_state_save(NcBuf *b)
         }
         Walk w = {0};
         char proot[600];
-        snprintf(proot, sizeof(proot), "%s/Partition%d", nc_io_hdd_root(), p);
+        snprintf(proot, sizeof(proot), "%s/Partition%d", nc_io_part_root(p), p);
         if (p >= 3) {
             walk(proot, "", &w);
         }
@@ -648,32 +676,12 @@ bool nc_cache_state_save(NcBuf *b)
  * them takes a tenth of it. */
 static bool cut_back(const char *path, uint64_t size, const uint8_t hash[16])
 {
-    const int fd = open(path, O_RDWR | O_CLOEXEC);
-    uint8_t *buf = malloc(CHUNK);
-    XXH3_state_t *st = XXH3_createState();
-    bool ok = fd >= 0 && buf && st && XXH3_128bits_reset(st) == XXH_OK;
-    for (uint64_t left = size; ok && left;) {
-        const ssize_t n = read(fd, buf, left < CHUNK ? (size_t)left : CHUNK);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        ok = n > 0;
-        if (ok) {
-            XXH3_128bits_update(st, buf, (size_t)n);
-            left -= (uint64_t)n;
-        }
-    }
-    if (ok) {
-        XXH128_canonical_t c;
-        XXH128_canonicalFromHash(&c, XXH3_128bits_digest(st));
-        ok = !memcmp(c.digest, hash, 16) && ftruncate(fd, (off_t)size) == 0;
-    }
-    if (st) {
-        XXH3_freeState(st);
-    }
-    free(buf);
+    uint8_t is[16];
+    const int fd = nc_fs_open(path, O_RDWR | O_CLOEXEC);
+    const bool ok = fd >= 0 && hash_file(fd, size, is) && !memcmp(is, hash, 16) &&
+                    nc_fs_ftruncate(fd, (int64_t)size) == 0;
     if (fd >= 0) {
-        close(fd);
+        nc_fs_close(fd);
     }
     return ok;
 }
@@ -758,15 +766,9 @@ static void restored(int p, const NcCacheFile *f, const char *full)
     snprintf(key, sizeof(key), "%d/%s", p, f->path);
     const struct timespec ts[2] = {{0, UTIME_OMIT},
                                    {(time_t)(f->mtime_ns / 1000000000ull), (long)(f->mtime_ns % 1000000000ull)}};
-    utimensat(AT_FDCWD, full, ts, 0);
-    struct stat now;
-#ifdef _WIN32
-    uint64_t ct_ns = 0;
-    index_set(key, f->size, f->mtime_ns, stat(full, &now) == 0 && !nc_stat_ns(full, NULL, &ct_ns) ? ct_ns : 0,
-              f->hash);
-#else
-    index_set(key, f->size, f->mtime_ns, stat(full, &now) == 0 ? ts_ns(&now.st_ctim) : 0, f->hash);
-#endif
+    NcMemInfo i;
+    nc_fs_utimens(full, ts);
+    index_set(key, f->size, f->mtime_ns, nc_mem_info(full, &i) ? i.ctime_ns : 0, f->hash);
 }
 
 /* Partition p's folder made what the state lists: what isn't in it goes,
@@ -775,28 +777,28 @@ static bool restore_drive(int p, const NcCacheDir *dirs, unsigned ndirs, const N
                           const char *bdir, uint64_t *copied)
 {
     char proot[600];
-    snprintf(proot, sizeof(proot), "%s/Partition%d", nc_io_hdd_root(), p);
-    mkdir(proot, 0775);
+    snprintf(proot, sizeof(proot), "%s/Partition%d", nc_io_part_root(p), p);
+    nc_fs_mkdir(proot);
     Walk cur = {0};
     walk(proot, "", &cur);
     for (unsigned i = 0; i < cur.nfiles; i++) {
         if (!in_files(files, nfiles, cur.files[i].path)) {
             char full[960];
             snprintf(full, sizeof(full), "%s/%s", proot, cur.files[i].path);
-            unlink(full);
+            nc_fs_unlink(full);
         }
     }
     for (unsigned i = cur.ndirs; i-- > 0;) {        /* the deepest first */
         if (!in_dirs(dirs, ndirs, cur.dirs[i].path)) {
             char full[960];
             snprintf(full, sizeof(full), "%s/%s", proot, cur.dirs[i].path);
-            rmdir(full);
+            nc_fs_rmdir(full);
         }
     }
     for (unsigned i = 0; i < ndirs; i++) {
         char full[960];
         snprintf(full, sizeof(full), "%s/%s", proot, dirs[i].path);
-        mkdir(full, 0775);
+        nc_fs_mkdir(full);
     }
     bool ok = true;
     unsigned njob = 0;
@@ -887,6 +889,7 @@ bool nc_cache_state_load(NcRd *r, unsigned v)
     char bdir[600];
     blob_dir(bdir, sizeof(bdir));
     index_load(bdir);
+    nc_io_cache_drives_state();
     NcCacheState st = {0};
     nc_rec_get(r, &nc_rec_NcCacheState, &st, v);
     bool ok = !r->fail && st.nparts <= 6;
@@ -930,15 +933,15 @@ bool nc_cache_state_load(NcRd *r, unsigned v)
             nc_io_raw_forget();
 #endif
             char p[600];
-            snprintf(p, sizeof(p), "%s/raw-partition%u.bin", nc_io_hdd_root(), cp.part);
+            snprintf(p, sizeof(p), "%s/raw-partition%u.bin", nc_io_part_root((int)cp.part), cp.part);
             if (cp.raw_len) {
-                const int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0664);
-                ok = fd >= 0 && write_all(fd, raw, cp.raw_len);
+                const int fd = nc_fs_open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC);
+                ok = fd >= 0 && write_at(fd, raw, cp.raw_len, 0);
                 if (fd >= 0) {
-                    close(fd);
+                    nc_fs_close(fd);
                 }
             } else {
-                unlink(p);
+                nc_fs_unlink(p);
             }
         }
         if (ok && cp.part >= 3) {

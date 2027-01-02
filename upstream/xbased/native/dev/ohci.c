@@ -9,9 +9,9 @@
  *
  * Topology (the 1.0 console's): the front panel hub on root port 1, and on
  * its ports 3, 4, 1, 2 one controller per player — a 3-port hub with the
- * gamepad on port 1 and its two slots on ports 2 and 3 (with voice=1, the
- * Communicator in player 1's first slot: communicator.c; with mu=1, a
- * memory unit in the first slot free: xmu.c).
+ * gamepad on port 1 and its two slots on ports 2 and 3 (player 1's as
+ * slots= has them: the Communicator, communicator.c; a memory unit, xmu.c;
+ * a keyboard, usbkbd.c).
  *
  * Isochronous endpoints (the Communicator's) take one packet a frame from
  * their head TD: the packet the frame's number falls on, its status word
@@ -173,10 +173,17 @@ static uint64_t g_tds_logged;           /* the TDs at the last health log (frame
  * opens the controllers that call finds before it set up what reading them
  * needs (#725): its first frame came in time on a fast PC, not on the Xbox.
  * NAK is a device's own answer, so the stack stays busy enumerating
- * (XGetDeviceEnumerationStatus) and its transfers wait 5 s before failing. */
+ * (XGetDeviceEnumerationStatus) and its transfers wait 5 s before failing.
+ *
+ * That first call ends it: the title finds none in it, and its controllers
+ * are there 160 ms later. Ski Racing 2005 and 2006 give the first port 450 ms
+ * from that call, and then never open one that comes (#968). XGetDevices is
+ * the same code in every XDK (a hooked address, asks_find); in a title linked
+ * with it inlined the hold lasts its time. */
 #define BOOT_HOLD_NS 600000000ull
 static bool g_hold_armed;               /* a reset since the stack last started */
 static uint64_t g_hold_until;           /* control reads NAK until then */
+uint32_t nc_usb_asks_at;
 static int g_early_mask = -1;           /* nc_dev_ohci_set_pads before it: the boot's */
 static bool g_waited;                   /* transfers waited for the guest to take the done queue */
 
@@ -256,6 +263,70 @@ static void roothub_reset(Ohci *o)
             port_attach(o, i);
         }
     }
+}
+
+/* n guest bytes at va; false: not all there */
+static bool rd_va(const Ohci *o, uint32_t va, void *out, uint32_t n)
+{
+    while (n) {
+        const uint32_t pa = nc_vm_phys(o->vm, va), k = MIN(n, 0x1000 - (va & 0xFFF));
+        if ((uint64_t)pa + k > o->vm->phys_end) {  /* (UINT32_MAX: nothing there) */
+            return false;
+        }
+        memcpy(out, o->vm->phys + pa, k);
+        out = (uint8_t *)out + k;
+        va += k;
+        n -= k;
+    }
+    return true;
+}
+
+/* The title's XGetDevices, in its XPP section (XAPILIB's), or 0 */
+static uint32_t asks_find(const Ohci *o)
+{
+    /* push esi / call [KeRaiseIrqlToDpcLevel] / mov edx, [esp + 8] / mov esi, [edx] /
+     * and dword [edx + 4], 0 / mov cl, al / mov [edx + 8], esi */
+    static const uint8_t k_code[] = { 0x8B, 0x54, 0x24, 0x08, 0x8B, 0x32, 0x83, 0x62, 0x04, 0x00, 0x8A, 0xC8,
+                                      0x89, 0x72, 0x08 };
+    uint32_t h[2], s[6];
+    char name[4];
+    if (!rd_va(o, 0x10000, h, 4) || memcmp(h, "XBEH", 4) != 0 || !rd_va(o, 0x1011C, h, sizeof(h))) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < MIN(h[0], 256u); i++) {
+        if (!rd_va(o, h[1] + i * 56, s, sizeof(s)) || !rd_va(o, s[5], name, sizeof(name)) ||
+            memcmp(name, "XPP", 4) != 0 || s[2] > 0x100000) {
+            continue;
+        }
+        uint8_t *c = malloc(s[2]);
+        uint32_t at = 0;
+        if (c && rd_va(o, s[1], c, s[2])) {
+            for (uint32_t k = 7; !at && k + sizeof(k_code) <= s[2]; k++) {
+                if (c[k] == k_code[0] && memcmp(c + k, k_code, sizeof(k_code)) == 0 && c[k - 7] == 0x56 &&
+                    c[k - 6] == 0xFF && c[k - 5] == 0x15) {
+                    at = s[1] + k - 7;
+                }
+            }
+        }
+        free(c);
+        return at;
+    }
+    return 0;
+}
+
+/* (the guest's thread, at that address) */
+void nc_dev_ohci_asked(void)
+{
+    Ohci *o = &g_ohci;
+    pthread_mutex_lock(&o->lock);
+    const uint64_t now = now_ns();
+    if (g_hold_until > now) {
+        nc_log("xbased-native-usb", "ohci: the title looks for its controllers %.0f ms in: they answer from now on",
+               (double)(now - (g_hold_until - BOOT_HOLD_NS)) / 1e6);
+    }
+    g_hold_until = 0;
+    nc_usb_asks_at = 0;
+    pthread_mutex_unlock(&o->lock);
 }
 
 static void soft_reset(Ohci *o)
@@ -784,8 +855,9 @@ static void ohci_write(void *opaque, uint32_t off, uint64_t value, unsigned size
                 if (g_hold_armed) {
                     g_hold_armed = false;
                     g_hold_until = o->frame_t0_ns + BOOT_HOLD_NS;
-                    nc_log("xbased-native-usb", "ohci: devices answer in %llu ms, as they power up",
-                           BOOT_HOLD_NS / 1000000ull);
+                    nc_usb_asks_at = asks_find(o);
+                    nc_log("xbased-native-usb", "ohci: devices answer in %llu ms, as they power up%s",
+                           BOOT_HOLD_NS / 1000000ull, nc_usb_asks_at ? ", or once the title looks for them" : "");
                 }
                 pthread_cond_signal(&o->run);
             }
@@ -854,6 +926,44 @@ static void ohci_write(void *opaque, uint32_t off, uint64_t value, unsigned size
     pthread_mutex_unlock(&o->lock);
 }
 
+static const char *const k_slot_names[NC_SLOT_KINDS] = {"none", "voice", "mu", "keyboard"};
+
+void nc_slots_read(const char *v, int slot[2])
+{
+    slot[0] = slot[1] = NC_SLOT_NONE;
+    for (int s = 0; s < 2 && v; s++) {
+        const size_t n = strcspn(v, ",");
+        for (int k = 1; k < NC_SLOT_KINDS; k++) {
+            if (n == strlen(k_slot_names[k]) && !strncmp(v, k_slot_names[k], n) && (!s || slot[0] != k)) {
+                slot[s] = k;
+            }
+        }
+        v = v[n] ? v + n + 1 : NULL;
+    }
+}
+
+void nc_slots_write(const int slot[2], char *out, size_t n)
+{
+    snprintf(out, n, "%s,%s", k_slot_names[slot[0]], k_slot_names[slot[1]]);
+}
+
+void nc_slots_plug(int slot[2], int kind, bool in)
+{
+    if ((slot[0] == kind || slot[1] == kind) == in) {
+        return;
+    }
+    bool has[NC_SLOT_KINDS] = {false};
+    has[slot[0]] = has[slot[1]] = true;
+    has[kind] = in;
+    int n = 0;
+    slot[0] = slot[1] = NC_SLOT_NONE;
+    for (int k = 1; k < NC_SLOT_KINDS && n < 2; k++) {
+        if (has[k]) {
+            slot[n++] = k;
+        }
+    }
+}
+
 /* NC_PAD_MASK: which of players 1-4 have a controller plugged in at boot (bit n:
  * player n + 1; hex: the app's, later ones nc_dev_ohci_set_pads); else NC_PADS, how many
  * from player 1 (default 1). */
@@ -886,8 +996,8 @@ void nc_dev_ohci_init(struct NcVm *vm)
     const bool front_hub = fh && atoi(fh) != 0;
     g_front_hub = front_hub;
     NcUsbDev *front = front_hub && players ? nc_usb_hub_new(4) : NULL;
-    const char *voice = getenv("NC_VOICE");
-    const char *mu = getenv("NC_MU");
+    int slots[2];
+    nc_slots_read(getenv("NC_SLOTS"), slots);
     g_chihiro = nc_chihiro_on();
     if (g_chihiro) {
         /* a Chihiro: its base board's two controllers on root ports 1 and 2,
@@ -903,15 +1013,14 @@ void nc_dev_ohci_init(struct NcVm *vm)
     for (unsigned p = 0; p < 4; p++) {
         g_pad_hub[p] = nc_usb_hub_new(3);
         nc_usb_hub_attach(g_pad_hub[p], 1, nc_xid_gamepad_new(p));
-        const bool comm = p == 0 && voice && atoi(voice);
-        if (comm) {
-            nc_usb_hub_attach(g_pad_hub[p], 2, nc_comm_new());     /* slot A: the Communicator */
-        }
-        if (p == 0 && mu && atoi(mu)) {
-            /* the memory unit: slot A, or B beside the Communicator */
-            NcUsbDev *x = nc_xmu_new();
+        for (unsigned s = 0; p == 0 && s < 2; s++) {
+            NcUsbDev *x = slots[s] == NC_SLOT_VOICE              ? nc_comm_new()
+                          : slots[s] == NC_SLOT_MU               ? nc_xmu_new()
+                          : slots[s] == NC_SLOT_KBD && !g_chihiro ? nc_kbd_new()
+                                                                 : NULL;
             if (x) {
-                nc_usb_hub_attach(g_pad_hub[p], comm ? 3 : 2, x);
+                nc_usb_hub_attach(g_pad_hub[p], 2 + s, x);
+                nc_log("xbased-native-usb", "player 1's slot %c: %s", 'A' + (int)s, k_slot_names[slots[s]]);
             }
         }
         if (!((mask >> p) & 1)) {
@@ -1027,6 +1136,7 @@ void nc_dev_ohci_end(void)
     g_ready = false;
     g_hold_armed = false;
     g_hold_until = 0;
+    nc_usb_asks_at = 0;
     g_early_mask = -1;
     g_waited = false;
     g_tds_logged = 0;
@@ -1036,6 +1146,7 @@ void nc_dev_ohci_end(void)
     nc_xid_end();
     nc_comm_end();
     nc_xmu_end();
+    nc_kbd_end();
 }
 
 /* ---------------------------------------------------------- savestates */
@@ -1158,11 +1269,13 @@ bool nc_usb_state_load(NcRd *r, unsigned v)
                changes);
     }
     nc_xid_resend();                    /* the pads' next polls report (xid.c sends only changes) */
+    nc_kbd_resend();
     o->irq = !((o->intr & INT_MIE) && (o->intr_status & o->intr & ~INT_MIE));
     update_irq(o);                          /* the line as the registers say, set either way */
     o->frame_t0_ns = now_ns();
     g_hold_armed = false;                   /* the state's stack is past its start */
     g_hold_until = 0;
+    nc_usb_asks_at = 0;
     pthread_cond_broadcast(&o->run);
     pthread_mutex_unlock(&o->lock);
     return !r->fail;

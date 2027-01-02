@@ -23,13 +23,16 @@ void run_reserve_memory(void);
 const char *run_unfit(void);
 /* Where xbased's lines go; null: nowhere. */
 void run_set_log(FILE *file);
+/* Those said so far are in the file, this many milliseconds at most. From a crash handler too. */
+void run_finish_log(int milliseconds);
 /* The graphics card, with the folder for made shaders. `why` is filled in if it fails. */
 bool run_open_graphics(const char *cache_folder, char *why, size_t size);
 /* Its name, and its own memory in MiB; 0 for a processor's graphics. */
 const char *run_graphics_name(void);
 int run_graphics_memory(void);
 
-/* The console's hard disk, a folder. */
+/* The console's hard disk, a folder. Once, before the first run. Partitions 3 to 5, where games keep copies of what is on the
+ * disc, are in memory; what is in them at the end is in one file there, for the next time. */
 void run_set_hard_disk(const char *path);
 /* After it, before the first run: a folder of the first partition ("\\TDATA\\4d530064\\$u") is this one, which is only
  * read. False: there are too many, or a path is too long. */
@@ -88,6 +91,9 @@ bool run_stop_builds(unsigned *made);
  * run_stop_wait it may be called once run_halted. */
 void run_quit(void);
 bool run_halted(void);
+/* After run_quit: what the game leaves in partitions 3 to 5 is written down, this many milliseconds at most. Whether it is; if
+ * not, those of the time before stay. Another process may use the hard disk meanwhile. */
+bool run_keep_cache_drives(int milliseconds);
 
 /* Whether something is being written that would be cut short: a saved state, or the game's files at a run's end. Any thread. */
 bool run_writes(void);

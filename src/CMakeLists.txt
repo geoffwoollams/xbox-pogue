@@ -82,21 +82,21 @@ else()
   set(processor core/fault_win.c core/jmp_x64.c cpu/x64emu.cpp compat/linux/seh.c cpu/cpu_x86.cpp dev/apu/dsp/dsp_rec.cpp)
 endif()
 foreach(f ${processor} core/vm.c compat/linux/linux.c cpu/spin.c core/log.c core/xdvdfs.c core/xbe_load.c core/options.c core/debugopts.c core/core.c core/mmio.c core/irq.c
-    core/cci_image.c core/chd_image.c core/fold_image.c core/ram_image.c
+    core/cci_image.c core/chd_image.c core/fold_image.c core/ram_image.c core/disc_cache.c core/hostmem.c core/memfs.c
     # patches and cheats
     core/mods.c core/cheats.c core/xcheat.c app/win_mods.c app/mod_fit.c app/mod_jmp.c
     # its devices
-    dev/nv2a.c dev/ports.c dev/usb.c dev/usb_hub.c dev/xid.c dev/communicator.c dev/xmu.c dev/ohci.c dev/aci.c dev/nvnet.c
+    dev/nv2a.c dev/ports.c dev/usb.c dev/usb_hub.c dev/xid.c dev/communicator.c dev/sounddev.c dev/xmu.c dev/usbkbd.c dev/ohci.c dev/aci.c dev/nvnet.c
     # playing with others over a network
     net/net.c net/lan.c
     # its kernel
     kernel/kernel.c kernel/pool.c kernel/ob.c kernel/ps.c kernel/ke.c kernel/mm.c kernel/paging.c kernel/ex.c kernel/rtl.c
     kernel/seh.c kernel/fixups.c kernel/x86mmio.c kernel/timer.c kernel/intr.c kernel/apc.c kernel/io.c kernel/xc.c
-    kernel/xc_crypto.c kernel/save_mac.c kernel/save_sig.c kernel/kstate.c
+    kernel/xc_crypto.c kernel/save_addr.c kernel/save_mac.c kernel/save_sig.c kernel/kstate.c
     # save states
     state/state.c state/vm_state.c state/save.c state/cache.c
     # sound
-    dev/apu/apu.c dev/apu/out.c dev/apu/state.c dev/apu/dsp/dsp.c dev/apu/dsp/dsp_cpu.c
+    dev/apu/apu.c dev/apu/fold.c dev/apu/out.c dev/apu/state.c dev/apu/dsp/dsp.c dev/apu/dsp/dsp_cpu.c
     dev/apu/dsp/dsp_dma.c dev/apu/dsp/gp_ep.c dev/apu/vp/resample.c dev/apu/vp/vp.c
     # GLib's names, and the graphics' way to the rest
     compat/glib/glib.c hle/glue.c hle/host_native.c hle/dirty.c

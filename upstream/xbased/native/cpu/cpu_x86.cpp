@@ -581,12 +581,14 @@ static void l1_clear(NcCpu *cpu)
 /* The last page found committed: good for one translation (translate
  * forgets it as it starts), since the guest may unmap it afterwards. */
 static thread_local uint64_t g_ok_page = UINT64_MAX;
+/* NcCpuConfig.mapped (one guest a process) */
+static const uint32_t *g_mapped;
 
 static bool guest_readable(uint32_t va, uint32_t n)
 {
     /* 64-bit: the last bytes under 4 GiB don't wrap to a range never checked */
     for (uint64_t p = va & ~0xFFFu; p < (uint64_t)va + n; p += 0x1000) {
-        if (p == g_ok_page) {
+        if (p == g_ok_page || (g_mapped && p <= 0xFFFFFFFFull && g_mapped[p >> 12])) {
             continue;
         }
         MEMORY_BASIC_INFORMATION mbi;
@@ -714,21 +716,48 @@ struct Translator {
         a.jmp(cpu->s_sysop);
     }
 
+    /* What nearly every block has is written as the bytes the encoder gives
+     * for it: half of what a block asked of it, and it was half of the time
+     * a block took. */
+
+    /* a register's number in an instruction, and the REX bit it needs */
+    static unsigned reg_no(ZydisRegister r32) { return (unsigned)(r32 - ZYDIS_REGISTER_EAX); }
+
     /* push a 32-bit host register or immediate: the store first (a fault
      * leaves ESP as it was), then ESP */
     void push_r(ZydisRegister r32)
     {
-        a.op(ZYDIS_MNEMONIC_MOV, {M(ZYDIS_REGISTER_R12D, -4, 4), R(r32)}, true);
-        a.op(ZYDIS_MNEMONIC_LEA, {R(ZYDIS_REGISTER_R12D), M(ZYDIS_REGISTER_R12, -4, 0)});
+        const unsigned r = reg_no(r32);     /* mov [r12d - 4], r32 */
+        a.bytes({0x67, (uint8_t)(r & 8 ? 0x45 : 0x41), 0x89, (uint8_t)(0x44 | (r & 7) << 3), 0x24, 0xFC});
+        esp_add(-4);
     }
     void push_imm(uint32_t v)
     {
-        a.op(ZYDIS_MNEMONIC_MOV, {M(ZYDIS_REGISTER_R12D, -4, 4), I((int32_t)v)}, true);
-        a.op(ZYDIS_MNEMONIC_LEA, {R(ZYDIS_REGISTER_R12D), M(ZYDIS_REGISTER_R12, -4, 0)});
+        a.bytes({0x67, 0x41, 0xC7, 0x44, 0x24, 0xFC});      /* mov dword [r12d - 4], v */
+        a.u32(v);
+        esp_add(-4);
+    }
+    void load_top(ZydisRegister r32)
+    {
+        const unsigned r = reg_no(r32);     /* mov r32, [r12d] */
+        a.bytes({0x67, (uint8_t)(r & 8 ? 0x45 : 0x41), 0x8B, (uint8_t)(0x04 | (r & 7) << 3), 0x24});
     }
     void esp_add(int32_t n)
     {
-        a.op(ZYDIS_MNEMONIC_LEA, {R(ZYDIS_REGISTER_R12D), M(ZYDIS_REGISTER_R12, n, 0)});
+        if (!n) {
+            a.bytes({0x45, 0x8D, 0x24, 0x24});              /* lea r12d, [r12] */
+        } else if (n == (int8_t)n) {
+            a.bytes({0x45, 0x8D, 0x64, 0x24, (uint8_t)n});  /* lea r12d, [r12 + n] */
+        } else {
+            a.bytes({0x45, 0x8D, 0xA4, 0x24});
+            a.u32((uint32_t)n);
+        }
+    }
+    /* the shadow stack's word for a call that comes back to next */
+    void push_shadow(uint32_t next)
+    {
+        a.byte(0x68);                       /* push -next */
+        a.u32(0u - next);
     }
 
     /* A decoded memory operand as an encoder operand: ESP as R12, the
@@ -1018,8 +1047,8 @@ struct Translator {
         a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_R11D), FR4(vac, 0)});
         a.op(ZYDIS_MNEMONIC_SHL, {R(ZYDIS_REGISTER_R11D), I(18)});
         a.op(ZYDIS_MNEMONIC_OR, {R(ZYDIS_REGISTER_R13D), R(ZYDIS_REGISTER_R11D)});
+        a.op(ZYDIS_MNEMONIC_POPFQ, {});         /* (before the store: a fault there has the guest's) */
         push_r(ZYDIS_REGISTER_R13D);
-        a.op(ZYDIS_MNEMONIC_POPFQ, {});
         return true;
     }
 
@@ -1291,7 +1320,7 @@ struct Translator {
             }
             if (o0.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                 push_imm(next);
-                a.op(ZYDIS_MNEMONIC_PUSH, {I((int32_t)(0u - next))});
+                push_shadow(next);
                 exits.push_back({a.call(cpu->s_lookup), next + (uint32_t)o0.imm.value.s});
                 exit_to(next);
                 return END;
@@ -1300,7 +1329,7 @@ struct Translator {
                 return FAIL;
             }
             push_imm(next);
-            a.op(ZYDIS_MNEMONIC_PUSH, {I((int32_t)(0u - next))});
+            push_shadow(next);
             a.call(cpu->s_dispatch);
             exit_to(next);
             return END;
@@ -1467,7 +1496,7 @@ struct Translator {
             }
             if (o0.type == ZYDIS_OPERAND_TYPE_REGISTER) {
                 const ZydisRegister r = remap(o0.reg.value);
-                a.op(ZYDIS_MNEMONIC_MOV, {R(r), M(ZYDIS_REGISTER_R12D, 0, 4)}, true);
+                load_top(r);
                 if (r != ZYDIS_REGISTER_R12D) {
                     esp_add(4);
                 }
@@ -1878,6 +1907,8 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass)
     Block *b = new Block();
     b->eip = eip;
     b->bypass = bypass;
+    b->map.reserve(8);      /* (six instructions, two ways out: the usual block's) */
+    b->exits.reserve(2);
     b->code = cpu->code_p;
 #ifdef XBASED_UWP
     /* (a block of 256 instructions and its exits' stubs: well under it) */
@@ -1888,8 +1919,9 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass)
 
     /* the interrupt poll: a load through the poll pointer, flags untouched */
     if (!bypass) {
-        a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_R11), A((const void *)cpu->poll_ptr, 8)});
-        a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_R11B), M(ZYDIS_REGISTER_R11, 0, 1)});
+        a.bytes({0x4C, 0x8B, 0x1D});                /* mov r11, [rip + the poll pointer's place] */
+        a.u32((uint32_t)((uintptr_t)cpu->poll_ptr - (uintptr_t)(a.p + 4)));
+        a.bytes({0x45, 0x8A, 0x1B});                /* mov r11b, [r11] */
     }
 
     const unsigned max_insns = 256;
@@ -1991,7 +2023,8 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass)
     /* the exits' stubs, after the code: mov r13d, target; jmp dispatch */
     for (auto &pe : t.exits) {
         uint8_t *stub = a.p;
-        a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_R13D), I((int32_t)pe.target)});
+        a.bytes({0x41, 0xBD});                      /* mov r13d, target */
+        a.u32(pe.target);
         a.jmp(cpu->s_dispatch);
         patch_rel32(pe.rel32, stub);
         b->exits.push_back({pe.rel32, stub, pe.target});
@@ -2618,6 +2651,7 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
     auto *cpu = new NcCpu();
     cpu->cfg = *cfg;
     cpu->fs_base = fs_base;
+    g_mapped = cfg->mapped;
     ZydisDecoderInit(&cpu->dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
     static bool rcp_probed;
     if (!rcp_probed) {
@@ -2716,6 +2750,7 @@ extern "C" void nc_cpu_destroy(NcCpu *cpu)
     cpu->frame = nullptr;
     release_region(cpu);
     delete cpu;
+    g_mapped = nullptr;
     nc_spin_reset();
     g_untranslated_logged = 0;
     g_poll_faults = 0;
@@ -3076,10 +3111,10 @@ extern "C" void nc_cpu_guest_tsc_set(NcCpu *cpu, uint64_t count)
     f->cycle_offset = rdtsc_now() - (uint64_t)((((unsigned __int128)count << 32) + f->tsc_ratio - 1) / f->tsc_ratio);
 }
 
-extern "C" void nc_cpu_tsc_rate(NcCpu *cpu, unsigned n)
+extern "C" void nc_cpu_tsc_rate(NcCpu *cpu, uint64_t rate)
 {
     const uint64_t c = nc_cpu_guest_tsc(cpu, rdtsc_now());
-    cpu->frame->tsc_ratio = tsc_ratio_q32() * n;
+    cpu->frame->tsc_ratio = (uint64_t)(((unsigned __int128)tsc_ratio_q32() * rate) >> 32);
     nc_cpu_guest_tsc_set(cpu, c);
 }
 
@@ -3161,14 +3196,35 @@ extern "C" bool nc_cpu_on_own_thread(NcCpu *cpu)
     return cpu && GetCurrentThreadId() == cpu->thread_id;
 }
 
-extern "C" NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext)
+/* The translated instruction that faulted at ctx (NULL: no translated code's,
+ * or another thread's fault) */
+static const InsnMap *fault_insn(NcCpu *cpu, const CONTEXT *ctx)
 {
-    CONTEXT *ctx = static_cast<CONTEXT *>(ucontext);
-    if (!cpu || GetCurrentThreadId() != cpu->thread_id) {
+    if (!nc_cpu_on_own_thread(cpu)) {
         return nullptr;
     }
     Block *b = block_at_host(cpu, ctx->Rip);
-    const InsnMap *m = b ? insn_at(b, ctx->Rip) : nullptr;
+    return b ? insn_at(b, ctx->Rip) : nullptr;
+}
+
+extern "C" bool nc_cpu_fault_restarts(NcCpu *cpu, const void *ucontext, uint32_t *eip)
+{
+    const InsnMap *m = fault_insn(cpu, static_cast<const CONTEXT *>(ucontext));
+    if (m) {
+        *eip = m->eip;
+    }
+    return m != nullptr;
+}
+
+extern "C" bool nc_cpu_if(NcCpu *cpu)
+{
+    return nc_frame_if(cpu->frame);
+}
+
+extern "C" NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext)
+{
+    CONTEXT *ctx = static_cast<CONTEXT *>(ucontext);
+    const InsnMap *m = fault_insn(cpu, ctx);
     if (!m) {
         return nullptr;
     }

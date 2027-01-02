@@ -2276,15 +2276,15 @@ static void voice_process(MCPXAPUState *d, uint8_t *c,
     float ears[NUM_SAMPLES_PER_FRAME][2];
     if (spatial) {
         const bool entry = APU_CHECK(hrtf_handle < HRTF_ENTRY_COUNT);
-        if (entry && __atomic_load_n(&g_apu_config.hrtf, __ATOMIC_RELAXED)) {
+        if (entry && g_apu_config.hrtf) {
             hrtf_filter_set_target_params(&vf->hrtf,
                                           d->vp.hrtf.entries[hrtf_handle].hrir,
                                           d->vp.hrtf.entries[hrtf_handle].itd);
             hrtf_filter_process(&vf->hrtf, samples, ears);
             vf->ear_level_set = false;
         } else if (entry) {
-            /* HRTF filtering off (#374): the voice unfiltered and undelayed
-             * in each ear, at the level its HRIR gives that ear for this
+            /* HRTF filtering off (debug.hrtf=0): the voice unfiltered and
+             * undelayed in each ear, at the level its HRIR gives it for this
              * sound. Unfiltered at full scale, a 3D voice came out 7 to 8 dB
              * louder than through its HRIR, beside 2D voices as they are:
              * Max Payne's gunshots over its dialogue (#410). The level is
@@ -3082,6 +3082,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
             d->monitor.frame_buf[off + i][0] += isamp[2*i];
             d->monitor.frame_buf[off + i][1] += isamp[2*i+1];
         }
+        apu_fold_voices(&d->monitor.frame_buf[off]);
 
         memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
         memset(mixbins, 0, sizeof(float[32][32]));

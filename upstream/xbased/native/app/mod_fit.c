@@ -493,22 +493,22 @@ bool fit_file_hash(const char *path, uint64_t *hash, uint64_t *size)
     return true;
 }
 
-bool fit_db_patch(const char *exe_dir, const char *rel)
+/* rel's line in mods/patches.txt, whatever its case: what follows it there
+ * (after a space) into rest; false, none */
+static bool db_line(const char *exe_dir, const char *rel, char *rest, size_t n)
 {
-    char list[1200], path[1200];
+    char list[1200];
     snprintf(list, sizeof(list), "%smods/patches.txt", exe_dir);
-    snprintf(path, sizeof(path), "%smods/%s", exe_dir, rel);
     FILE *f = fopen(list, "r");
     if (!f) {
         return false;
     }
     bool found = false;
-    uint64_t want_h = 0, want_n = 0;
     char line[512];
     const size_t rl = strlen(rel);
     while (!found && fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = 0;
-        if (line[0] == '#' || strlen(line) <= rl + 1 || line[rl] != ' ') {
+        if (line[0] == '#' || strlen(line) < rl || (line[rl] && line[rl] != ' ')) {
             continue;
         }
         bool same = true;
@@ -519,13 +519,28 @@ bool fit_db_patch(const char *exe_dir, const char *rel)
             same = a == b;
         }
         if (same) {
-            char *sp = NULL;
-            want_n = strtoull(line + rl + 1, &sp, 10);
-            want_h = sp ? strtoull(sp, NULL, 16) : 0;
+            snprintf(rest, n, "%s", line[rl] ? line + rl + 1 : "");
             found = true;
         }
     }
     fclose(f);
+    return found;
+}
+
+bool fit_db_patch(const char *exe_dir, const char *rel)
+{
+    char path[1200], rest[64], *sp = NULL;
+    if (!db_line(exe_dir, rel, rest, sizeof(rest))) {
+        return false;
+    }
+    const uint64_t want_n = strtoull(rest, &sp, 10), want_h = strtoull(sp, NULL, 16);
+    snprintf(path, sizeof(path), "%smods/%s", exe_dir, rel);
     uint64_t h, n;
-    return found && fit_file_hash(path, &h, &n) && h == want_h && n == want_n;
+    return fit_file_hash(path, &h, &n) && h == want_h && n == want_n;
+}
+
+bool fit_db_named(const char *exe_dir, const char *rel)
+{
+    char rest[64];
+    return db_line(exe_dir, rel, rest, sizeof(rest));
 }

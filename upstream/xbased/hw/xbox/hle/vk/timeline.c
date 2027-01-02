@@ -12,6 +12,7 @@
 #include "hw/xbox/hle/vk/back_int.h"
 #include "hw/xbox/hle/mem/pageuse.h"
 #include "hw/xbox/hle/vk/guest_ram.h"
+#include "hw/xbox/hle/vk/landkeep.h"
 #include "hw/xbox/hle/vk/quirks.h"
 
 #include "hw/xbox/hle/prop.h"
@@ -25,6 +26,7 @@ static struct {
     HleThread thread;
     HleEvent ev;
     void (*on_complete)(uint64_t);
+    int64_t idle_from, idle_ns;         /* everything submitted done since then (0: not), and before */
 } g_tl;
 
 /* Landings in guest memory, each made once the GPU reaches its value and
@@ -78,35 +80,15 @@ static void land_one(const LandEnt *e);
  * own pages: the face's landing put the cube's texels over them, the
  * texture's checksum failed, and the game stopped on its dirty disc screen
  * after a few races (#595). */
-static void land_edges(const LandEnt *e, uint32_t epa[2], uint32_t elen[2])
+static void land_edges(const LandEnt *e, uint32_t *head, uint32_t *tail)
 {
     const uint32_t end = e->pa + e->len, p0 = e->pa & ~4095u, pl = (end - 1) & ~4095u;
-    elen[0] = elen[1] = 0;
+    *head = *tail = 0;
     if ((e->pa & 4095 || (p0 == pl && (end & 4095))) && hle_barrier_page_hot(p0)) {
-        epa[0] = e->pa;
-        elen[0] = MIN(end, p0 + 4096) - e->pa;
+        *head = MIN(end, p0 + 4096) - e->pa;
     }
     if (pl != p0 && (end & 4095) && hle_barrier_page_hot(pl)) {
-        epa[1] = pl;
-        elen[1] = end - pl;
-    }
-}
-
-/* The guest's bytes [pa, pa + len) on a hot edge page back where a landing
- * wrote, but for those of the new target it landed for (need): that one's
- * first upload takes them (pb/pbdraw.c coh_land_over) */
-static void land_keep(const LandEnt *e, uint8_t *dst, uint32_t pa, uint32_t len, const uint8_t *keep)
-{
-    const uint32_t end = pa + len, nlo = e->need_pa, nhi = e->need_pa + e->need_len;
-    if (!e->need_len || nhi <= pa || nlo >= end) {
-        memcpy(dst + (pa - e->pa), keep, len);
-        return;
-    }
-    if (nlo > pa) {
-        memcpy(dst + (pa - e->pa), keep, nlo - pa);
-    }
-    if (nhi < end) {
-        memcpy(dst + (nhi - e->pa), keep + (nhi - pa), end - nhi);
+        *tail = end - pl;
     }
 }
 
@@ -249,36 +231,36 @@ static void land_one(const LandEnt *e)
     } else if (e->kind == LAND_ROWS || e->kind == LAND_SWZ) {
         uint8_t *dst = e->copied ? hle_pa_ptr(e->pa, e->len) : NULL;
         const uint8_t *src = dst ? land_src(e->off, e->len) : NULL;
-        /* its bytes on hot edge pages stay the guest's (land_edges) */
-        uint8_t keep[2][4096];
-        uint32_t epa[2] = { 0, 0 }, elen[2] = { 0, 0 };
+        /* Its bytes on hot edge pages stay the guest's (land_edges), but for
+         * those of the new target it landed for (need): that one's first
+         * upload takes them (pb/pbdraw.c coh_land_over). They aren't written
+         * at all: the guest stores beside the target meanwhile, and written
+         * over and put back a store of its in between was lost. */
+        uint32_t head = 0, tail = 0;
+        HleLandPiece p[HLE_LAND_PIECES];
         if (dst && e->keep_hot) {
-            land_edges(e, epa, elen);
+            land_edges(e, &head, &tail);
         }
-        for (unsigned k = 0; k < 2; k++) {
-            if (elen[k]) {
-                memcpy(keep[k], dst + (epa[k] - e->pa), elen[k]);
-                HLE_RUN_STATIC(unsigned, s_logged, 0);
-                if (s_logged < 8) {
-                    s_logged++;
-                    hle_log("xbased-hle-back", "landing %08x+%x: its %u bytes at %08x on a hot page stay "
-                            "the guest's (first 8 logged)", e->pa, e->len, elen[k], epa[k]);
-                }
-            }
+        const unsigned n = hle_land_pieces(e->pa, e->len, head, tail, e->need_pa, e->need_len, p);
+        HLE_RUN_STATIC(unsigned, s_logged, 0);
+        if ((head || tail) && s_logged < 8) {
+            s_logged++;
+            hle_log("xbased-hle-back", "landing %08x+%x: its first %u and last %u bytes, on hot pages, stay "
+                    "the guest's (first 8 logged)", e->pa, e->len, head, tail);
         }
         if (dst && e->kind == LAND_ROWS) {
             for (uint32_t y = 0; y < e->rows; y++) {
-                memcpy(dst + (size_t)y * e->pitch, src + (size_t)y * e->pitch, e->row);
+                hle_land_copy(dst, src, (size_t)y * e->pitch, e->row, p, n);
             }
         } else if (dst) {
             const HleXgRect r = { 0, 0, e->w, e->h };
-            hle_xg_swizzle_rect(src, e->w * e->bpp, &r, dst, e->w, e->h, 0, 0, e->bpp);
-            hle_mem_mark_landed(e->pa, e->len);
-        }
-        for (unsigned k = 0; k < 2; k++) {
-            if (elen[k]) {
-                land_keep(e, dst, epa[k], elen[k], keep[k]);
+            uint8_t *to = head || tail ? g_malloc(e->len) : dst;
+            hle_xg_swizzle_rect(src, e->w * e->bpp, &r, to, e->w, e->h, 0, 0, e->bpp);
+            if (to != dst) {
+                hle_land_copy(dst, to, 0, e->len, p, n);
+                g_free(to);
             }
+            hle_mem_mark_landed(e->pa, e->len);
         }
         landed = dst != NULL;
     } else if (e->kind == LAND_COPY) {
@@ -376,6 +358,14 @@ static void *watch_thread(void *opaque)
         T.vkGetSemaphoreCounterValue(g_hvk.dev, g_tl.sem, &v);
         done = v;
         publish(v);
+        /* (looked at again: a submit in between found no mark to end) */
+        if (v >= hle_atomic_read(&g_tl.submitted)) {
+            const int64_t now = hle_now_ns();
+            __atomic_store_n(&g_tl.idle_from, now, __ATOMIC_SEQ_CST);
+            if (v < __atomic_load_n(&g_tl.submitted, __ATOMIC_SEQ_CST)) {
+                __atomic_store_n(&g_tl.idle_from, 0, __ATOMIC_SEQ_CST);
+            }
+        }
         if (g_tl.on_complete) {
             g_tl.on_complete(v);
         }
@@ -438,8 +428,18 @@ VkSemaphore hle_tl_sem(void)
 
 void hle_tl_signaled(uint64_t value)
 {
-    hle_atomic_set(&g_tl.submitted, value);
+    __atomic_store_n(&g_tl.submitted, value, __ATOMIC_SEQ_CST);
+    const int64_t from = __atomic_exchange_n(&g_tl.idle_from, 0, __ATOMIC_SEQ_CST);
+    if (from) {
+        __atomic_fetch_add(&g_tl.idle_ns, hle_now_ns() - from, __ATOMIC_RELAXED);
+    }
     hle_event_set(&g_tl.ev);
+}
+
+int64_t hle_tl_idle_ns(void)
+{
+    const int64_t from = hle_atomic_read(&g_tl.idle_from), ns = hle_atomic_read(&g_tl.idle_ns);
+    return from ? ns + (hle_now_ns() - from) : ns;
 }
 
 uint64_t hle_tl_completed(void)
@@ -461,21 +461,26 @@ void hle_tl_lose(void)
     hle_event_set(&g_tl.ev);
 }
 
-void hle_tl_wait(uint64_t value)
+bool hle_tl_wait_for(uint64_t value, uint64_t ns)
 {
     if (hle_tl_completed() >= value) {
-        return;
+        return true;
     }
     uint32_t pa = hle_hitch_enter(HLE_ACT_GPU);
-    while (hle_tl_completed() < value) {
-        const VkResult r = hle_tl_sem_wait(g_tl.sem, value, 100 * 1000 * 1000ull);
-        if (r != VK_SUCCESS && r != VK_TIMEOUT) {
-            wait_failed(r, "vkWaitSemaphores", value);  /* completed: all (hle_tl_lose) */
-        }
-        uint64_t v = 0;
-        T.vkGetSemaphoreCounterValue(g_hvk.dev, g_tl.sem, &v);
-        publish(v);
+    const VkResult r = hle_tl_sem_wait(g_tl.sem, value, ns);
+    if (r != VK_SUCCESS && r != VK_TIMEOUT) {
+        wait_failed(r, "vkWaitSemaphores", value);  /* completed: all (hle_tl_lose) */
     }
+    uint64_t v = 0;
+    T.vkGetSemaphoreCounterValue(g_hvk.dev, g_tl.sem, &v);
+    publish(v);
     hle_hitch_leave(pa);
+    return hle_tl_completed() >= value;
+}
+
+void hle_tl_wait(uint64_t value)
+{
+    while (!hle_tl_wait_for(value, 100 * 1000 * 1000ull)) {
+    }
 }
 

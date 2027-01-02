@@ -49,6 +49,7 @@ typedef struct Job {
     VkPipeline pipe;
     HlePbResult r;
     uint32_t run;                   /* g_pa.run as it was queued: another's now, an orphan's */
+    uint32_t rank;                  /* the lowest is built first */
 } Job;
 
 typedef struct Buf {
@@ -86,7 +87,7 @@ static struct {
     HlePipeBuildFn build;
 
     HleMutex mu;
-    HleCond cv;
+    HleCond cv, done_cv;            /* a job queued; one built (hle_pipe_wait) */
     HleThread th[HLE_BUILD_THREADS_MAX];
     bool started;
     Job *queue[QUEUE_MAX];
@@ -108,6 +109,8 @@ static struct {
     unsigned nlist;
 
     uint32_t pb_done, pb_total, pb_next;    /* atomics */
+    unsigned (*pb_beside)(void);    /* how many others compile beside the prebuild: as many of its */
+    unsigned pb_nth;                /* threads (pb_nth) wait */
 } g_pa;
 
 /* -1 unset, else the value of XBASED_HLE_<env> or debug.xbased.<prop> (0 / 1) */
@@ -148,9 +151,8 @@ void hle_pipe_no_interpreters(void)
     g_no_interp = true;
 }
 
-/* A device whose builds are slow, one after another (HLE_QUIRK_NO_INTERP, a
- * phone that would build the interpreters whole): the draws of a new shader
- * don't wait either */
+/* A device whose builds are slow, one after another (HLE_QUIRK_NO_INTERP):
+ * the draws of a new shader don't wait either */
 static bool g_no_wait;
 
 void hle_pipe_no_waits(void)
@@ -181,6 +183,7 @@ void hle_pipe_init(size_t key_size, HlePipeBuildFn build, const char *variant)
     hle_mutex_init(&g_pa.mu);
     hle_mutex_init(&g_pa.rec_mu);
     hle_cond_init(&g_pa.cv);
+    hle_cond_init(&g_pa.done_cv);
     hle_pipe_options();
 }
 
@@ -258,7 +261,15 @@ void hle_pipe_lower_priority(void)
  * they take only what the emulation leaves (#309: a 2-thread Celeron's game
  * kept its CPU so). On the Series X six workers instead of two hid a new
  * shader's draws for 77 ms on average instead of 353, at the same frame
- * rate. XBASED_HLE_BUILD_THREADS=N: N for both (tests). */
+ * rate. XBASED_HLE_BUILD_THREADS=N: N for both (tests).
+ *
+ * The Series X (Dozen): six of its eight processors are wholly ours, and the
+ * memory holds its driver's compiler up. Six builders at once get the most
+ * done, whatever they build: Ninja Gaiden's 4047 pipelines and the
+ * interpreters were there in 16.1 s with six, 17.6 with eight, 18.4 with ten
+ * and 21.6 with fourteen, each build three times as long as on its own then.
+ * Beside a game three: with six a scene never seen had 15 pictures over two
+ * refreshes in its first second, with three or four 7 to 9. */
 unsigned hle_pipe_build_threads(bool in_game, unsigned least)
 {
     /* (the host's, and the environment's: kept for the process on purpose) */
@@ -273,6 +284,8 @@ unsigned hle_pipe_build_threads(bool in_game, unsigned least)
     /* (a phone's 8 cores are 2 to 4 fast ones, which the emulation has, and its
      * heat takes the clocks down) */
     n = forced > 0 ? n : in_game ? MIN(n, g_no_wait ? 2 : 4) : MIN(n, 6);
+#elif defined(XBASED_DOZEN)
+    n = forced > 0 ? n : MIN(n, in_game ? 3 : 6);
 #endif
     return (unsigned)MIN(MAX(n, (long)least), (long)HLE_BUILD_THREADS_MAX);
 }
@@ -314,12 +327,40 @@ static void *worker(void *opaque)
         }
         g_pa.done[g_pa.ndone++] = j;
         hle_atomic_inc(&g_pa.ready);
+        hle_cond_broadcast(&g_pa.done_cv);
     }
     return NULL;
 }
 
+/* (mu held, room in the queue) j behind those of its rank */
+static void queue_in(Job *j)
+{
+    unsigned at = g_pa.qn++;
+    for (; at && g_pa.queue[(g_pa.qhead + at - 1) % QUEUE_MAX]->rank > j->rank; at--) {
+        g_pa.queue[(g_pa.qhead + at) % QUEUE_MAX] = g_pa.queue[(g_pa.qhead + at - 1) % QUEUE_MAX];
+    }
+    g_pa.queue[(g_pa.qhead + at) % QUEUE_MAX] = j;
+}
+
+void hle_pipe_hurry(uint64_t hash)
+{
+    hle_mutex_lock(&g_pa.mu);
+    for (unsigned i = 0; i < g_pa.qn; i++) {
+        Job *j = g_pa.queue[(g_pa.qhead + i) % QUEUE_MAX];
+        if (j->hash == hash) {
+            for (; i; i--) {
+                g_pa.queue[(g_pa.qhead + i) % QUEUE_MAX] = g_pa.queue[(g_pa.qhead + i - 1) % QUEUE_MAX];
+            }
+            j->rank = 0;
+            g_pa.queue[g_pa.qhead] = j;
+            break;
+        }
+    }
+    hle_mutex_unlock(&g_pa.mu);
+}
+
 bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t *tok,
-                    uint32_t nslots)
+                    uint32_t nslots, uint32_t rank)
 {
     if (!g_pa.started) {
         const unsigned nw = hle_pipe_build_threads(true, 2);
@@ -335,11 +376,12 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
     j->key = g_memdup2(key, g_pa.key_size);
     j->tok = tok ? g_memdup2(tok, 16 * nslots) : NULL;
     j->nslots = nslots;
+    j->rank = rank;
     hle_mutex_lock(&g_pa.mu);
     bool ok = g_pa.qn < QUEUE_MAX;
     j->run = g_pa.run;
     if (ok) {
-        g_pa.queue[(g_pa.qhead + g_pa.qn++) % QUEUE_MAX] = j;
+        queue_in(j);
         hle_atomic_inc(&g_pa.inflight);
         hle_cond_signal(&g_pa.cv);
     }
@@ -352,7 +394,7 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
     return ok;
 }
 
-bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r, uint64_t *vsh)
+bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r)
 {
     if (!hle_atomic_read(&g_pa.ready)) {
         return false;
@@ -370,7 +412,6 @@ bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r, uint64_t *vsh)
     *hash = j->hash;
     *p = j->pipe;
     *r = j->r;
-    *vsh = j->vsh;
     if (j->r == HLE_PB_OK) {
         hle_pipe_record(j->hash, j->key, j->vsh, j->tok, j->nslots);
     }
@@ -393,9 +434,26 @@ bool hle_pipe_wait_on(void)
 /* Spun, not slept: a wait's timeout ends on the scheduler's tick, 15.6 ms on
  * the Xbox (no timeBeginPeriod there), longer than the whole wait. The done
  * list looked at only when the count of builds done moves (the render thread
- * alone takes them, so it only grows meanwhile). */
+ * alone takes them, so it only grows meanwhile). A phone's wait sleeps: its
+ * timeouts are exact, and the builders are on the same few fast cores. */
 bool hle_pipe_wait(uint64_t hash, int64_t until)
 {
+#ifdef __ANDROID__
+    bool there = false;
+    hle_mutex_lock(&g_pa.mu);
+    for (;;) {
+        for (unsigned i = 0; i < g_pa.ndone && !there; i++) {
+            there = g_pa.done[i]->hash == hash;
+        }
+        const int64_t left = until - g_get_monotonic_time();
+        if (there || left <= 0) {
+            break;
+        }
+        hle_cond_timedwait(&g_pa.done_cv, &g_pa.mu, (int)MIN((left + 999) / 1000, 1000));
+    }
+    hle_mutex_unlock(&g_pa.mu);
+    return there;
+#else
     uint32_t seen = UINT32_MAX;
     for (;;) {
         const uint32_t n = hle_atomic_read(&g_pa.ready);
@@ -420,6 +478,7 @@ bool hle_pipe_wait(uint64_t hash, int64_t until)
         __asm__ volatile("yield");
 #endif
     }
+#endif
 }
 
 /* ---- the record ------------------------------------------------------------------- */
@@ -777,9 +836,13 @@ void hle_pipe_title_end(void)
 
 static void *prebuild_worker(void *opaque)
 {
+    const unsigned me = (unsigned)(uintptr_t)opaque;
     t_worker = true;
     uint32_t n = hle_atomic_read(&g_pa.pb_total);
     for (;;) {
+        while (me && g_pa.pb_beside && me + g_pa.pb_beside() >= g_pa.pb_nth && hle_atomic_read(&g_pa.pb_next) < n) {
+            g_usleep(2000);             /* (the processors are the others' meanwhile) */
+        }
         uint32_t i = __atomic_fetch_add(&g_pa.pb_next, 1, __ATOMIC_SEQ_CST);
         if (i >= n) {
             break;
@@ -797,7 +860,7 @@ static void *prebuild_worker(void *opaque)
     return NULL;
 }
 
-void hle_pipe_prebuild(uint32_t max, void (*add)(uint64_t hash, VkPipeline p))
+void hle_pipe_prebuild(uint32_t max, void (*add)(uint64_t hash, VkPipeline p), unsigned (*beside)(void))
 {
     if (!g_pa.prebuild || !g_pa.path || !g_pa.nlist) {
         return;
@@ -809,8 +872,10 @@ void hle_pipe_prebuild(uint32_t max, void (*add)(uint64_t hash, VkPipeline p))
     hle_atomic_set(&g_pa.pb_total, n);
     HleThread th[HLE_BUILD_THREADS_MAX];
     unsigned nth = MIN(hle_pipe_build_threads(false, 2), n);
+    g_pa.pb_beside = beside;
+    g_pa.pb_nth = nth;
     for (unsigned i = 0; i < nth; i++) {
-        hle_thread_create(&th[i], "hle.prebuild", prebuild_worker, NULL, HLE_THREAD_JOINABLE);
+        hle_thread_create(&th[i], "hle.prebuild", prebuild_worker, (void *)(uintptr_t)i, HLE_THREAD_JOINABLE);
     }
     for (unsigned i = 0; i < nth; i++) {
         hle_thread_join(&th[i]);

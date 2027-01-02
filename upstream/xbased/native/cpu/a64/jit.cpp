@@ -50,6 +50,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <string>
 #include <type_traits>
@@ -104,11 +105,14 @@ struct NcCpu {
     std::vector<uint64_t> check_bits = std::vector<uint64_t>(1u << 14); /* ... whose blocks look at their code (code_page) */
     std::unordered_map<uint32_t, std::vector<std::pair<Block *, unsigned>>> incoming;
     std::vector<Block *> by_host;                      /* in code order */
-    std::unordered_set<uint32_t> checked;              /* eips made with the window table (grp_checked) */
+    std::unordered_set<uint32_t> checked;              /* eips made with their accesses through grp_own (grp_checked) */
     pthread_t thread {};
     bool has_thread = false;
     bool afp = false, flagm = false, flagm2 = false, frint = false;
     unsigned diag = 0, max_insns = 256;
+    unsigned slow_n = 0;            /* nc_cpu_grp_slow: the accesses since slow_t0, and whether they come fast */
+    uint32_t slow_t0 = 0;
+    bool slow_all = false;
     uint64_t translated = 0, flushes = 0;
     uint64_t killed = 0, refcw = 0, probes = 0;  /* statistics */
     uint64_t interps = 0, interps_here = 0, sysops = 0, lookups = 0;
@@ -140,6 +144,11 @@ void runtime_commit(NcCpu *cpu, uint32_t *code_p)
 static thread_local uint64_t g_ok_page = UINT64_MAX;
 /* Host address of guest address 0 (NcCpuConfig.membase; one guest a process). */
 static uint8_t *g_membase;
+/* NcCpuConfig.mapped, with host pages of the guest's 4 KiB */
+static const uint32_t *g_mapped;
+/* NcCpuConfig.grp_readable and its opaque */
+static bool (*g_grp_readable)(void *opaque, uint32_t va);
+static void *g_grp_opaque;
 
 /* Whether the host may read p. mincore() answers for PROT_NONE pages too
  * (the guest's unmapped ones are those), and wants the host's page size:
@@ -180,10 +189,13 @@ static bool host_readable(const void *p)
 bool guest_readable(uint32_t va, uint32_t n)
 {
     for (uint64_t p = va & ~0xFFFu; p < (uint64_t)va + n; p += 0x1000) {
-        if (p == g_ok_page) {
+        if (p == g_ok_page || (g_mapped && p <= 0xFFFFFFFFull && g_mapped[p >> 12])) {
             continue;
         }
-        if (p > 0xFFFFFFFFull || !host_readable(g_membase + p)) {
+        /* (a page in a host page that isn't one block of RAM never opens: a
+         * block that waited for it was made again without end) */
+        if (p > 0xFFFFFFFFull ||
+            (!(g_grp_readable && g_grp_readable(g_grp_opaque, (uint32_t)p)) && !host_readable(g_membase + p))) {
             return false;
         }
         g_ok_page = p;
@@ -1194,6 +1206,9 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
     auto *cpu = new NcCpu();
     cpu->cfg = *cfg;
     g_membase = cfg->membase;
+    g_mapped = cfg->grp_own ? nullptr : cfg->mapped;
+    g_grp_readable = cfg->grp_readable;
+    g_grp_opaque = cfg->opaque;
     cpu->fs_base = fs_base;
     /* what beyond ARMv8.0 the translator may use (each has another way without) */
 #if defined(__APPLE__)
@@ -1299,7 +1314,7 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
     auto *js = new (jsm) JitState();
     memset(js, 0, sizeof(*js));
     cpu->js = js;
-    js->grp_win = (uint64_t)(uintptr_t)cfg->grp_win;
+    js->grp_own = (uint64_t)(uintptr_t)cfg->grp_own;
     NcFrame *f = &js->f;
     f->cpu = cpu;
     f->vif = 1;
@@ -1367,6 +1382,9 @@ extern "C" void nc_cpu_destroy(NcCpu *cpu)
     nc_spin_reset();
     translate_reset();
     g_membase = nullptr;
+    g_mapped = nullptr;
+    g_grp_readable = nullptr;
+    g_grp_opaque = nullptr;
     g_slow_logged = 0;
     /* the profile's samples and counts, for a profile of the next run */
     delete[] g_prof_pc;
@@ -1485,7 +1503,7 @@ namespace a64jit {
 
 bool grp_checked(NcCpu *cpu, uint32_t eip)
 {
-    return cpu->js->grp_win && (cpu->cfg.grp_check_all || cpu->checked.count(eip));
+    return cpu->js->grp_own && (cpu->cfg.grp_check_all || cpu->checked.count(eip));
 }
 
 bool page_checked(NcCpu *cpu, uint32_t p)
@@ -1502,25 +1520,67 @@ bool page_checked(NcCpu *cpu, uint32_t p)
 
 } // namespace a64jit
 
-/* A block whose accesses the host makes often (a state saved with 4 KiB
- * host pages left the guest pages it uses in host pages that aren't one
- * block of RAM: their pages the title or a device holds by address can't
- * move) is made again with them through the window table: a few
- * instructions each instead of a fault. Its kill from the fault in it (it
- * isn't freed: it runs on to its end). */
+/* A block whose accesses the host makes often (to the title's data beside a
+ * tracked texture or a target, to a host page a state saved on a 4 KiB host
+ * left in pieces: core/vm.c) is made again with them through their pages' own
+ * views (Translator::chk): a few instructions each instead of a fault.
+ * SLOW_MANY within SLOW_MS: a hot block that takes one now and then loses less
+ * by those. While the title takes SLOW_ALL of them within SLOW_ALL_MS, over all
+ * its blocks, SLOW_FEW within SLOW_FEW_MS do: Midnight Club 3 took 168,000 a
+ * second at four thousand places, about a hundred each (its threads' stacks
+ * in pieces), and ran at 10 fps instead of 30. Its kill from the fault in it
+ * (it isn't freed: it runs on to its end). */
+#define SLOW_MANY   64
+#define SLOW_MS     500
+#define SLOW_ALL    256
+#define SLOW_ALL_MS 128
+#define SLOW_FEW    8
+#define SLOW_FEW_MS 4000
+
+static uint32_t ms_now()
+{
+    return (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 extern "C" void nc_cpu_grp_slow(NcCpu *cpu, uintptr_t host_pc)
 {
-    if (!cpu || !cpu->js->grp_win || !nc_cpu_on_own_thread(cpu)) {
+    if (!cpu || !cpu->js->grp_own || !nc_cpu_on_own_thread(cpu)) {
         return;
     }
     Block *b = block_at_host(cpu, host_pc);
-    if (!b || b->dead || b->checked || ++b->slow < 64) {
+    if (!b || b->dead || b->checked) {
+        return;
+    }
+    if (++cpu->slow_n == SLOW_ALL) {
+        const uint32_t t = ms_now();
+        cpu->slow_all = t - cpu->slow_t0 < SLOW_ALL_MS;
+        cpu->slow_t0 = t;
+        cpu->slow_n = 0;
+    }
+    const unsigned many = cpu->slow_all ? SLOW_FEW : SLOW_MANY;
+    if (b->slow && b->slow < many - 1) {
+        b->slow++;
+        return;
+    }
+    const uint32_t now = ms_now();
+    if (!b->slow || now - b->slow_ms > (cpu->slow_all ? SLOW_FEW_MS : SLOW_MS)) {
+        b->slow = 1;
+        b->slow_ms = now;
         return;
     }
     cpu->checked.insert(b->eip);
     if (g_slow_logged++ < 8) {
-        nc_log("xbased-native", "cpu: the block at %08x made again with its accesses through the window "
-               "(the host made 64; first 8 logged)", b->eip);
+        nc_log("xbased-native", "cpu: the block at %08x made again with its accesses through their pages' own views "
+               "(the host made %u of them in %u ms; first 8 logged)", b->eip, b->slow + 1u, now - b->slow_ms);
+    }
+    if (b->variant) {
+        /* made for another x87 precision or rounding: the eip's block jumps
+         * to it, dead or not, so all of its chain goes */
+        auto it = cpu->blocks.find(b->eip);
+        for (Block *v = it != cpu->blocks.end() ? it->second : nullptr; v; v = v->next_variant) {
+            kill_block(cpu, v);
+        }
     }
     kill_block(cpu, b);
 }
@@ -1552,6 +1612,38 @@ extern "C" bool nc_cpu_sample_pc(NcCpu *cpu, uintptr_t host_pc, uint32_t *eip)
     return m != nullptr;
 }
 
+/* The translated guest access at host pc, and its block (NULL: none there) */
+static const FaultPoint *fault_point(NcCpu *cpu, uintptr_t pc, Block **block)
+{
+    Block *b = block_at_host(cpu, pc);
+    if (!b) {
+        return nullptr;
+    }
+    const uint32_t off = (uint32_t)(pc - (uintptr_t)b->code);
+    auto fp = std::lower_bound(b->faults.begin(), b->faults.end(), off,
+                               [](const FaultPoint &p, uint32_t v) { return p.host_off < v; });
+    *block = b;
+    return fp == b->faults.end() || fp->host_off != off ? nullptr : &*fp;
+}
+
+/* (not the interpreter's accesses: few, and an instruction of its own may be
+ * half done) */
+extern "C" bool nc_cpu_fault_restarts(NcCpu *cpu, const void *ucontext, uint32_t *eip)
+{
+    Block *b;
+    const uintptr_t pc = nc_a64_mc(ucontext)->pc;
+    const FaultPoint *fp = nc_cpu_on_own_thread(cpu) && !nc_imem_owns(pc) ? fault_point(cpu, pc, &b) : nullptr;
+    if (fp) {
+        *eip = fp->eip;
+    }
+    return fp != nullptr;
+}
+
+extern "C" bool nc_cpu_if(NcCpu *cpu)
+{
+    return nc_frame_if(&cpu->js->f);
+}
+
 extern "C" NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext)
 {
     if (!nc_cpu_on_own_thread(cpu)) {
@@ -1565,14 +1657,9 @@ extern "C" NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext)
     if (nc_imem_owns(pc)) {
         return f; /* the interpreter's access: the frame is at the instruction */
     }
-    Block *b = block_at_host(cpu, pc);
-    if (!b) {
-        return nullptr;
-    }
-    const uint32_t off = (uint32_t)(pc - (uintptr_t)b->code);
-    auto fp = std::lower_bound(b->faults.begin(), b->faults.end(), off,
-                               [](const FaultPoint &p, uint32_t v) { return p.host_off < v; });
-    if (fp == b->faults.end() || fp->host_off != off) {
+    Block *b;
+    const FaultPoint *fp = fault_point(cpu, pc, &b);
+    if (!fp) {
         return nullptr;
     }
     const __uint128_t *fpc = nc_a64_vregs(uc);
@@ -1592,6 +1679,9 @@ extern "C" NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext)
     for (unsigned i = 0; i < 8; i++) {
         memcpy(f->xmm[i], &fpc[VX + i], 16);
     }
+    const uint32_t raised = fpsr_x86(nc_a64_fpsr(uc));  /* (as save_guest) */
+    f->mxcsr |= raised;
+    f->fsw |= (uint16_t)raised;
     const X87State &x = b->x87[fp->x87];
     if (x.mmx) {
         for (unsigned i = 0; i < 8; i++) {

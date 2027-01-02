@@ -108,14 +108,23 @@ void hle_host_frame_wait(void);
 void hle_host_frame_flipped(void);
 /* the holds so far that ended at their longest, no flip come */
 uint32_t hle_host_frame_holds_timed_out(void);
+/* The guest CPU's idle time so far: its threads all waiting, or the one that
+ * runs in a loop that only waits (ns; any thread). */
+int64_t hle_host_cpu_idle_ns(void);
+/* ... it waits so now, or did until the interrupt it is in. */
+bool hle_host_cpu_idling(void);
 /* The least time between two flips a trap's handler does (D3D's IMMEDIATE
  * presents: the guest waits for no vblank), as the options have it: the
  * console's vblank at the original frame rate, the limit when it is lifted,
  * 0 for none. Any thread. */
 int64_t hle_host_flip_min_ns(void);
-/* A flip a trap's handler does, its slot `want` on the display's vsyncs
- * when `every` is whole refreshes of them: the vsync's place nearest it;
- * else `want` (native/dev/nv2a.c). */
+/* The pace the title's frames keep to, as that one, but 0 for none: Unlocked
+ * without a limit, fast forward. */
+int64_t hle_host_frame_pace_ns(void);
+/* A flip a trap's handler does: the slot nearest `want`, on the console's
+ * vblanks at the original frame rate, with the limit lifted on the display's
+ * vsyncs when `every` is whole refreshes of them, else `want`
+ * (native/dev/nv2a.c). */
 int64_t hle_host_flip_slot(int64_t want, int64_t every);
 /* The display's vsyncs as the window's presenter has them from the driver
  * (the last one's instant, CLOCK_MONOTONIC ns, and the refresh period), and
@@ -127,6 +136,11 @@ void hle_host_display_sync(uint64_t vsync_ns, uint64_t period_ns, uint64_t lead_
  * (CLOCK_MONOTONIC ns; Linux: the presents' completions, vk/swapchain.c).
  * The vblank keeps to them as to the compositor's on Windows (app/vsync.c). */
 void hle_host_display_vsync(uint64_t vsync_ns);
+/* Whether the frame rate is lifted (Up to 30, 60, Unlocked): then a movie's
+ * frames are told with hle_host_movie_frame as they are shown, and the
+ * console's own rate is back while they come. */
+bool hle_host_rate_lifted(void);
+void hle_host_movie_frame(void);
 
 /* ---- the GPU's registers (push-buffer mode) ------------------------------- */
 

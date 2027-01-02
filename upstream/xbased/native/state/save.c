@@ -30,6 +30,8 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "native/net/share.h"   /* the disc may be a network folder's */
+
 #ifndef NC_GIT
 #define NC_GIT "unknown"
 #endif

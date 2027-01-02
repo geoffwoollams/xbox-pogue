@@ -25,7 +25,8 @@ void hle_back_run_stop(void);
 /* ... then (nc_hle_end): the run's objects let go of on the render thread,
  * the title's caches written, the front picture kept on screen. */
 void hle_back_run_end(void);
-/* Whether a draw may join strips with primitive restart (HleCmdDraw.restart). */
+/* Whether joined strips are kept apart by primitive restart
+ * (HleCmdDraw.restart), or sewn (pb/strips.h). */
 bool hle_back_restart_ok(void);
 /* A brief low-power wait (~20 us at most) for a store that changes *p from
  * seen: MONITORX/MWAITX, UMONITOR/UMWAIT or PAUSE. */
@@ -40,7 +41,11 @@ void hle_back_urgent(void);
 /* Timeline value = GPU time. Any thread. */
 uint64_t hle_tl_completed(void);
 uint64_t hle_tl_submitted(void);
+/* The time the GPU had nothing of the game's to do, in all (ns) */
+int64_t hle_tl_idle_ns(void);
 void hle_tl_wait(uint64_t value);
+/* ... for ns at most: whether it was reached */
+bool hle_tl_wait_for(uint64_t value, uint64_t ns);
 /* The device lost (hle_vk_lose): every value counts as reached, so no
  * thread waits on the GPU any more. */
 void hle_tl_lose(void);

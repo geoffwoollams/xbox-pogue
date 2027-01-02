@@ -52,6 +52,8 @@ typedef struct {
     int8_t bound_reg;
     uint32_t bound;
     ZydisMnemonic cond;
+    /* a spin-wait's code, which nc_spin_goes_on works a pass out from */
+    uint8_t code[SPIN_BYTES + ZYDIS_MAX_INSTRUCTION_LENGTH];
 } SpinLoop;
 
 /* the loops found, the last one per slot (the guest CPU's thread only) */
@@ -63,9 +65,8 @@ static unsigned slot(uint32_t eip)
     return (eip ^ (eip >> 10)) & (SPIN_SLOTS - 1);
 }
 
-/* the last analysis' decoder and memory, nc_spin_goes_on's */
+/* the last analysis' decoder, nc_spin_goes_on's */
 static const ZydisDecoder *g_dec;
-static const uint8_t *g_base;
 
 /* the loops refused (nc_spin_refuse): open addressing on the eip, 0 empty */
 #define REFUSED 256
@@ -345,6 +346,23 @@ static bool delay_loop(const ZydisDecoder *dec, const uint8_t *base, uint32_t ei
     return true;
 }
 
+/* Whether a jump to p may lie in the bytes a loop from there can have: its
+ * displacement right after its opcode (70-7F and EB: a byte; 0F 80-8F and
+ * E9: four). Every block starts with this question, nearly all have none,
+ * and it is asked without decoding an instruction. */
+#define SPIN_SPAN (SPIN_BYTES + ZYDIS_MAX_INSTRUCTION_LENGTH)
+static bool jump_back(const uint8_t *p)
+{
+    unsigned hit = 0;
+    for (unsigned i = 1; i < SPIN_SPAN; i++) {
+        const uint8_t op = p[i - 1];
+        hit |= (unsigned)(p[i] == (uint8_t)-(i + 1)) & ((op & 0xF0) == 0x70 || op == 0xEB);
+        hit |= (unsigned)(p[i] == (uint8_t)-(i + 4)) & ((op & 0xF0) == 0x80 || op == 0xE9) &
+               (p[i + 1] == 0xFF) & (p[i + 2] == 0xFF) & (p[i + 3] == 0xFF);
+    }
+    return hit;
+}
+
 bool nc_spin_analyze(const ZydisDecoder *dec, const uint8_t *base, uint32_t eip, bool (*readable)(uint32_t va, uint32_t n),
                      uint32_t *end)
 {
@@ -352,6 +370,9 @@ bool nc_spin_analyze(const ZydisDecoder *dec, const uint8_t *base, uint32_t eip,
     int n = 0, last_back = -1;
     uint32_t at = eip;
     if (!eip || refused(eip)) {
+        return false;
+    }
+    if (readable(eip, SPIN_SPAN + 4) && !jump_back((const uint8_t *)((uintptr_t)base + eip))) {
         return false;
     }
     if (delay_loop(dec, base, eip, readable, end)) {
@@ -425,8 +446,8 @@ bool nc_spin_analyze(const ZydisDecoder *dec, const uint8_t *base, uint32_t eip,
             l->mem[l->nmem++] = ins[i].m;
         }
     }
+    memcpy(l->code, (const void *)((uintptr_t)base + eip), stop - eip);
     g_dec = dec;
-    g_base = base;
     *end = stop;
     return true;
 }
@@ -490,7 +511,7 @@ bool nc_spin_goes_on(uint32_t eip, const uint32_t gpr[8], uint32_t (*read)(void 
     while (at >= eip && at < l->end) {
         ZydisDecodedInstruction in;
         ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT];
-        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(g_dec, (const void *)((uintptr_t)g_base + at), l->end - at, &in, op))) {
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(g_dec, l->code + (at - eip), l->end - at, &in, op))) {
             return false;
         }
         at += in.length;

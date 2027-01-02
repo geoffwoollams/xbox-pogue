@@ -9,6 +9,7 @@
  *   u8 attributes, u8 name length, name
  */
 #include "native/core/xdvdfs.h"
+#include "native/core/disc_cache.h"
 #include "native/core/fold_image.h"
 #include "native/core/chd_image.h"
 #include "native/core/cci_image.h"
@@ -19,6 +20,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -163,14 +165,18 @@ static void reads_cancel(void)
 }
 #endif
 
-static bool image_read(int fd, void *buf, size_t len, uint64_t off)
+/* The run's disc whose reads stay in memory (nc_disc_keep) */
+static struct {
+    int fd;                     /* -1: none */
+    uint64_t end;               /* the image's whole sectors */
+} g_kept = {-1};
+
+/* The image's bytes from where it is: a server, a drive, a file */
+static bool medium_read(int fd, void *buf, size_t len, uint64_t off)
 {
     if (nc_disc_over()) {
         errno = EIO;
         return false;
-    }
-    if (nc_ram_image_read(fd, buf, len, off)) {
-        return true;    /* the image in memory (#696) */
     }
     if (nc_nbd_is(fd)) {
         return nc_nbd_read(fd, buf, len, off);     /* an NBD server's (GDOX's drive) */
@@ -188,6 +194,162 @@ static bool image_read(int fd, void *buf, size_t len, uint64_t off)
     }
 #endif
     return ok;
+}
+
+static bool image_read(int fd, void *buf, size_t len, uint64_t off)
+{
+    if (nc_disc_over()) {
+        errno = EIO;
+        return false;
+    }
+    return nc_ram_image_read(fd, buf, len, off) ||      /* the image in memory (#696) */
+           (fd == g_kept.fd && nc_disc_cache_read(buf, len, off)) || medium_read(fd, buf, len, off);
+}
+
+static bool kept_read(void *ctx, void *buf, size_t len, uint64_t off)
+{
+    return medium_read(g_kept.fd, buf, len, off);
+}
+
+/* A folder's files lie one after another in its image and nowhere else: what
+ * follows one isn't what the title reads next. */
+static bool kept_extent(void *ctx, uint64_t off, uint64_t *start, uint64_t *end)
+{
+    if (nc_fold_is(g_kept.fd)) {
+        return nc_fold_file_at(g_kept.fd, off, start, end);
+    }
+    *start = 0;
+    *end = g_kept.end;
+    return true;
+}
+
+/* The folders' tables, each kept from its first read until the disc is let
+ * go. A file opened by its path goes through every folder on the way, on the
+ * guest's CPU with everything else stopped, and the tables were read again
+ * for each: from an image on a network folder, 40 to 200 ms an open. Titles
+ * open many files as they go (Fable its sounds; Splinter Cell looks for each
+ * name in every folder it may be in). */
+struct NcDiscFolders {
+    pthread_mutex_t lock;
+    struct FolderTable {
+        uint32_t sector, size;
+        uint8_t *bytes;
+    } *v;
+    unsigned n, cap;
+    size_t kept;                /* bytes in all, FOLDERS_MAX at most */
+    unsigned walked;            /* the tables whose own folders are kept too (nc_disc_folder_ahead) */
+};
+#define FOLDERS_MAX (32u << 20)
+#define FOLDERS_AHEAD 4096      /* tables kept, past which none is read ahead */
+
+static uint8_t *folder_kept(const NcDiscFolders *k, const NcDiscFile *f)
+{
+    for (unsigned i = 0; i < k->n; i++) {
+        if (k->v[i].sector == f->sector && k->v[i].size == f->size) {
+            return k->v[i].bytes;
+        }
+    }
+    return NULL;
+}
+
+/* A folder's table, f->size bytes; NULL when it can't be read. *own: not
+ * kept, the caller's to free. */
+static uint8_t *folder_table(const NcDisc *d, const NcDiscFile *f, bool *own)
+{
+    NcDiscFolders *const k = d->folders;
+    *own = !k;
+    if (k) {
+        pthread_mutex_lock(&k->lock);
+        uint8_t *const have = folder_kept(k, f);
+        pthread_mutex_unlock(&k->lock);
+        if (have) {
+            return have;
+        }
+    }
+    uint8_t *t = malloc(f->size);
+    if (!t || !image_read(d->fd, t, f->size, d->part_off + (uint64_t)f->sector * NC_XDVDFS_SECTOR)) {
+        free(t);
+        return NULL;
+    }
+    if (!k) {
+        return t;
+    }
+    pthread_mutex_lock(&k->lock);
+    uint8_t *const theirs = folder_kept(k, f);      /* (another thread's, meanwhile) */
+    if (!theirs && k->n == k->cap) {
+        const unsigned cap = k->cap ? k->cap * 2 : 32;
+        struct FolderTable *v = realloc(k->v, cap * sizeof(*v));
+        k->v = v ? v : k->v;
+        k->cap = v ? cap : k->cap;
+    }
+    if (!theirs && k->n < k->cap && k->kept + f->size <= FOLDERS_MAX) {
+        k->v[k->n++] = (struct FolderTable){f->sector, f->size, t};
+        k->kept += f->size;
+    } else {
+        *own = !theirs;
+    }
+    pthread_mutex_unlock(&k->lock);
+    if (theirs) {
+        free(t);
+        return theirs;
+    }
+    return t;
+}
+
+struct FolderNext {
+    const NcDiscFolders *k;
+    NcDiscFile *f;
+};
+
+static bool folder_next(void *ctx, const uint8_t *e)
+{
+    const struct FolderNext *const x = ctx;
+    const NcDiscFile f = {nc_rd32(e + 4), nc_rd32(e + 8), e[12]};
+    if (!(f.attr & 0x10) || !f.size || f.size > NC_DISC_DIR_MAX || f.sector >= NC_DISC_OVERLAY || folder_kept(x->k, &f)) {
+        return false;
+    }
+    *x->f = f;
+    return true;
+}
+
+bool nc_disc_folder_ahead(const NcDisc *d)
+{
+    NcDiscFolders *const k = d->folders;
+    if (!k || !d->root_size || d->root_size > NC_DISC_DIR_MAX || nc_nbd_is(d->fd) || nc_gdox_is(d->fd)) {
+        return false;       /* (a drive's: each a seek away from what the title reads) */
+    }
+    NcDiscFile f = {d->root_sector, d->root_size, 0x10};
+    pthread_mutex_lock(&k->lock);
+    bool found = !folder_kept(k, &f);
+    while (!found && k->walked < k->n && k->n < FOLDERS_AHEAD) {
+        const struct FolderTable *const t = &k->v[k->walked];
+        found = nc_disc_dir_each(t->bytes, t->size, folder_next, &(struct FolderNext){k, &f});
+        k->walked += !found;
+    }
+    pthread_mutex_unlock(&k->lock);
+    if (!found) {
+        return false;
+    }
+    bool own;
+    uint8_t *const t = folder_table(d, &f, &own);
+    if (own) {
+        free(t);
+    }
+    return t && !own;
+}
+
+static void folders_free(NcDisc *d)
+{
+    NcDiscFolders *const k = d->folders;
+    for (unsigned i = 0; k && i < k->n; i++) {
+        free(k->v[i].bytes);
+    }
+    if (k) {
+        free(k->v);
+        pthread_mutex_destroy(&k->lock);
+        free(k);
+    }
+    d->folders = NULL;
 }
 
 bool nc_disc_open(NcDisc *d, int fd)
@@ -220,6 +382,10 @@ bool nc_disc_open(NcDisc *d, int fd)
             d->root_size = nc_rd32(vd + 24);
             nc_log("xbased-native", "disc: XDVDFS at +0x%llx, root sector %u (%u bytes)",
                    (unsigned long long)off, d->root_sector, d->root_size);
+            d->folders = calloc(1, sizeof(*d->folders));
+            if (d->folders) {
+                pthread_mutex_init(&d->folders->lock, NULL);
+            }
             return true;
         }
     }
@@ -381,11 +547,31 @@ void nc_disc_load_ram(NcDisc *d)
     free(w.dirs);
 }
 
+void nc_disc_keep(const NcDisc *d)
+{
+    if (d->fd < 0 || nc_ram_image_result() == NC_RAM_LOADED) {
+        return;
+    }
+    g_kept.fd = d->fd;
+    g_kept.end = nc_disc_image_size(d) / NC_XDVDFS_SECTOR * NC_XDVDFS_SECTOR;
+    nc_disc_cache_open(&(NcDiscSource){kept_read, kept_extent, NULL}, 0);
+}
+
+bool nc_disc_in_memory(const NcDisc *d, const NcDiscFile *f, uint64_t off, size_t len)
+{
+    return d->fd == g_kept.fd && f->sector < NC_DISC_OVERLAY &&
+           nc_disc_cache_holds(d->part_off + (uint64_t)f->sector * NC_XDVDFS_SECTOR + off, len);
+}
+
 static void overlay_free(NcDiscOverlay *o);
 
 void nc_disc_close(NcDisc *d)
 {
     if (d->fd >= 0) {
+        if (d->fd == g_kept.fd) {
+            nc_disc_cache_close();
+            g_kept.fd = -1;
+        }
         nc_ram_image_detach(d->fd);
         nc_chd_detach(d->fd);
         nc_cci_detach(d->fd);
@@ -395,6 +581,7 @@ void nc_disc_close(NcDisc *d)
         close(d->fd);
     }
     d->fd = -1;
+    folders_free(d);
     if (d->ov) {
         overlay_free(d->ov);        /* (the mods' files closed with it) */
         d->ov = NULL;
@@ -584,21 +771,24 @@ static bool disc_find(const NcDisc *d, const char *path, NcDiscFile *out)
         if (!(cur.attr & 0x10) || !cur.size || cur.size > NC_DISC_DIR_MAX) {
             return false;
         }
-        uint8_t *dir = malloc(cur.size);
+        bool own;
+        const uint32_t size = cur.size;
+        uint8_t *dir = folder_table(d, &cur, &own);
         if (!dir) {
             return false;
         }
         DirFind f = {p, (size_t)(end - p), &cur};
-        const bool read = image_read(d->fd, dir, cur.size, d->part_off + (uint64_t)cur.sector * NC_XDVDFS_SECTOR);
-        bool ok = read && nc_disc_dir_each(dir, cur.size, find_entry, &f);
-        if (read && !ok && f.len > FATX_NAME_MAX && nc_disc_dir_each(dir, cur.size, find_cut, &f)) {
+        bool ok = nc_disc_dir_each(dir, size, find_entry, &f);
+        if (!ok && f.len > FATX_NAME_MAX && nc_disc_dir_each(dir, size, find_cut, &f)) {
             ok = true;
             if (g_cut_logged++ < 4) {
                 nc_log("xbased-native", "disc: %.*s found by its first %d characters (the copy's name was cut)",
                        (int)f.len, f.name, FATX_NAME_MAX);
             }
         }
-        free(dir);
+        if (own) {
+            free(dir);
+        }
         if (!ok) {
             return false;
         }
@@ -940,6 +1130,17 @@ bool nc_disc_read_file(const NcDisc *d, const NcDiscFile *f, uint64_t off, void 
 {
     if (off > f->size || len > f->size - off) {     /* not off + len: it wraps */
         return false;
+    }
+    if ((f->attr & 0x10) && f->sector < NC_DISC_OVERLAY && len && !off && len == f->size && len <= NC_DISC_DIR_MAX) {
+        bool own;
+        uint8_t *const dir = folder_table(d, f, &own);      /* (a folder listed) */
+        if (dir) {
+            memcpy(buf, dir, len);
+        }
+        if (own) {
+            free(dir);
+        }
+        return dir != NULL;
     }
     return f->sector >= NC_DISC_OVERLAY
                ? ov_read(d, f, off, buf, len)

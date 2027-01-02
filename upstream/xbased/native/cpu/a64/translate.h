@@ -62,10 +62,10 @@ public:
     NcCpu *cpu;
     Asm a;
     Block *b;
-    std::vector<Insn> insns;
+    std::vector<Insn> &insns;   /* the block's (over a KiB each: one room for every block) */
     size_t cur = 0;
     bool inv = false;           /* C is CF inverted */
-    bool checked = false;       /* its accesses through the window table (jit.cpp grp_checked) */
+    bool checked = false;       /* its accesses through grp_own (jit.cpp grp_checked) */
     bool own_check = false;     /* it looks at its guest code first (self_check) */
     X87State x87;
     X87State insn_x87;          /* the x87 state at the instruction's start */
@@ -109,7 +109,7 @@ public:
     void cfinv();
     void rmif(unsigned xn, unsigned rot, unsigned mask);
     void stk(unsigned opc, unsigned rtr, unsigned reg, int32_t off);   /* a stack word (opc 0 store, 1 load) */
-    unsigned chk(unsigned reg, int32_t off, unsigned bytes);
+    unsigned chk(unsigned reg, int32_t off, unsigned bytes, bool store);
     void axflag();
     /* rd = src (S or D) to a 32- or 64-bit integer x86's way, truncated or in
      * the current rounding: a NaN or a value out of range the indefinite */

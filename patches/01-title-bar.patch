@@ -1,8 +1,8 @@
 diff --git a/hw/xbox/hle/vk/swapchain.c b/hw/xbox/hle/vk/swapchain.c
-index bacc971d93..b84705eeb9 100644
+index bb0a2f6110..27c05d0dd7 100644
 --- a/hw/xbox/hle/vk/swapchain.c
 +++ b/hw/xbox/hle/vk/swapchain.c
-@@ -201,6 +201,7 @@ static bool g_tube_on;          /* a preset draws into it by itself: not turned
+@@ -205,6 +205,7 @@ static bool g_tube_on;          /* a preset draws into it by itself: not turned
  #define K_FRAG_X "gl_FragCoord.x"
  #endif
  static bool g_to_win;           /* the rendering open is the window's image's */
@@ -10,7 +10,7 @@ index bacc971d93..b84705eeb9 100644
  
  /* a rectangle of a w x h image, in the window's image as it's turned and
   * under its rows left black */
-@@ -223,7 +224,7 @@ static VkRect2D ps_rect(VkRect2D r, uint32_t w, uint32_t h)
+@@ -227,7 +228,7 @@ static VkRect2D ps_rect(VkRect2D r, uint32_t w, uint32_t h)
          break;
      }
  #endif
@@ -19,7 +19,7 @@ index bacc971d93..b84705eeb9 100644
      return r;
  }
  
-@@ -1300,7 +1301,9 @@ static void drop_window(void)
+@@ -1311,7 +1312,9 @@ static void drop_window(void)
          g_ps.sc = VK_NULL_HANDLE;
      }
      if (g_ps.surf) {
@@ -29,7 +29,7 @@ index bacc971d93..b84705eeb9 100644
          g_ps.surf = VK_NULL_HANDLE;
      }
      g_ps.win = NULL;
-@@ -1553,6 +1556,12 @@ static void lose_window(void)
+@@ -1578,6 +1581,12 @@ static void lose_window(void)
      drop_window();
  }
  
@@ -42,7 +42,7 @@ index bacc971d93..b84705eeb9 100644
  static int g_crt;   /* the CRT filter's kind, 0 none */
  /* its look (hle_present_set_crt_look): as asked for (any thread, under its
   * lock), the window's thread's copy in the ramp buffer, bumped at each */
-@@ -1999,13 +2008,17 @@ static VkRect2D fit_rect(const float r[4], uint32_t iw, uint32_t ih)
+@@ -2024,13 +2033,17 @@ static VkRect2D fit_rect(const float r[4], uint32_t iw, uint32_t ih)
                         { (uint32_t)MAX(px[2] - px[0], 0), (uint32_t)MAX(px[3] - px[1], 0) } };
  }
  
@@ -62,7 +62,7 @@ index bacc971d93..b84705eeb9 100644
  }
  
  /* the picture's part of dst (TRANSFER_SRC) into the buffer */
-@@ -3684,7 +3697,7 @@ static void ov_draw(VkCommandBuffer cb, PsFrame *f, uint32_t iw, uint32_t ih, bo
+@@ -3815,7 +3828,7 @@ static void ov_draw(VkCommandBuffer cb, PsFrame *f, uint32_t iw, uint32_t ih, bo
      if (!ov_verts(cb, f, vdone)) {
          return;
      }
@@ -71,7 +71,7 @@ index bacc971d93..b84705eeb9 100644
      const float pc[8] = { 2.0f / ww, 2.0f / wh, 0, 0, 0, 0, 0, 0 };
      ov_cmds(cb, f, 0, g_ov.nc, 0, g_ov.pipe, iw, ih, pc, scene_ok);
  }
-@@ -4132,7 +4145,9 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
+@@ -4359,7 +4372,9 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
          }
      }
      if (ov) {
@@ -83,15 +83,15 @@ index bacc971d93..b84705eeb9 100644
      T.vkCmdEndRendering(cb);
      g_to_win = false;
 diff --git a/hw/xbox/hle/vk/swapchain.h b/hw/xbox/hle/vk/swapchain.h
-index 2b82e59130..60d918b353 100644
+index 90bcccee1a..5a3a826f26 100644
 --- a/hw/xbox/hle/vk/swapchain.h
 +++ b/hw/xbox/hle/vk/swapchain.h
-@@ -157,6 +157,8 @@ void hle_present_set_bfi(uint32_t n);
+@@ -180,6 +180,8 @@ void hle_present_set_bfi(uint32_t n);
   * picture that missed its refresh shown at once, torn; on while the beam
   * simulator runs): applied at the next frame */
  void hle_present_set_vsync(int mode);
 +/* xbox-pogue, for tests: the window's surface is lost (the window's thread). */
 +void hle_present_lose_window(void);
- /* The frame rate shown in the window's corner, 0 none (any thread). */
- void hle_present_set_osd(float fps);
- /* The picture's calibration (#692, hw/xbox/hle/calib.h): RGB range,
+ /* The frame rate shown in the window's corner, 0 none (any thread): digits
+  * HLE_OSD_H of the window's height tall, HLE_OSD_IN of its shorter side in
+  * from the top and from the side. That clears a phone's rounded corners up

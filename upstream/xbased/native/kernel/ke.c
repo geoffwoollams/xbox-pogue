@@ -18,6 +18,7 @@
 #include "native/core/waitline.h"
 #include "native/cpu/spin.h"
 #include "hw/xbox/hle/host.h"
+#include "hw/xbox/hle/pb/pbmode.h"
 
 #include <pthread.h>
 #include <time.h>
@@ -90,12 +91,12 @@ static uint64_t coarse_ns(void)
  * time on (g_tstill_raw: a pause's start; a hold's, HOLD_RUN_NS after it)
  * and goes on from there at the end, the time it stood left out (g_t0_raw
  * later by it). It is g_t0_guest at the host's g_t0_raw, and goes g_trate
- * times as fast from there (nc_speed). A seqlock: the guest's CPU writes,
- * any thread reads. */
+ * times as fast from there (nc_speed_q32). A seqlock: the guest's CPU
+ * writes, any thread reads. */
 static uint32_t g_tseq;
 static bool g_tstill;
 static uint64_t g_tstill_raw, g_t0_raw, g_t0_guest;
-static unsigned g_trate = 1;
+static uint64_t g_trate = NC_SPEED_OWN;
 
 static uint64_t raw_ns(void)
 {
@@ -112,7 +113,7 @@ typedef struct GuestTime {
     bool still;                 /* it stands still, or will */
     uint64_t still_raw;         /* ... from when (host ns) */
     uint64_t t0_raw, t0_guest;
-    unsigned rate;
+    uint64_t rate;
     uint64_t raw;               /* the host's time now */
 } GuestTime;
 
@@ -139,11 +140,18 @@ static void time_read(GuestTime *g)
     }
 }
 
+/* The host's time d as long as the guest has it (signed: another thread's
+ * clock a moment behind the one that wrote t0) */
+static uint64_t at_rate(uint64_t d, uint64_t rate)
+{
+    return rate == NC_SPEED_OWN ? d : (uint64_t)(((__int128)(int64_t)d * (__int128)rate) >> 32);
+}
+
 static uint64_t guest_now(void)
 {
     GuestTime g;
     time_read(&g);
-    return g.t0_guest + ((g.still && g.raw > g.still_raw ? g.still_raw : g.raw) - g.t0_raw) * g.rate;
+    return g.t0_guest + at_rate((g.still && g.raw > g.still_raw ? g.still_raw : g.raw) - g.t0_raw, g.rate);
 }
 
 /* The time to stand still keep ns from now (still), or to go on: the time
@@ -165,18 +173,18 @@ static uint64_t time_write(bool still, uint64_t keep)
     return out;
 }
 
-/* The console's speed as the front end wants it now (nc_speed), if it isn't
- * the guest's clocks' yet: both go on from where they are, at it. The guest's
- * CPU's thread, its time going on. */
+/* The console's speed as the front end and the display want it now
+ * (nc_speed_q32), if it isn't the guest's clocks' yet: both go on from where
+ * they are, at it. The guest's CPU's thread, its time going on. */
 void nc_ke_speed_take(NcKernel *k)
 {
-    const unsigned rate = nc_speed();
-    if (rate == g_trate || g_tstill) {
+    const uint64_t rate = nc_speed_q32(), was = g_trate;
+    if (rate == was || g_tstill) {
         return;
     }
     const uint64_t raw = raw_ns();
     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&g_t0_guest, g_t0_guest + (raw - g_t0_raw) * g_trate, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_t0_guest, g_t0_guest + at_rate(raw - g_t0_raw, was), __ATOMIC_RELAXED);
     __atomic_store_n(&g_t0_raw, raw, __ATOMIC_RELAXED);
     __atomic_store_n(&g_trate, rate, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_RELEASE);
@@ -184,7 +192,9 @@ void nc_ke_speed_take(NcKernel *k)
     if (k->cpu) {
         nc_cpu_tsc_rate(k->cpu, rate);
     }
-    nc_log("xbased-native", "speed: x%u", rate);
+    if ((rate + NC_SPEED_OWN / 2) >> 32 != (was + NC_SPEED_OWN / 2) >> 32) {
+        nc_log("xbased-native", "speed: x%u", nc_speed());
+    }
 }
 
 void nc_ke_pause_begin(void)
@@ -214,7 +224,7 @@ bool nc_ke_hold_begin(void)
         return false;                   /* paused (a hold in a pause's work): nothing to leave out */
     }
     g_hold_raw = raw_ns();
-    time_write(true, HOLD_RUN_NS / g_trate);
+    time_write(true, HOLD_RUN_NS / nc_speed());
     return true;
 }
 
@@ -265,7 +275,8 @@ uint64_t nc_ke_host_ns(uint64_t guest_ns)
     GuestTime g;
     time_read(&g);
     const int64_t ahead = (int64_t)(guest_ns - g.t0_guest);
-    const uint64_t due = g.t0_raw + (uint64_t)(ahead > 0 ? (ahead + g.rate - 1) / g.rate : ahead);
+    const uint64_t due = g.t0_raw + (ahead <= 0 || g.rate == NC_SPEED_OWN ? (uint64_t)ahead :
+                                     (uint64_t)((((unsigned __int128)ahead << 32) + g.rate - 1) / g.rate));
     if (!g.still || due <= g.still_raw) {
         return due;                     /* going on, or due before it stands still */
     }
@@ -576,7 +587,16 @@ static NcThread *g_flip_hold_thread;
 /* ... and the holds that ended at their deadline, no flip come
  * (nc_ke_frame_holds_timed_out) */
 static volatile uint32_t g_frame_timeouts;
+/* A frame latency hold's longest is counted from when the frame it waits for
+ * is there to flip: with that one still being drawn (a shader made, a scene's
+ * first frame) it goes on, up to the longest of all. A 30 fps game's flip a
+ * vblank or two late outlasted 50 ms from the hold's beginning: the thread
+ * went on, one more frame was waiting for the display at every later hold,
+ * and the game answered the pad a frame later until its next scene. */
 #define FRAME_HOLD_MAX_NS 50000000ull
+#define FRAME_HOLD_LONGEST_NS 250000000ull
+#define FRAME_HOLD_LOOK_NS 2000000ull
+static uint64_t g_frame_hold_end;       /* ... the last one's (the kernel's time) */
 
 static uint64_t check_waits(NcKernel *k, int inc, bool timeouts)
 {
@@ -601,11 +621,16 @@ static uint64_t check_waits(NcKernel *k, int inc, bool timeouts)
             if (__atomic_load_n(&g_frame_flips, __ATOMIC_ACQUIRE) != t->wait.flip_seq) {
                 t->state = NC_T_READY;
             } else if (now >= t->wait.deadline_ns) {
-                t->state = NC_T_READY;
-                if (t != g_flip_hold_thread) {
+                if (t == g_flip_hold_thread) {
+                    t->state = NC_T_READY;
+                } else if (now < g_frame_hold_end && hle_pb_frame_coming(FRAME_HOLD_MAX_NS)) {
+                    t->wait.deadline_ns = now + FRAME_HOLD_LOOK_NS;
+                } else {
+                    t->state = NC_T_READY;
                     __atomic_add_fetch(&g_frame_timeouts, 1, __ATOMIC_RELEASE);
                 }
-            } else if (!earliest || t->wait.deadline_ns < earliest) {
+            }
+            if (t->state == NC_T_WAITING && (!earliest || t->wait.deadline_ns < earliest)) {
                 earliest = t->wait.deadline_ns;
             }
             if (t->state == NC_T_READY && t == g_flip_hold_thread) {
@@ -686,6 +711,7 @@ void nc_ke_frame_take(NcKernel *k)
     t->wait.hold = true;
     t->wait.flip_seq = seq;
     t->wait.deadline_ns = nc_ke_now_ns() + FRAME_HOLD_MAX_NS;
+    g_frame_hold_end = t->wait.deadline_ns + FRAME_HOLD_LONGEST_NS - FRAME_HOLD_MAX_NS;
     if (!k->wait_due_ns || t->wait.deadline_ns < k->wait_due_ns) {
         k->wait_due_ns = t->wait.deadline_ns;
         nc_kernel_clock_arm(k);
@@ -798,6 +824,16 @@ static struct {
     uint32_t logged_at[16];
 } g_spin;
 
+/* When the next timer or timeout ends, 0 if none does: with the IRQL raised
+ * they wait for it to drop (nc_intr_first). */
+static uint64_t next_end(NcKernel *k)
+{
+    if (*irql(k) >= 2) {
+        return 0;
+    }
+    return k->wait_due_ns && (!k->timer_due_ns || k->wait_due_ns < k->timer_due_ns) ? k->wait_due_ns : k->timer_due_ns;
+}
+
 /* A delay loop's passes (cpu/spin.h nc_spin_counter) take the console's
  * time: the host's thread sleeps, a millisecond at most and up to the next
  * interrupt or timer, and the counter moves on by the passes the console's
@@ -836,10 +872,7 @@ static bool delay_pass(NcKernel *k, NcFrame *f, uint32_t eip, const uint32_t gpr
     }
     const NcThread *cur = k->current;
     if (need > 50000 && cur && cur->state == NC_T_RUNNING && !k->in_isr && !k->redirected && nc_frame_if(f)) {
-        uint64_t due = k->timer_due_ns;
-        if (k->wait_due_ns && (!due || k->wait_due_ns < due)) {
-            due = k->wait_due_ns;
-        }
+        const uint64_t due = next_end(k);
         nc_irq_idle_wait(due ? nc_ke_host_ns(due) : 0, need < 1000000 ? need : 1000000);
         nc_ke_update_time(k);
     } else {
@@ -940,10 +973,7 @@ void nc_ke_spin(NcKernel *k, NcFrame *f, uint32_t eip)
                 nc_log("xbased-native", "kernel: the spin-wait at %08x (reading %08x) waits for interrupts", eip,
                        n ? ea[0] : 0);
             }
-            uint64_t due = k->timer_due_ns;
-            if (k->wait_due_ns && (!due || k->wait_due_ns < due)) {
-                due = k->wait_due_ns;
-            }
+            uint64_t due = next_end(k);
             if (slice && (!due || slice < due)) {
                 due = slice;
             }
@@ -1914,8 +1944,11 @@ static uint64_t KfLowerIrql(NcKernel *k, NcFrame *f, const uint32_t *a)
     const uint8_t now = (uint8_t)a[0];
     irql_trace(k, 2, *irql(k), now);
     *irql(k) = now;
-    if (now < 2 && nc_dpc_pending()) {
-        k->resched = true; /* DPCs queued while the IRQL was raised run now */
+    if (now < 2) {
+        if (nc_dpc_waiting()) {
+            k->resched = true; /* DPCs queued, timers run out while the IRQL was raised: now */
+        }
+        nc_dpc_sync(k);        /* (a state may have been saved with something waiting) */
     }
     return 0;
 }
@@ -2161,7 +2194,7 @@ void nc_ke_end(void)
     g_tseq = 0;
     g_tstill = false;
     g_tstill_raw = g_t0_raw = g_t0_guest = 0;
-    g_trate = 1;
+    g_trate = NC_SPEED_OWN;
     g_hold_raw = g_held_out_ns = g_held_max_ns = 0;
     g_holds = 0;
     g_refreshes = 0;
@@ -2173,6 +2206,7 @@ void nc_ke_end(void)
     g_frame_flip_ns = 0;
     g_flip_hold_thread = NULL;
     g_frame_timeouts = 0;
+    g_frame_hold_end = 0;
     memset(&g_poll, 0, sizeof(g_poll));
     memset(&g_spin, 0, sizeof(g_spin));
     memset(g_odd, 0, sizeof(g_odd));

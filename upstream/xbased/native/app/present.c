@@ -203,6 +203,17 @@ static void debug_poll(void)
     g_dbg.average = !strstr(v, "noaverage");
 }
 
+/* The title says its picture is 4:3: is it drawn for 16:9 all the same? */
+static bool drawn_wide(void)
+{
+    const bool tv = g_widescreen;
+    const uint32_t s = hle_pbd_shape_drawn();
+    if (s) {
+        nc_dev_nv2a_av_drawn_set(tv, s == 2);
+    }
+    return nc_dev_nv2a_av_drawn(tv);
+}
+
 /* What the frame's place in the window goes by (vk/fit.h): the shape
  * chosen, a TV's for a standard definition frame in Automatic and an HD
  * frame's own, 4:3, 16:9 or the window's (stretched), the crops and overscan. */
@@ -231,9 +242,10 @@ static HleFitIn fit_in(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh)
          * for a title that draws it, 4:3 for one that doesn't, whatever
          * the console's setting. The title's own D3DPRESENTFLAG_WIDESCREEN
          * (native/kernel/ex.c nc_kernel_av_title_scan: the one choice that
-         * holds at 480p, whose AV mode is the same for both shapes); else,
-         * on a standard-definition output, the AV mode's WSS flag (bit 28,
-         * which D3D sets from it); else the console's setting. A
+         * holds at 480p, whose AV mode is the same for both shapes), or
+         * what it draws where it says 4:3 (drawn_wide); else, on a
+         * standard-definition output, the AV mode's WSS flag (bit 28, which
+         * D3D sets from it); else the console's setting. A
          * widescreen patch's picture is 16:9 whatever the title says: Bloody
          * Roar Extreme's and Rayman 3's still tell D3D 4:3, and their 16:9
          * came out squeezed into a 4:3 box (#532). But not a movie's frame,
@@ -242,7 +254,7 @@ static HleFitIn fit_in(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh)
         if (in.shape < 1.6f) {
             const uint32_t t = nc_dev_nv2a_av_title();
             wide = g_ws_patch && !hle_present_frame_movie() ? true
-                   : t        ? t == 2
+                   : t        ? t == 2 || drawn_wide()
                    : m && !(m & 0x80000000u) ? (m & 0x10000000u) != 0
                                              : g_widescreen;
             in.shape = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
@@ -310,9 +322,6 @@ static void tween(HleFit *to)
 static uint64_t g_presented_ns;     /* the last picture's present */
 static uint64_t g_fresh_ns;         /* the last one with a new frame of the game's */
 static bool g_run_over;             /* the game's run ended (nc_present_run_end): no frame of its to come */
-#ifdef XBASED_UWP
-static uint32_t g_fronts;           /* the game's frames seen (nc_vsync_presented) */
-#endif
 
 /* With nothing new to show, the refresh goes by: the panel keeps the image,
  * and the loop waits for the next vsync, as acquiring an image paced it. */
@@ -370,8 +379,11 @@ static bool turn_wait(void)
     return true;
 }
 
-#if !defined(__ANDROID__) && !defined(__APPLE__)
-#define FILL_REFRESHES 1
+#ifndef __APPLE__
+#define PICTURES_REFRESHES 1        /* each picture has its own: */
+#ifndef __ANDROID__
+#define FILL_REFRESHES 1            /* a present for each of them, or one for the first (Android, aim_on) */
+#endif
 /* ---- a picture for each refresh ----
  * With V-Sync on, each vblank's picture goes out as many times as the display
  * refreshes in one: once at 60 Hz beside 60, twice at 120, four times at 240.
@@ -410,38 +422,43 @@ static bool turn_wait(void)
  * the next picture and the driver repeated it by itself: one picture in three
  * of Serious Sam at 50, on that Radeon, went on 8 to 12 ms late.
  *
- * The Xbox shows the newest picture at each of its compositor's refreshes, 60
- * a second (vk/swapchain.c MAILBOX), and tells nothing of them: none queues,
- * the vblank keeps to those refreshes by vsync.c, and all that is left there
- * is one a vblank, a new picture at once, the last again once none came. Its
- * output is a variable one all the same where the TV is: Far Cry Instincts at
- * 30 went on unevenly at 120 Hz where Rayman 3 at 60 did not. */
+ * The Xbox's compositor takes the newest picture the GPU is done with at each
+ * of its refreshes, 60 a second (vsync.c), and nothing queues for them
+ * (vk/swapchain.c MAILBOX). So one is handed over only once the one before it
+ * was taken (fill_which), and its end on the GPU tells which refresh it goes
+ * on at (fill_taken). Each has a picture there too, the output being a
+ * variable one where the TV is: Far Cry Instincts at 30 went on unevenly at
+ * 120 Hz where Rayman 3 at 60 did not. */
 #ifdef XBASED_UWP
 #define FILL_TOLD 0
-#define FILL_NEAR 25                /* (nv2a.c LOCK_PART) */
-#define FILL_AFTER 3000000ull       /* its two images: a picture right behind a repeat waits a refresh for its own */
-#define LEAD_FIRST 5000000ull
-#define LEAD_LEAST 5000000ull
+#define FILL_TAKE  100000ull        /* done so long before a refresh, a picture is in time for it, */
+#define FILL_TAKEN 300000.0         /* ... and so long after it, it was taken (measured: within 0.1 ms) */
+#define FILL_REACH 300000ull        /* the soonest a present sent now goes on */
+#define LEAD_FIRST 10000000ull
+#define LEAD_LEAST 7000000ull
+#define ROOM_FIRST 1000000ull       /* (no driver between the two) */
+#define COME_AFTER 1000000ull       /* a picture after its vblank, at the most but for a hitch */
 #else
 #define FILL_TOLD 1
-#define FILL_NEAR 100
+#define FILL_REACH 1000000ull
 #define LEAD_FIRST 12000000ull      /* (the first 2 * LEAD_WATCH pictures, their times not known yet) */
 #define LEAD_LEAST 8000000ull
+#define ROOM_FIRST 3000000ull
 #endif
 #define LEAD_WATCH   64
 #define LEAD_DOWN    200000ull       /* a picture */
-#define ROOM_FIRST   3000000ull
 #define ROOM_STEP    1000000ull
 #define ROOM_HELD    1000000ull     /* ... for one handed over at its instant */
 #define ROOM_AGAIN   10000000000ull
 #define ROOM_FORGET  3000.0         /* a present */
 #define ROOM_DOWN    32768u         /* presents on time since the last that spoke for more: a step less */
 #define FILL_WAY     16             /* presents on their way, at most */
-#define FILL_REACH   1000000ull     /* the soonest a present sent now goes on */
+#define FILL_LOOK    1000000ull     /* two looks at the GPU as near each other tell when it ended */
 #define FILL_WAKE    500000ull      /* what the presenter wakes late by */
 #define FILL_QUIET   200000000ull   /* no new picture for as long: the next one starts a beat of its own */
 #define FILL_GAP     4              /* refreshes */
 #define FILL_BEHIND  2              /* frames behind its place: the same */
+#define FILL_BURST   8              /* pictures in a row two vblanks before their place */
 #define FILL_FAR     240            /* vblanks */
 #define FILL_REST    4096
 #define FILL_SLIDE   250000.0       /* a vblank */
@@ -466,7 +483,8 @@ typedef struct FillSlow {
 typedef struct FillSent {
     uint64_t id, picture;           /* the present, and its pass on the GPU */
     double on;                      /* when it is to go on */
-    uint64_t went, looked, done;    /* when it went to the GPU, was last seen on it, and ended (0: not yet) */
+    uint64_t went, looked, done;    /* when it went to the GPU, was last seen on it, and ended (0: not yet), */
+    uint64_t given;                 /* ... and when it is handed over */
     bool fresh, full, seen;         /* with a new picture; it waited for its image; its end seen as it came */
 } FillSent;
 static struct {
@@ -481,14 +499,21 @@ static struct {
     uint64_t vb;                    /* ... of this vblank */
     uint32_t front;                 /* the newest picture (HleDispLook fronts), */
     uint64_t came, of;              /* ... when it came, and its vblank */
+    uint64_t first;                 /* the vblank of the first since the last shown (0: none) */
     unsigned second;                /* pictures in a row that were the second of their vblank */
-    float rate;                     /* pictures a vblank, of late */
+    float rate;                     /* pictures a vblank, of late, */
+    float odd;                      /* ... and the part of them not as many vblanks after the last one as that was */
+    unsigned vbs;
     float comes[FILL_PARTS];        /* where in a frame the pictures come (fill_when), */
     uint64_t begin;                 /* ... and how long after a vblank those of it begin */
     bool again;                     /* the present due is the last picture again, */
     uint64_t turn;                  /* ... and when it goes out; */
     unsigned missed_on;             /* the refreshes that went by with it due */
+    bool full;                      /* the GPU at its limit (fill_full) */
     FillSlow late, took;            /* from the vblanks to their pictures, from those to the GPU's end */
+#ifdef __ANDROID__
+    FillSlow hand;                  /* ... from the vblanks to their hand-over, and took from them too (aim_told) */
+#endif
     uint64_t lead, room;
     uint64_t missed, had;           /* one ready in time went on late: when, and the time it had */
     double enough;                  /* the least time one had that went on in time, of late */
@@ -530,122 +555,32 @@ static void fill_slow_add(FillSlow *f, uint64_t t)
     f->slow = 1000ull * slow;
 }
 
-static uint64_t fill_room(void)
+/* A vblank's time, or, the frame rate lifted, that of the display's refreshes
+ * nearest under it: the vblanks come with the frames then, on those */
+static uint64_t fill_frame(void)
 {
-    return g_fill.spread ? ROOM_HELD : g_fill.room;
-}
-
-/* The lead for the slowest of them: up at once, down LEAD_DOWN a picture; no
- * more than the window's images take on their way */
-static void fill_lead(void)
-{
-    const uint64_t late = g_fill.late.slow, two = 2 * nc_dev_nv2a_vblank_period();
-    const uint64_t way = (uint64_t)(fmax(hle_present_images() - 2.5, 1) * g_fill.step), most = late + (way < two ? way : two);
-    const uint64_t least = (g_fill.pics < 2 * LEAD_WATCH ? LEAD_FIRST : LEAD_LEAST) -
-                           (g_fill.spread ? ROOM_FIRST - ROOM_HELD : 0);
-    uint64_t want = late + FILL_WAKE + g_fill.took.slow + fill_room();
-    want = want > most ? most : want;
-    want = want < least ? least : want;
-    g_fill.lead = want >= g_fill.lead || g_fill.lead - want < LEAD_DOWN ? want : g_fill.lead - LEAD_DOWN;
-}
-
-/* The presents a vblank (0: as the pictures come) */
-static unsigned fill_refreshes(uint64_t now)
-{
-    if (g_fill.chain != hle_present_chain()) {
-        memset(&g_fill, 0, sizeof(g_fill));     /* another window size, screen or mode */
-        g_fill.chain = hle_present_chain();
-        g_fill.room = ROOM_FIRST;
-        g_fill.lead = LEAD_FIRST;
-        g_fill.enough = 1e9;
+    const uint64_t frame = nc_dev_nv2a_vblank_period();
+#ifdef XBASED_UWP
+    const uint64_t pd = display_refresh();
+    if (pd && nc_dev_nv2a_uncapped()) {
+        return (frame + nc_dev_nv2a_lock_near(frame)) / pd * pd;
     }
-    const uint64_t vb = nc_dev_nv2a_last_vblank(), pd = display_refresh(), frame = nc_dev_nv2a_vblank_period();
-    unsigned m = pd ? (unsigned)((frame + frame / FILL_NEAR) / pd) : 0;
-    if (!m || !vb || nc_dev_nv2a_uncapped() || g_run_over || now > vb + 3 * frame || !hle_present_vsynced() ||
-        (FILL_TOLD && g_presented_ns && !hle_present_id())) {
-        m = 0;
-    }
-    m = m < 8 ? m : 8;
-    const bool spread = m && pd * m + frame / FILL_NEAR < frame;
-    if (m != g_fill.m || spread != g_fill.spread) {
-        g_fill.m = m;
-        g_fill.spread = spread;
-        g_fill.next = g_fill.pic = 0;
-        g_fill.nq = g_fill.steady = 0;
-        g_fill.period = (double)pd;
-    }
-    g_fill.step = spread ? (double)frame / m : g_fill.period;
-    return m;
+#endif
+    return frame;
 }
 
 /* Where a vblank's picture has its refresh by the last new one's: as many
  * after it as their vblanks are apart */
 static double fill_line(uint64_t vb)
 {
-    const double n = round(((double)vb - (double)g_fill.vb) / (double)nc_dev_nv2a_vblank_period());
+    const double n = round(((double)vb - (double)g_fill.vb) / (double)fill_frame());
     return g_fill.pic + n * g_fill.m * g_fill.step;
-}
-
-/* How long before its refresh a present goes out at the latest: what the GPU
- * and the driver take, but not before a new picture comes, as most have of
- * late, that is on time for it. (The lead may just have grown, the vblank not
- * there yet: the last picture went out again in the new one's place, and
- * GTA III had one a refresh late every second.) */
-static double fill_ahead(void)
-{
-    const uint64_t vb = nc_dev_nv2a_last_vblank();
-    const double needs = (double)(g_fill.took.slow + fill_room());
-    const double has = (g_fill.pic ? fill_line(vb) - (double)vb : (double)g_fill.lead) - g_fill.late.most - (double)FILL_WAKE;
-    return has < needs && has > (double)(FILL_REACH + 2 * FILL_WAKE) ? has : needs;
-}
-
-/* A new picture's refresh: its vblank's, or the next one's after a picture
- * of the same one. The nearest to the lead after the vblank with none before
- * it, or so far behind (a load's hitch) that it starts again. */
-static double fill_slot(void)
-{
-    const double p = g_fill.step, frame = (double)nc_dev_nv2a_vblank_period(), to = (double)(g_fill.of + g_fill.lead);
-    if (g_fill.pic && g_fill.of <= g_fill.vb + FILL_QUIET) {
-        const double next = g_fill.pic + g_fill.m * p, t = fmax(fill_line(g_fill.of), next);
-        if (t < to + FILL_BEHIND * frame + p / 2) {
-            const double slide = FILL_SLIDE * (t - g_fill.pic) / frame;
-            return g_fill.spread ? t + fmax(fmin(to - t, slide), -slide) : t;   /* (no refresh to keep to: back to the lead so) */
-        }
-    }
-    return g_fill.spread ? to : g_fill.next + round((to - g_fill.next) / p) * p;
-}
-
-/* When the next present goes out, and with which picture (g_fill.again). One
- * a newer picture could come for waits to the last moment; none goes out
- * longer before its refresh than the lead. */
-static uint64_t fill_turn(bool fresh)
-{
-    const uint64_t frame = nc_dev_nv2a_vblank_period();
-    const double p = g_fill.step;
-    g_fill.again = !fresh;
-#if !FILL_TOLD
-    if (!g_fill.spread) {
-        return fresh ? 1 : g_fill.vb + frame + g_fill.late.slow + FILL_AFTER;
-    }
-#endif
-    /* (the last new one's own, not those of a still picture) */
-    bool sure = g_fill.pic && g_fill.vb < g_fill.of + 2 * frame && g_fill.next + p / 2 < g_fill.pic + g_fill.m * p;
-    if (fresh) {
-        const double t = fill_slot();
-        g_fill.again = g_fill.next + p / 2 < t;
-        /* (the second of its vblank, one its refreshes all went by for, and those of a game faster than the
-         * vblanks: a newer one may come in its place) */
-        sure = g_fill.again || ((!g_fill.pic || g_fill.of > g_fill.vb + frame / 2) &&
-                                g_fill.next + p / 2 < t + g_fill.m * p && g_fill.rate < FILL_MANY);
-    }
-    const double at = g_fill.next - (sure ? (double)g_fill.lead + p / 2 : fill_ahead());
-    return at > 1 ? (uint64_t)at : 1;
 }
 
 /* The vblank a picture that came then is of (fill_when) */
 static uint64_t fill_vblank(uint64_t came)
 {
-    const uint64_t frame = nc_dev_nv2a_vblank_period(), vb = nc_dev_nv2a_last_vblank(), t = came - g_fill.begin;
+    const uint64_t frame = fill_frame(), vb = nc_dev_nv2a_last_vblank(), t = came - g_fill.begin;
     return vb - (t < vb ? (vb - t + frame - 1) / frame * frame : 0);
 }
 
@@ -655,7 +590,7 @@ static uint64_t fill_vblank(uint64_t came)
  * of the last one before the longest while none comes in. */
 static void fill_when(uint64_t came)
 {
-    const uint64_t frame = nc_dev_nv2a_vblank_period(), vb = nc_dev_nv2a_last_vblank();
+    const uint64_t frame = fill_frame(), vb = nc_dev_nv2a_last_vblank();
     const uint64_t x = came >= vb ? (came - vb) % frame : frame - 1 - (vb - 1 - came) % frame;
     unsigned run = 0, best = 0, end = 0;
     for (unsigned i = 0; i < FILL_PARTS; i++) {
@@ -681,19 +616,27 @@ static void fill_when(uint64_t came)
         /* the same pictures, of another vblank from now on, their lead as much less or more */
         const uint64_t less = is > was ? is - was : 0;
         g_fill.vb += is - was;
+        g_fill.first += g_fill.first ? is - was : 0;
         g_fill.lead = !less ? g_fill.lead + (was - is) : g_fill.lead > LEAD_LEAST + less ? g_fill.lead - less : LEAD_LEAST;
         memset(&g_fill.late, 0, sizeof(g_fill.late));
+#ifdef __ANDROID__
+        memset(&g_fill.took, 0, sizeof(g_fill.took));
+        memset(&g_fill.hand, 0, sizeof(g_fill.hand));
+#endif
     }
 }
 
 /* A new picture */
 static void fill_new(const HleDispLook *l)
 {
-    const uint64_t frame = nc_dev_nv2a_vblank_period(), of = g_fill.of;
+    const uint64_t frame = fill_frame(), of = g_fill.of;
     fill_when(l->came_ns);
     g_fill.of = fill_vblank(l->came_ns);
+    g_fill.first = g_fill.first ? g_fill.first : g_fill.of;
     const unsigned n = l->fronts - g_fill.front, vbs = g_fill.of > of ? (unsigned)((g_fill.of - of + frame / 2) / frame) : 0;
     g_fill.rate = !g_fill.came || vbs > 32 ? 1 : g_fill.rate * powf(0.875f, (float)vbs) + (n < 8 ? (float)n : 8) / 8;
+    g_fill.odd += ((vbs != g_fill.vbs) - g_fill.odd) / 32;
+    g_fill.vbs = vbs;
     g_fill.front = l->fronts;
     g_fill.came = l->came_ns;
     if (g_fill.rate < FILL_MANY) {
@@ -701,12 +644,285 @@ static void fill_new(const HleDispLook *l)
     }
 }
 
+/* The new picture has its refresh (g_fill.next) */
+static void fill_placed(void)
+{
+    /* the second of its vblank, no newer one by its last moment, has the
+     * next one's place; one after another, though no more come than
+     * vblanks do, they are the vblank's before from now on. Not yet where
+     * they are two behind it: a game making up for a hitch flips three or
+     * four at once, and the vblank it then goes without has them in place
+     * again (Tomb Raider: Legend: 50 ms from one picture to the next there,
+     * and those after it two frames later than they were) */
+    const uint64_t frame = fill_frame();
+    const bool second = g_fill.pic && g_fill.of < g_fill.vb + frame / 2, two = second && g_fill.of + frame / 2 < g_fill.vb;
+    g_fill.second = second && g_fill.rate < FILL_MANY ? g_fill.second + 1 : 0;
+    g_fill.pic = g_fill.next;
+    g_fill.vb = second && g_fill.second < (two ? FILL_BURST : 3) ? g_fill.vb + frame : g_fill.of;
+    g_fill.first = 0;
+    g_fill.pics++;
+}
+
+/* The vblank to its place before the pictures' refreshes (one: any of the
+ * display's) */
+static void fill_place(double one)
+{
+    const uint64_t vb = nc_dev_nv2a_last_vblank();
+    if (vb > g_fill.vb + FILL_QUIET) {
+        /* (a still picture: the count from it would go wrong by and by. The vblank before's: this one's place is free) */
+        g_fill.pic = fill_line(vb) - g_fill.m * g_fill.step;
+        g_fill.vb = vb - fill_frame();
+    }
+    const double p = g_fill.period, on = one + round((fill_line(vb) - one) / p) * p;
+    const double is = on - (double)vb, off = (double)g_fill.lead - is;
+    if (vb != g_fill.fed) {
+        g_fill.fed = vb;
+        g_fill.far = fabs(off) > p / 4 && g_fill.far < FILL_FAR + FILL_REST ? g_fill.far + 1 : 0;
+    }
+    /* (the short way round the refresh is this one's. Never there: the times told are the presents' own, not the
+     * display's, and the vblank stays where it is for a while) */
+    double to = g_fill.far > FILL_FAR ? is : is + fmax(fmin(off, p * 3 / 8), -p * 3 / 8);
+    while (to < 0) {
+        to += p;
+    }
+    hle_host_display_sync((uint64_t)on, (uint64_t)p, (uint64_t)to);
+}
+
+#ifdef FILL_REFRESHES
+static uint64_t fill_room(void)
+{
+    return g_fill.spread ? ROOM_HELD : g_fill.room;
+}
+
+/* The lead for the slowest of them: up at once, down LEAD_DOWN a picture; no
+ * more than the window's images take on their way */
+static void fill_lead(void)
+{
+    const uint64_t late = g_fill.late.slow, two = 2 * fill_frame();
+    const uint64_t way = (uint64_t)(fmax(hle_present_images() - 2.5, 1) * g_fill.step), most = late + (way < two ? way : two);
+    const uint64_t least = (g_fill.pics < 2 * LEAD_WATCH ? LEAD_FIRST : LEAD_LEAST) -
+                           (g_fill.spread ? ROOM_FIRST - ROOM_HELD : 0);
+    uint64_t want = late + FILL_WAKE + g_fill.took.slow + fill_room();
+    want = want > most ? most : want;
+    want = want < least ? least : want;
+    g_fill.lead = want >= g_fill.lead || g_fill.lead - want < LEAD_DOWN ? want : g_fill.lead - LEAD_DOWN;
+}
+
+#ifndef XBASED_UWP                  /* (the Xbox has none) */
+/* ---- a limiter ----
+ * One lets so many presents a second through and no more: "Max Frame Rate" in
+ * NVIDIA's panel (a little under the display's rate, as G-Sync's users set
+ * it, or 60 for every game), a laptop's on its battery, RivaTuner's. It holds
+ * each call until its rate has it. With two a vblank asked for at 120 Hz, 117
+ * a second had each picture go on later than the one before and the vblank,
+ * which keeps to them, later with it: the game ran at 58.6 fps (Burnout 3, a
+ * GeForce RTX 4080). At 60 a second the last picture went out again in every
+ * other one's place.
+ *
+ * So where the calls are held most of the time and end further apart than
+ * asked for, a picture goes out as it comes, once, as with no refreshes to
+ * fill. On a variable display, as many as the limiter lets through, at
+ * instants spread evenly over the frame. One a vblank at 60 Hz and a limiter
+ * a little under it (58, 59) stay as they are: the game goes at its pace, a
+ * little slow and even. A GPU that can't keep up for a while may hold them
+ * too: all of them asked for again after LIMIT_REST, each time a longer one. */
+#define LIMIT_WATCH 128
+#define LIMIT_REST  60000000000ull
+static struct {
+    unsigned chain;                 /* the swapchain it is so for */
+    uint64_t calls, last;           /* the calls looked at, and when the last of them ended */
+    unsigned m;                     /* this watch's: the presents a vblank asked for, */
+    unsigned n, apart;              /* ... the calls, and those that ended half as far again apart as asked for, */
+    double all, others, held;       /* ... their time from one's end to the next's, without those, and within the calls */
+    unsigned most;                  /* the presents a vblank it lets through */
+    uint64_t till, rest;            /* ... until then (0: all), and for how long the next time */
+} g_limit;
+
+static void limit_watch(unsigned m)
+{
+    g_limit.m = m;
+    g_limit.n = g_limit.apart = 0;
+    g_limit.all = g_limit.others = g_limit.held = 0;
+}
+
+/* The presents a vblank of the m asked for that a limiter leaves (0: as the
+ * pictures come) */
+static unsigned limited(uint64_t now, unsigned m)
+{
+    uint64_t end, took;
+    if (g_limit.chain != g_fill.chain) {
+        memset(&g_limit, 0, sizeof(g_limit));
+        g_limit.chain = g_fill.chain;
+        g_limit.calls = hle_present_calls(0, &end, &took);
+        g_limit.rest = LIMIT_REST;
+    }
+    if (g_limit.till && now >= g_limit.till) {
+        g_limit.till = 0;
+        g_limit.rest *= 4;
+        limit_watch(0);
+    }
+    for (; g_limit.calls < hle_present_calls(g_limit.calls, &end, &took); g_limit.calls++) {
+        const double d = (double)(end - g_limit.last), step = g_fill.step;
+        g_limit.last = end;
+        if (!g_fill.m || g_fill.m != g_limit.m || d > step * 8) {
+            limit_watch(g_fill.m);      /* (another pace, a pause) */
+            continue;
+        }
+        g_limit.all += d;
+        g_limit.held += (double)took;
+        if (d > step * 1.5) {
+            g_limit.apart++;
+        } else {
+            g_limit.others += d;
+        }
+        if (++g_limit.n < LIMIT_WATCH) {
+            continue;
+        }
+        const bool low = g_limit.apart > LIMIT_WATCH / 4;
+        const double each = low ? g_limit.all / g_limit.n : g_limit.others / (g_limit.n - g_limit.apart);
+        if (g_limit.held > g_limit.all * 3 / 4 && each > step * (g_fill.m == 1 ? 1.04 : 1.01)) {
+            g_limit.most = (unsigned)((double)nc_dev_nv2a_vblank_period() * 1.01 / each);
+            g_limit.till = now + g_limit.rest;
+            nc_log("xbased-app", "present: a limiter holds the calls (%.0f %% of the time, %.2f ms apart where %.2f were "
+                   "asked for): %u a vblank at most", 100 * g_limit.held / g_limit.all, each / 1e6, step / 1e6, g_limit.most);
+        }
+        limit_watch(g_fill.m);
+    }
+    return !g_limit.till || m <= g_limit.most ? m : nc_dev_nv2a_display_variable() ? g_limit.most : 0;
+}
+#endif
+
+/* Whether it's known when the presents go on */
+static bool fill_known(uint64_t now)
+{
+    return FILL_TOLD ? hle_present_id() != 0 : nc_dev_nv2a_next_vsync(now) != 0;
+}
+
+/* The presents a vblank (0: as the pictures come) */
+static unsigned fill_refreshes(uint64_t now)
+{
+    if (g_fill.chain != hle_present_chain()) {
+        memset(&g_fill, 0, sizeof(g_fill));     /* another window size, screen or mode */
+        g_fill.chain = hle_present_chain();
+        g_fill.room = ROOM_FIRST;
+        g_fill.lead = LEAD_FIRST;
+        g_fill.enough = 1e9;
+    }
+    const uint64_t vb = nc_dev_nv2a_last_vblank(), pd = display_refresh(), frame = fill_frame();
+    const uint64_t tol = nc_dev_nv2a_lock_near(frame);
+    unsigned m = pd ? (unsigned)((frame + tol) / pd) : 0;
+    bool lifted = nc_dev_nv2a_uncapped();
+#ifdef XBASED_UWP
+    lifted = lifted && !nc_dev_nv2a_limit_refreshes();      /* (its frames on the display's refreshes: as at Original) */
+#endif
+    if (!m || !vb || lifted || g_run_over || now > vb + 3 * frame || !hle_present_vsynced() ||
+        (g_presented_ns && !fill_known(now))) {
+        m = 0;
+    }
+    m = m < 8 ? m : 8;
+    const unsigned all = m;
+#ifndef XBASED_UWP
+    m = m ? limited(now, m) : 0;
+#endif
+    const bool spread = m && (m < all || pd * m + tol < frame);
+    if (m != g_fill.m || spread != g_fill.spread) {
+        g_fill.m = m;
+        g_fill.spread = spread;
+        g_fill.next = g_fill.pic = 0;
+        g_fill.nq = g_fill.steady = 0;
+        g_fill.period = (double)pd;
+    }
+    g_fill.step = spread ? (double)frame / m : g_fill.period;
+    return m;
+}
+
+/* How long before its refresh a present goes out at the latest: what the GPU
+ * and the driver take, but not before a new picture comes, as most have of
+ * late, that is on time for it. (The lead may just have grown, the vblank not
+ * there yet: the last picture went out again in the new one's place, and
+ * GTA III had one a refresh late every second.) */
+static double fill_ahead(void)
+{
+    const uint64_t vb = nc_dev_nv2a_last_vblank();
+    const double needs = (double)(g_fill.took.slow + fill_room());
+    const double has = (g_fill.pic ? fill_line(vb) - (double)vb : (double)g_fill.lead) - g_fill.late.most - (double)FILL_WAKE;
+    return has < needs && has > (double)(FILL_REACH + 2 * FILL_WAKE) ? has : needs;
+}
+
+/* A new picture's refresh: its vblank's, or the next one's after a picture
+ * of the same one. The nearest to the lead after the vblank with none before
+ * it, or so far behind (a load's hitch) that it starts again.
+ *
+ * One that came before the last was shown has the place of that one, the
+ * delay as much less from there on. In its own, more than a frame before it
+ * goes out, the next came first and had a later one still: after a hitch of
+ * 50 ms the last picture stayed on for half a second more, 33 coming
+ * meanwhile (Halo 2 at 60 fps, a Radeon 890M). */
+static double fill_slot(void)
+{
+    const double p = g_fill.step, frame = (double)fill_frame(), to = (double)(g_fill.of + g_fill.lead);
+    if (g_fill.pic && g_fill.of <= g_fill.vb + FILL_QUIET) {
+        const double next = g_fill.pic + g_fill.m * p, t = fmax(fill_line(g_fill.first ? g_fill.first : g_fill.of), next);
+        if (t < to + FILL_BEHIND * frame + p / 2) {
+            const double slide = FILL_SLIDE * (t - g_fill.pic) / frame;
+            return g_fill.spread ? t + fmax(fmin(to - t, slide), -slide) : t;   /* (no refresh to keep to: back to the lead so) */
+        }
+    }
+    return g_fill.spread ? to : g_fill.next + round((to - g_fill.next) / p) * p;
+}
+
+/* When the next present goes out, and with which picture (g_fill.again). One
+ * a newer picture could come for waits to the last moment; none goes out
+ * longer before its refresh than the lead. */
+static uint64_t fill_turn(bool fresh)
+{
+    const uint64_t frame = fill_frame();
+    const double p = g_fill.step;
+    g_fill.again = !fresh;
+    /* (the last new one's own, not those of a still picture) */
+    bool sure = g_fill.pic && g_fill.vb < g_fill.of + 2 * frame && g_fill.next + p / 2 < g_fill.pic + g_fill.m * p;
+    if (fresh) {
+        const double t = fill_slot();
+        g_fill.again = g_fill.next + p / 2 < t;
+        /* (the second of its vblank, one its refreshes all went by for, and those of a game faster than the
+         * vblanks: a newer one may come in its place) */
+        sure = g_fill.again || ((!g_fill.pic || g_fill.of > g_fill.vb + frame / 2) &&
+                                g_fill.next + p / 2 < t + g_fill.m * p && g_fill.rate < FILL_MANY);
+    }
+    const double at = g_fill.next - (sure ? (double)g_fill.lead + p / 2 : fill_ahead());
+    const uint64_t least = FILL_TOLD ? 1 : hle_present_held_next() + 1;     /* (two images: the held one's first) */
+    return at > (double)least ? (uint64_t)at : least;
+}
+
+#if !FILL_TOLD
+/* The GPU at its limit: a picture's pass waits behind the game's next frame
+ * for most of a refresh and more, and the pictures are no longer as many
+ * vblanks apart. Each goes on as soon as it can be then, and the last one
+ * again only with none on its way: sent by their turns, one at a time, 27 of
+ * 43 a second were shown (Burnout 3 at 8x on a Series X). */
+static bool fill_full(void)
+{
+    g_fill.full = g_fill.took.most > g_fill.period * (g_fill.full ? 0.5 : 0.75) && g_fill.odd > (g_fill.full ? 0.15f : 0.3f);
+    return g_fill.full;
+}
+
+static bool fill_on_way(void)
+{
+    for (unsigned i = 0; i < g_fill.nq; i++) {
+        if (!g_fill.q[i].done && !hle_present_done(g_fill.q[i].picture, 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 /* Whether a present goes out now, a new picture there or not (fresh) */
 static bool fill_due(uint64_t now, bool fresh, const HleDispLook *l)
 {
     const double p = g_fill.step, soon = (double)(now + FILL_REACH);
     if (!g_fill.next) {
-        g_fill.next = soon;
+        g_fill.next = FILL_TOLD || g_fill.spread ? soon : (double)nc_dev_nv2a_next_vsync(now + FILL_REACH);
     } else if (g_fill.next < soon) {
         g_fill.next = g_fill.spread ? soon : g_fill.next + ceil((soon - g_fill.next) / p) * p;
         g_fill.missed_on++;
@@ -715,7 +931,14 @@ static bool fill_due(uint64_t now, bool fresh, const HleDispLook *l)
         fill_new(l);
     }
     g_fill.turn = fill_turn(fresh);
-    if (g_fill.missed_on > 1 && FILL_TOLD && g_fill.turn > now) {
+#if !FILL_TOLD
+    if (fill_full() && (fresh || fill_on_way())) {
+        g_fill.again = !fresh;
+        g_fill.turn = fresh ? now : now + FILL_LOOK;
+        return fresh;
+    }
+#endif
+    if (g_fill.missed_on > 1 && g_fill.turn > now && (FILL_TOLD || !hle_present_held_next())) {
         g_fill.turn = now;          /* (two refreshes went by with none: whatever the reckoning, out it goes) */
     }
     return now >= g_fill.turn;
@@ -728,15 +951,22 @@ static bool fill_which(uint64_t now, bool fresh, const HleDispLook *l)
     if (g_fill.spread) {
         const double t = g_fill.again ? 0 : fill_slot();
         g_fill.next = t > g_fill.next - g_fill.step / 2 && t > (double)(now + FILL_REACH) ? t : g_fill.next;
+    }
+#if FILL_TOLD
+    if (g_fill.spread) {
         hle_present_at((uint64_t)g_fill.next);
     }
+#else
+    if (!g_fill.full) {
+        hle_present_at((uint64_t)(g_fill.spread ? g_fill.next : g_fill.next - g_fill.period + FILL_TAKEN));
+    }
+#endif
     return !g_fill.again;
 }
 
 /* The present went out */
 static void fill_sent(bool fresh)
 {
-    const uint64_t frame = nc_dev_nv2a_vblank_period();
     if (hle_present_sent() > g_fill.went + (uint64_t)(FILL_GAP * g_fill.period)) {
         g_fill.told = 0;            /* a while with none: the display takes a few to its step again */
     }
@@ -745,31 +975,13 @@ static void fill_sent(bool fresh)
         memmove(&g_fill.q[0], &g_fill.q[1], --g_fill.nq * sizeof(g_fill.q[0]));
     }
     g_fill.q[g_fill.nq++] = (FillSent){ .id = hle_present_id(), .picture = hle_present_last(), .on = g_fill.next,
-                                        .went = hle_present_sent(), .looked = hle_present_sent(), .fresh = fresh,
+                                        .went = hle_present_sent(), .looked = hle_present_sent(),
+                                        .given = hle_present_held_next(), .fresh = fresh,
                                         .full = hle_present_waited() };
     if (fresh) {
-        /* the second of its vblank, no newer one by its last moment, has the
-         * next one's place; one after another, though no more come than
-         * vblanks do, they are the vblank's before from now on */
-        const bool second = g_fill.pic && g_fill.of < g_fill.vb + frame / 2;
-        g_fill.second = second && g_fill.rate < FILL_MANY ? g_fill.second + 1 : 0;
-        g_fill.pic = g_fill.next;
-        g_fill.vb = FILL_TOLD && second && g_fill.second < 3 ? g_fill.vb + frame : g_fill.of;
-        g_fill.pics++;
+        fill_placed();
         fill_lead();
     }
-#if !FILL_TOLD
-    else if (!g_fill.spread) {
-        /* (for the vblank after its last one's, or the last there was where
-         * none had gone out for a while: a load with no picture yet sent
-         * them one behind the other, 2000 a second, from the first vblank on) */
-        const uint64_t begin = g_fill.begin, vb = nc_dev_nv2a_last_vblank();
-        g_fill.begin = 0;
-        g_fill.vb = fill_vblank(g_fill.vb + frame * 3 / 2);
-        g_fill.vb = vb > g_fill.vb + FILL_BEHIND * frame ? vb : g_fill.vb;
-        g_fill.begin = begin;
-    }
-#endif
     g_fill.next += g_fill.step;
     g_fill.missed_on = 0;
 }
@@ -781,7 +993,7 @@ static void fill_sent(bool fresh)
  * 890M). */
 static void fill_missed(uint64_t had, uint64_t now)
 {
-    const uint64_t most = nc_dev_nv2a_vblank_period() * 3 / 2;
+    const uint64_t most = fill_frame() * 3 / 2;
     if ((double)had >= g_fill.enough) {
         return;
     }
@@ -796,6 +1008,18 @@ static void fill_missed(uint64_t had, uint64_t now)
     g_fill.room = g_fill.room < most ? g_fill.room : most;
     g_fill.missed = 0;
     fill_lead();
+}
+
+/* Those after one that was to go on then so much later (e), or sooner */
+static void fill_move(double on, double e)
+{
+    g_fill.next += e;
+    for (unsigned i = 0; i < g_fill.nq; i++) {
+        g_fill.q[i].on += e;
+    }
+    if (g_fill.pic && g_fill.pic + g_fill.period / 2 > on) {
+        g_fill.pic += e;
+    }
 }
 
 /* A present went on at: all those after it as much later, or sooner */
@@ -815,7 +1039,7 @@ static void fill_went_on(const FillSent *s, uint64_t at)
         g_fill.period = fmax(fmin(p + e / 512, mode + mode / 250), mode - mode / 250);
         e *= g_fill.steady < 8 ? 0.5 : 0.125;
     } else {
-        if (e > 0 && g_fill.told > 8 && !s->full) {
+        if (FILL_TOLD && e > 0 && g_fill.told > 8 && !s->full) {
             /* the GPU's, or the driver's */
             const double had = s->on - (double)s->done;
             if (!s->done) {
@@ -828,24 +1052,50 @@ static void fill_went_on(const FillSent *s, uint64_t at)
         }
         g_fill.steady = 0;
     }
-    g_fill.next += e;
-    for (unsigned i = 0; i < g_fill.nq; i++) {
-        g_fill.q[i].on += e;
+    fill_move(s->on, e);
+}
+
+#if !FILL_TOLD
+/* A picture the GPU was done with goes on at the first refresh after that and
+ * its hand-over. The last one again that comes late changes nothing. */
+static void fill_taken(const FillSent *s)
+{
+    const uint64_t done = s->seen ? s->done : s->looked, pd = display_refresh();    /* (some time since the last look) */
+    const uint64_t from = (done > s->given ? done : s->given) + FILL_TAKE;
+    uint64_t at = nc_dev_nv2a_next_vsync(from);
+    while (at > from + pd) {
+        at -= pd;
     }
-    if (g_fill.pic && g_fill.pic + p / 2 > s->on) {
-        g_fill.pic += e;
+    if (at && (s->fresh || (double)at < s->on + VSYNC_MOVED)) {
+        fill_went_on(s, at);
     }
 }
 
-/* What the driver told of since, and the vblank to its place before the
- * pictures' refreshes */
+/* A new picture the GPU isn't done with by its refresh goes on at the next
+ * one, and those after it as much later, the one held back till it is taken
+ * with them */
+static void fill_behind(uint64_t now)
+{
+    for (unsigned i = 0; i < g_fill.nq && !g_fill.spread; i++) {
+        const FillSent *s = &g_fill.q[i];
+        if (s->fresh && !s->done && (double)now > s->on + FILL_TAKE && !hle_present_done(s->picture, 0)) {
+            const double e = ceil(((double)now - FILL_TAKE - s->on) / g_fill.period) * g_fill.period;
+            fill_move(s->on, e);
+            hle_present_held_later((uint64_t)e);
+            g_fill.steady = 0;
+        }
+    }
+}
+#endif
+
+/* What the driver told of since, and the vblank to its place */
 static void fill_learn(uint64_t now)
 {
     uint64_t at, next;
-    if (g_fill.spread || !FILL_TOLD) {
+    if (g_fill.spread) {
         return;
     }
-    while (g_fill.nq && hle_present_on(g_fill.q[0].id, &at)) {
+    while (FILL_TOLD && g_fill.nq && hle_present_on(g_fill.q[0].id, &at)) {
         const FillSent s = g_fill.q[0];
         if (at && (double)at > s.on + VSYNC_MOVED) {
             /* late, or told of late: the next one says */
@@ -862,67 +1112,299 @@ static void fill_learn(uint64_t now)
             fill_went_on(&s, at);
         }
     }
-    if (g_fill.steady < 3 || !g_fill.next || !g_fill.pic) {
-        return;
+    if (g_fill.steady >= 3 && g_fill.next && g_fill.pic) {
+        fill_place(g_fill.next);
     }
-    const uint64_t vb = nc_dev_nv2a_last_vblank();
-    if (vb > g_fill.vb + FILL_QUIET) {
-        /* (a still picture: the count from it would go wrong by and by. The vblank before's: this one's place is free) */
-        g_fill.pic = fill_line(vb) - g_fill.m * g_fill.step;
-        g_fill.vb = vb - nc_dev_nv2a_vblank_period();
-    }
-    const double p = g_fill.period, on = g_fill.next + round((fill_line(vb) - g_fill.next) / p) * p;
-    const double is = on - (double)vb, off = (double)g_fill.lead - is;
-    if (vb != g_fill.fed) {
-        g_fill.fed = vb;
-        g_fill.far = fabs(off) > p / 4 && g_fill.far < FILL_FAR + FILL_REST ? g_fill.far + 1 : 0;
-    }
-    /* (the short way round the refresh is this one's. Never there: the times told are the presents' own, not the
-     * display's, and the vblank stays where it is for a while) */
-    double to = g_fill.far > FILL_FAR ? is : is + fmax(fmin(off, p * 3 / 8), -p * 3 / 8);
-    while (to < 0) {
-        to += p;
-    }
-    hle_host_display_sync((uint64_t)on, (uint64_t)p, (uint64_t)to);
 }
 
 /* Waits for the GPU's end of what is on its way, no longer than nothing else
  * is due (false: none to wait for) */
 static bool fill_ended(void)
 {
-    if (!FILL_TOLD && !g_fill.spread) {
-        return false;
-    }
     for (unsigned i = 0; i < g_fill.nq; i++) {
         FillSent *s = &g_fill.q[i];
         if (s->done) {
             continue;
         }
-        const uint64_t frame = nc_dev_nv2a_vblank_period(), vb = nc_dev_nv2a_last_vblank() + frame;
+        const uint64_t frame = fill_frame(), vb = nc_dev_nv2a_last_vblank() + frame;
         const uint64_t held = hle_present_held_next(), again = g_fill.turn, new = g_fill.came + frame - FILL_REACH;
         const uint64_t was = now_ns();
         uint64_t till = again < vb ? again : vb;
         till = held && held < till ? held : till;
         till = new > was && new < till ? new : till;
+        till = g_fill.full && till > was + FILL_LOOK ? was + FILL_LOOK : till;      /* (a new one goes out as it comes) */
         const bool before = hle_present_done(s->picture, 0);
         if (!before && (was >= till || !hle_present_done(s->picture, till - was))) {
             s->looked = now_ns();
             return was < till;
         }
         s->done = now_ns();
-        s->seen = !s->full && (!before || was - s->looked < FILL_REACH);    /* (else done long before this look) */
+        s->seen = !s->full && (!before || was - s->looked < FILL_LOOK);    /* (else done long before this look) */
         if (s->seen && s->fresh) {
             fill_slow_add(&g_fill.took, s->done - s->went);
         }
-        if (g_fill.spread) {
+        if (g_fill.spread || !FILL_TOLD) {
+            const FillSent one = *s;
             g_fill.nq -= i + 1;     /* (none is told of) */
             memmove(&g_fill.q[0], &g_fill.q[i + 1], g_fill.nq * sizeof(g_fill.q[0]));
+#if !FILL_TOLD
+            if (!g_fill.spread) {
+                fill_taken(&one);
+            }
+#else
+            (void)one;
+#endif
         }
         return true;
     }
     return false;
 }
+#endif     /* FILL_REFRESHES */
+
+#ifdef __ANDROID__
+/* ---- a refresh for each picture ----
+ * Android's compositor looks once a refresh for what there is, and has it on
+ * the display 13 ms later or so. At 60 Hz a vblank's picture has one look,
+ * and the vblank its place for it to come well clear of that (nv2a.c
+ * g_disp_takes_ns). At 120 it has two, 8.3 ms apart, and a game's pictures
+ * come over about as much: on an Adreno 660, 155 of 712 of Burnout 3's at 2x
+ * went on a refresh sooner or later than their beat had them.
+ *
+ * There each says which refresh it is for (hle_present_for), as many after
+ * the last one's as their vblanks are apart (fill_line), and the compositor
+ * keeps it till then. One handed over too late for its own goes on at the
+ * first it is in time for, and those after it as late as it, as elsewhere.
+ * (One the GPU is late with is alone in that: the next are on their way by
+ * the time it's known.) The system tells when each went on
+ * (hle_present_told), and from that come the display's refreshes and what a
+ * picture needs to have its own:
+ *
+ *  - handed over `takes` before it;
+ *  - its GPU done with it no later than `behind` after the compositor's look.
+ *    From Android 13 on it takes a picture its GPU isn't done with, where
+ *    nothing but the game is new (10 ms after it was in time still, on that
+ *    phone); before that never.
+ *
+ * The lead, from a vblank to its picture's refresh, is what the slowest of
+ * late need for both, no more than the window's images allow, and the vblank
+ * keeps that far before it (fill_place). */
+#define AIM_WAY    8                /* presents on their way, at most */
+#define AIM_SURE   24               /* presents told of before the pictures have their refreshes */
+#define AIM_ODD    16               /* ... in a row off them: the display has others now */
+#define AIM_LEAST  5000000.0        /* what the lead leaves a picture to come in at least, */
+#define AIM_SPARE  1000000.0        /* ... and beyond the slowest */
+#define AIM_NEAR   300000.0         /* what the times told are off by */
+#define AIM_FORGET 3000.0           /* a present */
+typedef struct AimSent {
+    uint64_t id, vb, begin;         /* the present, its picture's vblank (0: the last one again; fill_when), */
+    uint64_t went;                  /* ... when it was handed over */
+    double on;                      /* the refresh it is for (0: any) */
+} AimSent;
+typedef struct AimOn {
+    AimSent s;
+    HlePresentTold t;
+} AimOn;
+static struct {
+    unsigned told, odd;             /* presents told of, and those in a row at no refresh of the display's */
+    double off;                     /* from its vsyncs (nc_dev_nv2a_next_vsync) to its refreshes */
+    double takes, behind;           /* (0: not known yet) */
+    double least;                   /* the least time one was handed over before its refresh and had it, of late */
+    AimSent q[AIM_WAY];
+    unsigned nq;
+    AimOn first[AIM_SURE];          /* the pictures told of before `takes` was known */
+    unsigned nfirst;
+    double said;                    /* the lead last logged */
+    unsigned says;
+} g_aim;
+
+/* The refresh nearest to t (one: any of them) */
+static double aim_near(double t, double one)
+{
+    return one + round((t - one) / g_fill.period) * g_fill.period;
+}
+
+static void aim_lead(void)
+{
+    const double frame = g_fill.m * g_fill.period, went = (double)g_fill.hand.slow;
+    const double hand = went + g_aim.takes, gpu = (double)g_fill.took.slow - fmax(g_aim.behind - AIM_SPARE, 0);
+    /* (no more than the window's images take on their way: a GPU that can't keep up has its pictures 50 ms after
+     * their vblanks, one in ten of them, and the lead for those had all the rest wait for as long) */
+    const double most = (double)g_fill.late.slow +
+                        fmax(fmin(hle_present_images() - 2.5, 2) * frame, g_aim.takes + AIM_LEAST);
+    const double want = fmin(fmax(fmax(hand, gpu) + AIM_SPARE, g_aim.takes + AIM_LEAST), most), is = (double)g_fill.lead;
+    g_fill.lead = (uint64_t)(want >= is || is - want < LEAD_DOWN ? want : is - LEAD_DOWN);
+    if (fabs(g_fill.lead - g_aim.said) > 4e6 && g_aim.says < 8) {
+        g_aim.says++;
+        g_aim.said = (double)g_fill.lead;
+        nc_log("xbased-app", "present: each picture has its refresh, %.1f ms after its vblank (%u refreshes a vblank; "
+               "handed over %.1f ms before it, the slowest %.1f after the vblank, their GPU %.1f, %.1f to spare there)",
+               g_fill.lead / 1e6, g_fill.m, g_aim.takes / 1e6, went / 1e6, g_fill.took.slow / 1e6, g_aim.behind / 1e6);
+    }
+}
+
+/* A picture went on: what it took, and whether in time (one: any of the
+ * display's refreshes) */
+static void aim_went_on(const AimSent *s, const HlePresentTold *t, double one)
+{
+    const double p = g_fill.period, on = (double)t->on, had = on - (double)s->went, spare = (double)t->spare;
+    /* the first it was in time for as it was handed over, its own at the soonest */
+    const double due = fmax(one + ceil(((double)s->went + g_aim.takes - AIM_NEAR - one) / p) * p, s->on);
+    const bool late = on > due + p / 2;
+    /* the compositor had it at its look for that one, its GPU done with it or not; or, before Android 13, not */
+    const double after = spare < 0 ? -spare : late ? on - due - spare : 0;
+    fill_slow_add(&g_fill.took, (uint64_t)fmax((spare < 0 ? fmin(on, due) : on) - spare - (double)s->vb, 0));
+    if (!late) {
+        g_aim.least = fmin(had, g_aim.least + AIM_FORGET);
+        g_aim.takes -= g_aim.takes > had ? (g_aim.takes - had) / 4 : 0;
+        g_aim.behind += after > g_aim.behind ? (after - g_aim.behind) / 4 : 0;
+    } else if (after > 0) {
+        g_aim.behind = fmin(g_aim.behind, after - AIM_NEAR);
+        g_aim.behind = fmax(g_aim.behind, 0);
+    } else if (due - (double)s->went < g_aim.least) {
+        /* (others had theirs with less: a hitch of the system's) */
+        g_aim.takes = fmin(due - (double)s->went + 2 * AIM_NEAR, g_aim.least);
+    }
+}
+
+/* A present went on */
+static void aim_told(const HlePresentTold *t, double one)
+{
+    unsigned i = 0;
+    while (i < g_aim.nq && g_aim.q[i].id != t->id) {
+        i++;
+    }
+    if (i == g_aim.nq) {
+        return;
+    }
+    const AimSent s = g_aim.q[i];
+    g_aim.nq -= i + 1;              /* (those before it never did) */
+    memmove(&g_aim.q[0], &g_aim.q[i + 1], g_aim.nq * sizeof(g_aim.q[0]));
+    const double p = g_fill.period, on = (double)t->on, e = remainder(on - one, p);
+    g_aim.odd = g_aim.told >= 8 && fabs(e) > p / 4 ? g_aim.odd + 1 : 0;
+    g_aim.told = g_aim.odd < AIM_ODD ? g_aim.told : 0;
+    g_aim.off += g_aim.told < 8 ? e / (g_aim.told + 1) : e / 8;
+    g_aim.told++;
+    if (!s.vb || s.begin != g_fill.begin) {
+        return;
+    }
+    if (g_aim.takes) {
+        aim_went_on(&s, t, one);
+        return;
+    }
+    /* (in time or not: known with what it takes. A load's hitch had one's GPU 160 ms behind the look, and all of
+     * them went without its time from there on) */
+    g_aim.least = fmin(on - (double)s.went, g_aim.least + AIM_FORGET);
+    g_aim.first[g_aim.nfirst++ % AIM_SURE] = (AimOn){ s, *t };
+}
+
+/* Whether the pictures have each its refresh: where the display has two or
+ * more a vblank, and the system tells of them */
+static bool aim_on(uint64_t now)
+{
+    if (g_fill.chain != hle_present_chain()) {
+        memset(&g_fill, 0, sizeof(g_fill));
+        g_fill.chain = hle_present_chain();
+    }
+    const uint64_t vb = nc_dev_nv2a_last_vblank(), frame = nc_dev_nv2a_vblank_period(), pd = nc_dev_nv2a_display_period();
+    const uint64_t vs = nc_dev_nv2a_next_vsync(now);
+    unsigned k = pd ? (unsigned)((frame + pd / 2) / pd) : 0;
+    if (!vs || !vb || nc_dev_nv2a_uncapped() || g_run_over || now > vb + 3 * frame || !hle_present_vsynced() || k > 8 ||
+        llabs((int64_t)(k * pd) - (int64_t)frame) > (int64_t)nc_dev_nv2a_lock_near(frame) * 5 / 4) {
+        k = 0;
+    }
+    if (!hle_present_tell(k > 1)) {
+        g_aim.nq = 0;
+        g_fill.pic = 0;             /* (a beat of its own when they have them again) */
+        g_fill.m = 0;
+        return false;
+    }
+    if (k != g_fill.m) {
+        if (fabs(g_fill.period - (double)pd) > (double)pd / 50) {
+            memset(&g_aim, 0, sizeof(g_aim));   /* another display, another mode of it */
+            memset(&g_fill.late, 0, sizeof(g_fill.late));
+            memset(&g_fill.took, 0, sizeof(g_fill.took));
+            memset(&g_fill.hand, 0, sizeof(g_fill.hand));
+            g_aim.least = 1e9;
+        }
+        g_fill.m = k;
+    }
+    g_fill.step = g_fill.period = (double)pd;
+    HlePresentTold t;
+    while (g_aim.nq && now > g_aim.q[0].went + pd && hle_present_told(&t)) {
+        aim_told(&t, (double)vs + g_aim.off);
+    }
+    if (!g_aim.takes && g_aim.told >= AIM_SURE && g_aim.least < 1e9) {
+        /* the least any had: as much less as it came before the compositor's look, where the system says when that is */
+        const double look = (double)nc_dev_nv2a_display_look(), p = g_fill.period;
+        double less = look > 0 ? fmod(g_aim.least - g_aim.off + look, p) : 0;
+        less += less < 0 ? p : 0;
+        g_aim.takes = g_aim.least - (less < p - 5 * AIM_NEAR ? less : 0);
+        const unsigned n = g_aim.nfirst;
+        for (unsigned i = n < AIM_SURE ? 0 : n - AIM_SURE; i < n; i++) {
+            aim_went_on(&g_aim.first[i % AIM_SURE].s, &g_aim.first[i % AIM_SURE].t, (double)vs + g_aim.off);
+        }
+        g_fill.pic = 0;
+        g_fill.lead = 0;
+        aim_lead();
+    }
+    if (g_aim.takes && g_fill.pic) {
+        fill_place((double)vs + g_aim.off);
+    }
+    return g_aim.takes != 0;
+}
+
+/* The present going out, with a new picture (fresh) or the last one again:
+ * the refresh it is for */
+static void aim_which(bool fresh, const HleDispLook *l)
+{
+    g_fill.next = 0;
+    if (!g_fill.m) {
+        return;
+    }
+    if (fresh) {
+        fill_new(l);
+    }
+    if (fresh && g_aim.takes && g_fill.rate < FILL_MANY) {
+        const double frame = g_fill.m * g_fill.period, to = (double)(g_fill.of + g_fill.lead);
+        double t = to;
+        if (g_fill.pic && g_fill.of <= g_fill.vb + FILL_QUIET) {
+            const double on = fmax(fill_line(g_fill.of), g_fill.pic + frame);
+            t = on < to + FILL_BEHIND * frame + g_fill.period / 2 ? on : to;
+        }
+        g_fill.next = aim_near(t, (double)nc_dev_nv2a_next_vsync(now_ns()) + g_aim.off);
+    }
+    hle_present_for(g_fill.next > 0 ? (uint64_t)(g_fill.next - g_fill.period / 2) : 0);
+}
+
+/* It went out */
+static void aim_sent(bool fresh)
+{
+    uint64_t end, took;
+    if (!g_fill.m) {
+        return;
+    }
+    hle_present_calls(hle_present_calls(0, &end, &took) - 1, &end, &took);
+    if (g_aim.nq == AIM_WAY) {
+        memmove(&g_aim.q[0], &g_aim.q[1], --g_aim.nq * sizeof(g_aim.q[0]));
+    }
+    /* too late for its own, it goes on at the first it is in time for, and those after it keep their beat as late
+     * as it (fill_went_on, elsewhere: the vblank goes back to its place bit by bit) */
+    const double behind = g_fill.next > 0 && g_aim.takes ? (double)end + g_aim.takes - AIM_NEAR - g_fill.next : 0;
+    g_fill.next += behind > 0 ? ceil(behind / g_fill.period) * g_fill.period : 0;
+    g_aim.q[g_aim.nq++] = (AimSent){ .id = hle_present_id(), .vb = fresh ? g_fill.of : 0, .begin = g_fill.begin,
+                                      .went = end, .on = g_fill.next };
+    if (fresh) {
+        if (g_fill.rate < FILL_MANY) {
+            fill_slow_add(&g_fill.hand, end - g_fill.of);
+        }
+        fill_placed();
+        if (g_aim.takes) {
+            aim_lead();
+        }
+    }
+}
 #endif
+#endif     /* PICTURES_REFRESHES */
 
 /* Desktop, the vblank not locked to the display (a variable refresh rate
  * display, G-Sync or FreeSync, or a refresh a frame isn't a whole number
@@ -964,6 +1446,28 @@ static void wait_next_frame(uint32_t seen, unsigned fill)
     hle_disp_wait_front(seen, ms);
 }
 
+/* The presenter goes before the emulation's threads from its wait for a
+ * picture till it has handed it over. A phone has them all on the few cores
+ * it keeps awake, and as one of them it waited there up to 6 ms for the
+ * others' turns to end, two or three times a second in Tomb Raider: Legend,
+ * and some of those pictures went on late. (No longer than that: threads it
+ * starts have its priority. On Windows one that wakes goes first by itself.) */
+#ifdef __ANDROID__
+void nc_win_thread_priority(int level); /* compat/linux/linux.c */
+#endif
+static void go_first(bool on)
+{
+#ifdef __ANDROID__
+    static bool is;
+    if (on != is) {
+        is = on;
+        nc_win_thread_priority(on ? 2 : 0);
+    }
+#else
+    (void)on;
+#endif
+}
+
 /* debug: XBASED_HLE_EARLY=0, every frame as it's flipped (A/B) */
 static bool early_on(void)
 {
@@ -979,6 +1483,9 @@ bool nc_present_frame(HleWindow *win)
 {
     nc_present_prepare_wait();
 #ifdef FILL_REFRESHES
+#if !FILL_TOLD
+    fill_behind(now_ns());
+#endif
     hle_present_held(now_ns());
 #endif
     count_frames();
@@ -991,7 +1498,8 @@ bool nc_present_frame(HleWindow *win)
     const uint64_t key = ((uint64_t)fxaa | (uint64_t)upscale << 1 | (uint64_t)g_dbg.average << 4 |
                           (uint64_t)g_widescreen << 5 | (uint64_t)(g_down == 4 ? 3 : g_down) << 6 |
                           (uint64_t)(uint32_t)g_aspect << 8 | (uint64_t)(uint32_t)(g_overscan + 64) << 16 |
-                          (uint64_t)(nc_dev_nv2a_av_mode() >> 16) << 40 | (uint64_t)nc_dev_nv2a_av_title() << 56) ^
+                          (uint64_t)(nc_dev_nv2a_av_mode() >> 16) << 40 | (uint64_t)nc_dev_nv2a_av_title() << 56 |
+                          (uint64_t)hle_pbd_shape_drawn() << 58) ^
                          crops() << 24;
     /* A display that shows each frame as it comes, and a GPU behind the
      * flips: each one taken as it's written, to queue right behind it
@@ -999,6 +1507,9 @@ bool nc_present_frame(HleWindow *win)
      * has a refresh to be done in, and goes out by the vsyncs. */
     const bool locked = nc_dev_nv2a_vblank_locked();
     bool as_they_come = !locked || nc_dev_nv2a_vblank_timed(), send = false;
+#ifdef __ANDROID__
+    as_they_come = true;                            /* (the vblank has its place for it: nv2a.c g_disp_takes_ns) */
+#endif
     HleDispLook look;
     bool fresh = hle_present_front_new(&look);
     const uint32_t fronts = look.fronts;            /* (one coming meanwhile ends the wait) */
@@ -1006,16 +1517,25 @@ bool nc_present_frame(HleWindow *win)
     unsigned fill = 0;
 #ifdef FILL_REFRESHES
     fill = fill_refreshes(now_ns());
-    by_vsync &= !(FILL_TOLD && fill);
-#ifndef XBASED_UWP
+    by_vsync &= !fill;
     nc_dev_nv2a_display_filled(fill != 0);
-#endif
     hle_present_set_repeats(fill);
     if (fill) {
         as_they_come = true;
         fill_learn(now_ns());
         send = fill_due(now_ns(), fresh, &look);
     }
+#if !FILL_TOLD
+    const uint64_t on = nc_dev_nv2a_next_vsync(now_ns());
+    if (!fill && on) {
+        hle_host_display_sync(on, display_refresh(), COME_AFTER);   /* (a picture as it comes, midway between two) */
+    }
+#endif
+#endif
+#ifdef __ANDROID__
+    const bool aim = aim_on(now_ns());
+    by_vsync &= !aim;
+    nc_dev_nv2a_display_filled(aim);
 #endif
     hle_disp_early_after(!by_vsync && early_on() && !hle_present_each_refresh() ? 1000000 : 0);
     hle_present_by_vsync(by_vsync);
@@ -1038,6 +1558,7 @@ bool nc_present_frame(HleWindow *win)
             return true;
         }
 #endif
+        go_first(true);
         if (as_they_come) {
             wait_next_frame(fronts, fill);
         } else {
@@ -1059,6 +1580,12 @@ bool nc_present_frame(HleWindow *win)
             nc_dev_nv2a_display_came(look.came_ns);
         }
     }
+#ifdef __ANDROID__
+    if (as_they_come && locked && fresh) {
+        nc_dev_nv2a_display_came(look.came_ns);
+    }
+    aim_which(fresh, &look);
+#endif
 #ifdef FILL_REFRESHES
     if (fill) {
         fresh = hle_present_front_new(&look);
@@ -1066,6 +1593,7 @@ bool nc_present_frame(HleWindow *win)
         hle_present_keep(!fresh);
     }
 #endif
+    hle_pbd_shape_look(g_aspect == NC_ASPECT_AUTO && nc_dev_nv2a_av_title() == 1);
     HleFitIn in = {.ww = (float)ww, .wh = (float)wh};
     HleFit fit = HLE_FIT_WINDOW;
     if (hle_present_frame(&fw, &fh)) {
@@ -1088,20 +1616,19 @@ bool nc_present_frame(HleWindow *win)
         fill_sent(fresh);
     }
 #endif
+#ifdef __ANDROID__
+    aim_sent(fresh);
+#endif
+    go_first(false);
     if (fresh) {
         g_fresh_ns = g_presented_ns;
     }
-#ifdef XBASED_UWP
-    if (fronts != g_fronts) {
-        g_fronts = fronts;
-        nc_vsync_presented(now_ns());   /* a new frame's (its lead after its vblank) */
-    }
-#endif
     return true;
 }
 
 void nc_present_run_end(void)
 {
+    go_first(false);
     g_run_over = true;
 }
 
@@ -1122,7 +1649,4 @@ void nc_present_run_reset(void)
     g_tween_t0 = 0;
     g_shape = ~0ull;
     g_presented_ns = g_fresh_ns = g_turn_ns = 0;
-#ifdef XBASED_UWP
-    g_fronts = 0;
-#endif
 }

@@ -2,11 +2,13 @@
 
 xbased lists a game's patches under **Games > (a game) > Mods & patches**, each
 one switched on or off for that game; they apply when the game starts. They
-come from two places:
+come from two places, each with its section there:
 
-- `mods/` beside the executable: the ones xbased ships (this folder).
-- `mods/` in your data folder (`~/.local/share/xbased/mods` on Linux, beside
-  the executable on Windows): your own. Put patches you download there.
+- Patch database: `mods/` beside the executable, the ones xbased ships (this
+  folder).
+- Added patches: `mods/` in your data folder (`~/.local/share/xbased/mods` on
+  Linux, beside the executable on Windows), your own. Put patches you
+  download there.
 
 ```
 mods/
@@ -80,6 +82,11 @@ never tested here or by their authors on every release. Two version lines
 were corrected (Half-Life 2's title ID, written with seven digits, and
 NASCAR Thunder 2002's, after the word TitleID), and six patches for no
 retail disc were left out (prototypes, Chihiro, the dashboards).
+
+Three came later: X-Men Legends without its limit of 49 frames a second (by
+bhdeveloper1, for its North American release and the one in French and
+German), and Far Cry Instincts' 60 fps patch for the European releases it
+fits. Their games run at the same speed with them.
 
 ## Mods (`mod.txt`, `files/`)
 

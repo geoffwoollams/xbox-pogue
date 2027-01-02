@@ -97,6 +97,8 @@ typedef struct HleFlipqFrame {
     uint32_t id, at;
     int64_t ns;
     unsigned left_out;                  /* frames before it, never shown */
+    bool before;                        /* the flip is for the one after it, */
+    int64_t for_ns;                     /* ... swapped then (0: not yet) */
 } HleFlipqFrame;
 
 static inline bool hle_flipq_take(HleFlipq *q, uint32_t start, bool own, bool lead, HleFlipqFrame *f)
@@ -119,6 +121,8 @@ static inline bool hle_flipq_take(HleFlipq *q, uint32_t start, bool own, bool le
         f->at = tail + f->left_out;
         f->id = q->id[f->at % HLE_FLIPQ_N];
         f->ns = q->ns[f->at % HLE_FLIPQ_N];
+        f->before = own || (lead && f->left_out + 1 < n && pa[f->left_out + 1] == start);
+        f->for_ns = own ? 0 : q->ns[(f->at + f->before) % HLE_FLIPQ_N];
         if (__atomic_compare_exchange_n(&q->tail, &tail, f->at + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             return true;
         }
@@ -126,7 +130,7 @@ static inline bool hle_flipq_take(HleFlipq *q, uint32_t start, bool own, bool le
 }
 
 /* The newest frame whose flip came before it, and those before it, out. */
-static inline bool hle_flipq_take_flipped(HleFlipq *q, uint32_t *id)
+static inline bool hle_flipq_take_flipped(HleFlipq *q, HleFlipqFrame *f)
 {
     uint32_t tail = hle_flipq_tail(q), take;
     do {
@@ -140,7 +144,11 @@ static inline bool hle_flipq_take_flipped(HleFlipq *q, uint32_t *id)
         if (take == head) {
             return false;
         }
-        *id = q->id[take % HLE_FLIPQ_N];
+        f->left_out = take - tail;
+        f->at = take;
+        f->id = q->id[take % HLE_FLIPQ_N];
+        f->ns = f->for_ns = q->ns[take % HLE_FLIPQ_N];
+        f->before = false;
     } while (!__atomic_compare_exchange_n(&q->tail, &tail, take + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     return true;
 }

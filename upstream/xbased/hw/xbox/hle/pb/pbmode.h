@@ -37,22 +37,19 @@ void hle_pb_put(void);
  * *to: where that begin's word is in the push buffer, 0 with nothing between. */
 uint32_t hle_pb_next_begin(uint32_t prim, uint32_t cload, uint32_t *to);
 /* pbdraw.c: a frame swapped went to the display (its flip), for the frame
- * latency (pbmode.c fl_hold). Any thread. */
-void hle_pb_frame_flipped(void);
-/* pbdraw.c, at a flip of the guest's (its vblank ISR's, the vCPU thread):
- * frame (the frames swapped counting it) shown, swapped (its
- * FLIP_INCREMENT_WRITE decoded) at swap_ns: what a hold cost (pbmode.c) */
-void hle_pb_frame_shown(uint32_t frame, int64_t swap_ns);
+ * latency (pbmode.c): frame, the frames swapped counting it; before, the flip
+ * is for the next one (flipq.h); swap_ns, the FLIP_INCREMENT_WRITE of the one
+ * it is for decoded (0: not yet, it is drawn). Any thread. */
+void hle_pb_frame_flipped(uint32_t frame, bool before, int64_t swap_ns);
+/* The next frame is on its way to its flip: being drawn, or waiting for the
+ * flip (FLIP_STALL) for less than ns so far. Any thread. */
+bool hle_pb_frame_coming(int64_t ns);
 /* pbdraw.c, at a flip of the guest's: it runs in a software trap's handler
  * (the decoder waits for it, its interrupt not cleared yet or PGRAPH's FIFO
  * access not back); the flip came before its frame's FLIP_INCREMENT_WRITE
  * (the read counter has caught up with the write one). */
 bool hle_pb_in_trap(void);
 bool hle_pb_flip_ahead(void);
-/* The title that boots (native/dev/nv2a.c nc_dev_nv2a_title_pace): its id
- * and its certificate's title, for what the frame latency hold does
- * differently for it (pbmode.c). */
-void hle_pb_title(uint32_t title_id, const char *name);
 /* The guest is writing DMA_PUT = put (its vCPU thread), before the register
  * holds it: the report scout reads what it pushed (mem/barrier.h
  * hle_barrier_report_pushed) before the decoder can. */
@@ -77,12 +74,22 @@ void hle_pb_display_fb(uint32_t pa);
 /* AvSendTVEncoderOption's AV_OPTION_BLANK_SCREEN (any thread): the output
  * black while on, whatever the display scans out (hle_pbd_blank). */
 void hle_pb_display_blank(bool on);
-/* The vblank thread, each vblank: when the title hasn't flipped for a while,
- * the decode thread looks whether the CPU changed the frame on screen
- * (hle_pbd_scanout). */
+/* The vblank thread, each vblank, before the title hears of it: the overlay's
+ * new picture is shown (hle_pb_overlay_changed), and when the title hasn't
+ * flipped for a while, the decode thread looks whether the CPU changed the
+ * frame on screen (hle_pbd_scanout). */
 void hle_pb_vblank(void);
 /* The guest wrote PVIDEO's BUFFER (show: the overlay the registers
- * describe) or STOP (hidden); any thread, the decode thread applies it. */
+ * describe) or STOP (hidden); any thread, the decode thread applies it.
+ *
+ * The NV2A takes a buffer up at the next vblank, and so it's shown here. Its
+ * picture is taken as it's written, though: Far Cry Instincts decodes a movie
+ * into the one buffer the overlay is showing, and taken at the vblank it was
+ * caught half written now and then, with the picture before in its other half.
+ * That title also writes BUFFER 149 000 times a second while it waits for the
+ * movie's next picture. Each write taken and shown was a frame, as many as the
+ * decoder could make, over a thousand a second: the same buffer is taken once
+ * a vblank, by the first write after it. */
 void hle_pb_overlay_changed(bool show);
 /* The guest wrote PFIFO CACHE1's DMA_SUBROUTINE (any thread): the decoder
  * takes it before its next branch or method. */

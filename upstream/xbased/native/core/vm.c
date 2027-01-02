@@ -73,6 +73,8 @@ static bool g_moving;                   /* blocks of RAM moving (grp_move_out): 
  * had locked, no free block of RAM then): nc_vm_grp_retry */
 static uint32_t g_pend[32];
 static unsigned g_npend;
+static bool g_pend_over;        /* one found no place there: all of RAM looked through (nc_vm_grp_retry) */
+static bool g_no_room;          /* grp_repack's last: no block of RAM free, nor to be made so */
 /* the group layer's log lines and its retry's clock, per run (nc_vm_end) */
 static unsigned g_misfit_logged, g_repacked_logged, g_split_logged;
 static uint64_t g_retry_last;
@@ -82,42 +84,147 @@ static bool grp_on(void)
     return g_nc_grp > 1;
 }
 
-/* Host page hb as its guest pages want it now. */
-/* per guest page, its window view while its host page isn't one block, or is
- * closed for guest pages not mapped (nc_vm_grp_win) */
-static uint32_t *g_win;
+/* The guest pages' own views: RAM mapped g_nc_grp times more, one after the
+ * other at vm->own, the k-th for the k-th guest page of every host page and
+ * protected for it alone. There a page of RAM faults for what is its own, as
+ * on a 4 KiB host, whatever its neighbours. SSX Tricky decodes its film into
+ * the frame buffer, whose pages are tracked one by one: three stores in four
+ * were made by the host, 100,000 a picture, and on a Mac the film stood
+ * still (#962). A page's view opens at its first access there; a page never
+ * used there costs its changes of state nothing. */
+/* per RAM page: OWN_ON | the PROT_* its own view has, 0 not used yet (none);
+ * under g_prot_mu */
+#define OWN_ON 0x80
+static uint8_t *g_own_prot;
+/* per guest page: nc_vm_grp_own */
+static uint64_t *g_own_at;
 
-const uint32_t *nc_vm_grp_win(void)
+const uint64_t *nc_vm_grp_own(void)
 {
-    return g_win;
+    return g_own_at;
 }
 
-uint32_t nc_vm_grp_win_at(uint64_t va)
+uint64_t nc_vm_grp_own_at(uint64_t va)
 {
-    return g_win && va < (1ull << 32) ? __atomic_load_n(&g_win[va / NC_PAGE], __ATOMIC_RELAXED) : 0;
+    return g_own_at && va < (1ull << 32) ? __atomic_load_n(&g_own_at[va / NC_PAGE], __ATOMIC_RELAXED) : 0;
 }
 
-/* the window table's entries for host page hb: misfit (or closed for its
- * pages not mapped), each page's view where it is RAM open to loads and
- * stores; else none */
-static void win_set(const NcVm *vm, uint32_t hb, bool misfit)
+/* RAM page p's own view, and the host page it is in */
+static uint8_t *own_at(const NcVm *vm, uint32_t p)
 {
-    if (!g_win) {
+    return vm->own + (uint64_t)(p % g_nc_grp) * vm->own_len + (uint64_t)p * NC_PAGE;
+}
+
+static void *own_page(const NcVm *vm, uint32_t p)
+{
+    return own_at(vm, p) - (p % g_nc_grp) * NC_PAGE;
+}
+
+/* the table's entries for guest host page hb */
+static void own_set(const NcVm *vm, uint32_t hb)
+{
+    if (!vm->own) {
         return;
     }
-    const uint32_t vp0 = hb * g_nc_grp;
-    for (uint32_t i = 0; i < g_nc_grp; i++) {
-        const uint32_t e = __atomic_load_n(&vm->pte[vp0 + i], __ATOMIC_ACQUIRE), pa = e & ~(NC_PAGE - 1);
-        const uint32_t rw = PROT_READ | PROT_WRITE;
-        const uint32_t w = misfit && (e & NC_PTE_VALID) && pa < vm->ram_size &&
-                                   (__atomic_load_n(&g_hw[vp0 + i], __ATOMIC_ACQUIRE) & rw) == rw
-                               ? NC_CONTIG_WINDOW + pa : 0;
-        if (__atomic_load_n(&g_win[vp0 + i], __ATOMIC_RELAXED) != w) {
-            __atomic_store_n(&g_win[vp0 + i], w, __ATOMIC_RELEASE);
+    for (uint32_t vp = hb * g_nc_grp; vp < (hb + 1) * g_nc_grp; vp++) {
+        const uint32_t e = __atomic_load_n(&vm->pte[vp], __ATOMIC_ACQUIRE);
+        uint64_t at = 0;
+        if ((e & NC_PTE_VALID) && e / NC_PAGE < vm->ram_size / NC_PAGE) {
+            at = ((uintptr_t)own_at(vm, e / NC_PAGE) - (uintptr_t)vm->base) / NC_PAGE;
+            at |= guest_ro(vp * NC_PAGE) ? 0 : 1ull << NC_OWN_STORE;
+        }
+        if (__atomic_load_n(&g_own_at[vp], __ATOMIC_RELAXED) != at) {
+            __atomic_store_n(&g_own_at[vp], at, __ATOMIC_RELEASE);
         }
     }
 }
 
+/* prot over the own views, those in use, of RAM pages [page, page + n): the
+ * pages at the same place of their host pages are one after the other in
+ * one view */
+static void own_protect(const NcVm *vm, uint32_t page, uint32_t n, int prot)
+{
+    const uint32_t g = g_nc_grp, ram = vm->ram_size / NC_PAGE, end = page + n < ram ? page + n : ram;
+    const uint8_t want = (uint8_t)(OWN_ON | prot);
+    for (uint32_t k = 0; vm->own && k < g && page + k < end; k++) {
+        uint32_t run = 0;
+        for (uint32_t p = page + k;; p += g) {
+            if (p < end && g_own_prot[p] && g_own_prot[p] != want) {
+                g_own_prot[p] = want;
+                run++;
+                continue;
+            }
+            if (run) {
+                mprotect(own_page(vm, p - run * g), (size_t)run << g_hshift, prot);
+                run = 0;
+            }
+            if (p >= end) {
+                break;
+            }
+        }
+    }
+}
+
+/* prot for page p's own view alone; false: the host couldn't */
+static bool own_give(const NcVm *vm, uint32_t p, int prot)
+{
+    if (g_own_prot[p] == (OWN_ON | prot)) {
+        return true;
+    }
+    const bool ok = !mprotect(own_page(vm, p), (size_t)1 << g_hshift, prot);
+    g_own_prot[p] = ok ? (uint8_t)(OWN_ON | prot) : 0;
+    return ok;
+}
+
+int nc_vm_own_fault(NcVm *vm, const void *host)
+{
+    const uint64_t pa = nc_vm_own_pa(vm, host);
+    if (pa == UINT64_MAX) {
+        return 0;
+    }
+    const uint32_t p = (uint32_t)(pa / NC_PAGE);
+    pthread_mutex_lock(&g_prot_mu);         /* (against its state changing: prot_views) */
+    const int prot = g_na && g_na[p] ? PROT_NONE : vm->wp[p] == NC_WP_CLEAN ? PROT_READ : PROT_READ | PROT_WRITE;
+    const int r = g_own_prot[p] == (OWN_ON | prot) ? 2 : own_give(vm, p, prot) ? 1 : 0;
+    pthread_mutex_unlock(&g_prot_mu);
+    return r;                               /* (0 for a view it couldn't open: the host makes the access) */
+}
+
+bool nc_vm_own_open(NcVm *vm, const void *host)
+{
+    const uint64_t pa = nc_vm_own_pa(vm, host);
+    if (pa == UINT64_MAX) {
+        return false;
+    }
+    const uint32_t p = (uint32_t)(pa / NC_PAGE);
+    pthread_mutex_lock(&g_prot_mu);
+    /* (closed meanwhile for an image newer than memory: so it stays, the store faults again) */
+    const bool ok = (g_na && g_na[p]) || own_give(vm, p, PROT_READ | PROT_WRITE);
+    pthread_mutex_unlock(&g_prot_mu);
+    return ok;
+}
+
+static void own_init(NcVm *vm)
+{
+    const size_t len = vm->ram_size, all = len * g_nc_grp;
+    uint8_t *at = mmap(NULL, all, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    bool ok = at != MAP_FAILED;
+    for (unsigned k = 0; ok && k < g_nc_grp; k++) {
+        ok = mmap(at + k * len, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, vm->ram_fd, 0) != MAP_FAILED;
+    }
+    if (!ok || mprotect(at, all, PROT_NONE)) {
+        nc_log("xbased-native", "vm: no room for the guest pages' own views (%s): every access a neighbour's "
+               "protection stops made by the host", strerror(errno));
+        if (at != MAP_FAILED) {
+            munmap(at, all);
+        }
+        return;
+    }
+    vm->own = at;
+    vm->own_len = (uint32_t)len;
+}
+
+/* Host page hb as its guest pages want it now. */
 static void blk_make(NcVm *vm, uint32_t hb)
 {
     const uint32_t hsz = 1u << g_hshift, vp0 = hb * g_nc_grp;
@@ -137,16 +244,15 @@ static void blk_make(NcVm *vm, uint32_t hb)
         prot &= __atomic_load_n(&g_hw[vp0 + i], __ATOMIC_ACQUIRE);
     }
     fit &= any && !(base & (hsz - 1)) && (uint64_t)base + hsz <= nc_vm_backing(vm);
+    own_set(vm, hb);
     /* a guest page not mapped: onto RAM kept for this host page (an access
      * there reaches pages no one else has), else every access faults (its
      * faults are the guest's) */
-    bool shut = false;
     for (uint32_t i = 0; fit && holes && i < g_nc_grp; i++) {
         const uint32_t p = base / NC_PAGE + i;
         if ((holes >> i & 1) && (base >= vm->ram_size || g_owner[base >> g_hshift] != hb + 1 ||
                                  !__atomic_load_n(&g_slack[p], __ATOMIC_ACQUIRE))) {
             prot = PROT_NONE;
-            shut = true;
         }
     }
     uint8_t *at = vm->base + ((uint64_t)hb << g_hshift);
@@ -158,7 +264,6 @@ static void blk_make(NcVm *vm, uint32_t hb)
             g_bpa[hb] = 0;
         }
         g_bprot[hb] = PROT_NONE;
-        win_set(vm, hb, any);
         if (any && !g_moving) {
             __atomic_fetch_add(&g_nc_grp_misfit, 1, __ATOMIC_RELAXED);
             bool have = false;
@@ -172,6 +277,9 @@ static void blk_make(NcVm *vm, uint32_t hb)
                     have = true;
                 }
             }
+            if (!have) {
+                __atomic_store_n(&g_pend_over, true, __ATOMIC_RELEASE);
+            }
             if (g_misfit_logged++ < 8) {
                 nc_log("xbased-native", "vm: guest %08x..%08x aren't one block of RAM: its accesses made by the host "
                        "(first 8 logged)", hb << g_hshift, ((hb + 1) << g_hshift) - 1);
@@ -179,10 +287,6 @@ static void blk_make(NcVm *vm, uint32_t hb)
         }
         return;
     }
-    /* closed for the pages not mapped alone (RAM ran short and those kept for
-     * it were given back: a thread's stack's top page, say), its own pages
-     * have their views, as a misfit's do */
-    win_set(vm, hb, shut);
     if (g_bpa[hb] != base + 1) {
         if (mmap(at, hsz, prot, MAP_SHARED | MAP_FIXED, vm->ram_fd, base) != at) {
             nc_log("xbased-native", "vm: map of guest %08x onto RAM %08x failed: %s", hb << g_hshift, base,
@@ -269,8 +373,9 @@ static bool grp_init(NcVm *vm)
     g_bprot = calloc(blocks, 1);
     g_bbusy = calloc(blocks, 1);
     g_bhot = calloc(blocks, 1);
-    g_win = calloc((1ull << 32) / NC_PAGE, sizeof(*g_win));     /* (4 MiB, its pages taken as used) */
-    if (!g_hw || !g_bpa || !g_bprot || !g_bbusy || !g_bhot || !g_win) {
+    g_own_at = calloc((1ull << 32) / NC_PAGE, sizeof(*g_own_at));   /* (8 MiB, its pages taken as used) */
+    g_own_prot = calloc(vm->ram_size / NC_PAGE, 1);
+    if (!g_hw || !g_bpa || !g_bprot || !g_bbusy || !g_bhot || !g_own_at || !g_own_prot) {
         return false;
     }
     g_nc_grp = grp;
@@ -464,36 +569,70 @@ static void grp_freed(NcVm *vm, uint32_t pa, uint32_t pages)
     }
 }
 
+static uint32_t alloc_phys_ex(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32_t align, bool top_down);
+static uint32_t smallest_run(const NcVm *vm, uint32_t first, uint32_t last, uint32_t want, uint32_t *run);
+static bool grp_repack(NcVm *vm, uint32_t hb, bool known_too);
+static uint32_t grp_gather(NcVm *vm, uint32_t not_hb);
+
+/* The pages kept for host page hb, whose block of RAM is at base, for its
+ * guest pages [off, off + len): false if one of them is someone's */
+static bool grp_take_kept(NcVm *vm, uint32_t hb, uint32_t base, uint32_t off, uint32_t len)
+{
+    if ((uint64_t)base + (1u << g_hshift) > vm->ram_size) {
+        return false;
+    }
+    const uint32_t p0 = (base + off) / NC_PAGE, p1 = (base + off + len) / NC_PAGE;
+    for (uint32_t p = p0; p < p1; p++) {
+        if (vm->page_used[p] && (!g_slack[p] || g_owner[base >> g_hshift] != hb + 1)) {
+            return false;
+        }
+    }
+    for (uint32_t p = p0; p < p1; p++) {
+        g_nslack -= g_slack[p];
+        g_slack[p] = 0;
+        vm->page_used[p] = 1;
+    }
+    return true;
+}
+
+/* Any free pages: len of them in one run, or fewer (a page at the least).
+ * The console backs a commit with any pages; refused for want of a run, a
+ * title found no memory with hundreds of KiB free. */
+static uint32_t grp_any_pages(NcVm *vm, uint32_t len, uint32_t *piece)
+{
+    for (;; len = nc_align_up(len / 2, NC_PAGE)) {
+        uint32_t run;
+        if (len <= NC_PAGE || smallest_run(vm, 0, vm->ram_size / NC_PAGE, len / NC_PAGE, &run) != UINT32_MAX) {
+            *piece = len;
+            return nc_vm_alloc_phys(vm, len, 0, vm->ram_size);
+        }
+    }
+}
+
 /* RAM for guest [va, va + len) that keeps its host pages whole: *piece of
  * it from va, at the address returned. A host page some of whose pages are
- * mapped takes the pages kept for it; whole free blocks of RAM otherwise,
- * their pages before va and past the end kept. With none, any pages (the
- * host page then faults, its accesses made by the host). */
+ * mapped takes the pages kept for it, moved to a free block of RAM first if
+ * it has none; whole free blocks of RAM otherwise, their pages before va and
+ * past the end kept, a block made free by moving the pages of host pages in
+ * pieces out of it if there is none (grp_gather); then the pages kept for
+ * others given back for one. With none, any pages (the host page then
+ * faults, its accesses made by the host, until nc_vm_grp_retry packs it). */
 uint32_t nc_vm_alloc_phys_va(NcVm *vm, uint32_t va, uint32_t len, uint32_t *piece)
 {
-    const uint32_t hsz = 1u << g_hshift, off = va & (hsz - 1);
+    const uint32_t hsz = 1u << g_hshift, off = va & (hsz - 1), hb = va >> g_hshift;
     const uint32_t in_block = hsz - off < len ? hsz - off : len;
     uint32_t base;
     bool any;
-    const bool fits = blk_base(vm, va >> g_hshift, &base, &any);
+    const bool fits = blk_base(vm, hb, &base, &any);
     if (any) {
-        if (fits) {
-            bool ok = (uint64_t)base + hsz <= vm->ram_size;
-            for (uint32_t p = (base + off) / NC_PAGE; ok && p < (base + off + in_block) / NC_PAGE; p++) {
-                ok = !vm->page_used[p] || g_slack[p];
-            }
-            if (ok) {
-                for (uint32_t p = (base + off) / NC_PAGE; p < (base + off + in_block) / NC_PAGE; p++) {
-                    g_nslack -= g_slack[p];
-                    g_slack[p] = 0;
-                    vm->page_used[p] = 1;
-                }
-                *piece = in_block;
-                return base + off;
-            }
-        }
         *piece = in_block;
-        return nc_vm_alloc_phys(vm, in_block, 0, vm->ram_size);
+        if (fits && grp_take_kept(vm, hb, base, off, in_block)) {
+            return base + off;
+        }
+        if (grp_repack(vm, hb, false) && blk_base(vm, hb, &base, &any) && grp_take_kept(vm, hb, base, off, in_block)) {
+            return base + off;
+        }
+        return grp_any_pages(vm, in_block, piece);
     }
     /* the host pages from va's that nothing maps yet, up to the end */
     uint32_t blocks = 0;
@@ -508,16 +647,20 @@ uint32_t nc_vm_alloc_phys_va(NcVm *vm, uint32_t va, uint32_t len, uint32_t *piec
     }
     for (uint32_t n = blocks; n; n /= 2) {
         /* (from the top, as virtual memory goes: nc_vm_alloc_phys_top) */
-        uint32_t got = nc_vm_alloc_phys_ex(vm, n * hsz, 0, vm->ram_size, hsz, true);
-        if (got == UINT32_MAX && n == 1 && grp_unslack(vm)) {
-            got = nc_vm_alloc_phys_ex(vm, hsz, 0, vm->ram_size, hsz, true);
+        uint32_t got = alloc_phys_ex(vm, n * hsz, 0, vm->ram_size, hsz, true);
+        if (got == UINT32_MAX && n == 1) {
+            got = grp_gather(vm, UINT32_MAX);
+            if (got == UINT32_MAX && grp_unslack(vm)) {
+                got = alloc_phys_ex(vm, hsz, 0, vm->ram_size, hsz, true);
+                got = got == UINT32_MAX ? grp_gather(vm, UINT32_MAX) : got;
+            }
         }
         if (got == UINT32_MAX) {
             continue;
         }
         const uint32_t take = n * hsz - off < len ? n * hsz - off : len;
         for (uint32_t k = 0; k < n; k++) {
-            g_owner[(got >> g_hshift) + k] = (va >> g_hshift) + k + 1;
+            g_owner[(got >> g_hshift) + k] = hb + k + 1;
         }
         for (uint32_t p = got / NC_PAGE; p < (got + n * hsz) / NC_PAGE; p++) {
             const uint32_t o = p * NC_PAGE - got;
@@ -529,8 +672,7 @@ uint32_t nc_vm_alloc_phys_va(NcVm *vm, uint32_t va, uint32_t len, uint32_t *piec
         *piece = take;
         return got + off;
     }
-    *piece = in_block;
-    return nc_vm_alloc_phys(vm, in_block, 0, vm->ram_size);
+    return grp_any_pages(vm, in_block, piece);
 }
 #endif
 
@@ -760,6 +902,11 @@ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
     }
     vm->phys = phys;
 #endif
+#ifdef NC_VM_GROUPS
+    if (grp_on()) {
+        own_init(vm);
+    }
+#endif
 
     /* The contiguous window: VA 0x80000000 + pa for all of RAM. And the
      * NV2A's BAR1 aperture at 0xF0000000, another view of RAM, where D3D's
@@ -894,6 +1041,9 @@ NcVmDma nc_vm_dma;
 
 static void prot_views(NcVm *vm, uint32_t page, uint32_t n, int prot)
 {
+#ifdef NC_VM_GROUPS
+    own_protect(vm, page, n, prot);
+#endif
     guest_protect(vm, NC_CONTIG_WINDOW + page * NC_PAGE, (size_t)n * NC_PAGE, prot);
     if (page < vm->ram_size / NC_PAGE) {    /* (the hidden memory has no GPU view) */
         guest_protect(vm, NC_GPU_WINDOW + page * NC_PAGE, (size_t)n * NC_PAGE, prot);
@@ -1126,6 +1276,11 @@ static void guest_ro_set(NcVm *vm, uint32_t va, uint32_t len, bool ro)
             for (uint64_t r = p; r < q; r += NC_PAGE) {
                 __atomic_store_n(&g_ro[r / NC_PAGE], 0, __ATOMIC_RELEASE);
             }
+#ifdef NC_VM_GROUPS
+            for (uint64_t hb = p >> g_hshift; hb <= (q - 1) >> g_hshift; hb++) {
+                own_set(vm, (uint32_t)hb);      /* (stores there again) */
+            }
+#endif
         }
         p = q;
     }
@@ -1321,7 +1476,7 @@ static bool relocate(NcVm *vm, uint32_t q, uint32_t to)
         nc_vm_dma.wait(a > b ? a : b);
     }
     const uint32_t va = vm->rmap[q];
-    memcpy(vm->ram + (size_t)to * NC_PAGE, vm->ram + (size_t)q * NC_PAGE, NC_PAGE);
+    memcpy(vm->phys + (size_t)to * NC_PAGE, vm->phys + (size_t)q * NC_PAGE, NC_PAGE);
     vm->page_used[to] = 1;
     if (!nc_vm_map(vm, va, to * NC_PAGE, NC_PAGE)) {
         vm->page_used[to] = 0;
@@ -1339,6 +1494,88 @@ static bool relocate(NcVm *vm, uint32_t q, uint32_t to)
 }
 
 #ifdef NC_VM_GROUPS
+/* The next free page a moved one can go to, looking down from RAM page p
+ * (itself left out) past block not_b's; UINT32_MAX if there is none. */
+static uint32_t grp_free_below(const NcVm *vm, uint32_t p, uint32_t not_b)
+{
+    while (p-- > 0) {
+        if (p / g_nc_grp == not_b) {
+            p = not_b * g_nc_grp;
+        } else if (takes_move(vm, p)) {
+            return p;
+        }
+    }
+    return UINT32_MAX;
+}
+
+/* A block of RAM made free by moving the fewest pages out of it, all of them
+ * pages of host pages in pieces (none is made worse by it; not host page
+ * not_hb's), to free pages in other blocks: its address, its pages used;
+ * UINT32_MAX if there is none. */
+static uint32_t grp_gather(NcVm *vm, uint32_t not_hb)
+{
+    const uint32_t g = g_nc_grp, pages = vm->ram_size / NC_PAGE / g * g;
+    /* (a block's worth of free pages at the least, its own and those the
+     * pages in it go to) */
+    uint32_t free_all = 0;
+    for (uint32_t p = pages; free_all < g && (p = grp_free_below(vm, p, UINT32_MAX)) != UINT32_MAX;) {
+        free_all++;
+    }
+    if (free_all < g) {
+        return UINT32_MAX;
+    }
+    uint32_t best = UINT32_MAX, best_used = g;
+    for (uint32_t b = pages / g; b-- > 0 && best_used > 1;) {
+        uint32_t used = 0;
+        for (uint32_t p = b * g; p < (b + 1) * g && used < best_used; p++) {
+            uint32_t base;
+            bool any;
+            if (vm->page_used[p]) {
+                used += !g_slack[p] && movable(vm, p) && vm->rmap[p] >> g_hshift != not_hb &&
+                                !blk_base(vm, vm->rmap[p] >> g_hshift, &base, &any) ? 1 : g;
+            }
+        }
+        if (used < best_used) {
+            best = b;
+            best_used = used;
+        }
+    }
+    if (best == UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    uint32_t room = 0;
+    for (uint32_t p = pages; room < best_used && (p = grp_free_below(vm, p, best)) != UINT32_MAX;) {
+        room++;
+    }
+    if (room < best_used) {
+        return UINT32_MAX;
+    }
+    for (uint32_t p = best * g; p < (best + 1) * g; p++) {
+        if (!vm->page_used[p]) {
+            continue;
+        }
+        /* (to a block with the fewest free pages: those with more stay for the next) */
+        uint32_t to = UINT32_MAX, to_free = g + 1;
+        for (uint32_t q = pages; to_free > 1 && (q = grp_free_below(vm, q, best)) != UINT32_MAX;) {
+            uint32_t n = 1;
+            const uint32_t at = q;
+            while (q % g) {
+                n += takes_move(vm, --q);
+            }
+            if (n < to_free) {
+                to = at;
+                to_free = n;
+            }
+        }
+        if (to == UINT32_MAX || !relocate(vm, p, to)) {
+            return UINT32_MAX;                  /* (what moved so far stays moved: still correct) */
+        }
+    }
+    memset(vm->page_used + best * g, 1, g);
+    g_owner[best] = 0;
+    return best * g * NC_PAGE;
+}
+
 /* A guest host page whose pages aren't one block of RAM (a state saved on a
  * 4 KiB host, pages moved for a contiguous block): its pages moved onto a
  * free block of RAM, when none is held where it is. False if it can't be. */
@@ -1367,7 +1604,13 @@ static bool grp_repack(NcVm *vm, uint32_t hb, bool known_too)
         }
     }
     if (to == UINT32_MAX) {
-        return false;
+        const uint32_t pa = grp_gather(vm, hb);
+        if (pa == UINT32_MAX) {
+            g_no_room = true;
+            return false;
+        }
+        to = pa / NC_PAGE;
+        memset(vm->page_used + to, 0, g);
     }
     g_owner[to / g] = hb + 1;
     for (uint32_t i = 0; i < g; i++) {
@@ -1388,7 +1631,7 @@ static bool grp_repack(NcVm *vm, uint32_t hb, bool known_too)
  * 50 ms at most (the CPU's thread, between blocks: a kernel entry) */
 void nc_vm_grp_retry(NcVm *vm)
 {
-    if (!__atomic_load_n(&g_npend, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&g_npend, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_pend_over, __ATOMIC_ACQUIRE)) {
         return;
     }
     struct timespec ts;
@@ -1399,7 +1642,8 @@ void nc_vm_grp_retry(NcVm *vm)
     }
     g_retry_last = now;
     const uint32_t ram_pages = vm->ram_size / NC_PAGE;
-    for (unsigned i = 0; i < 32; i++) {
+    g_no_room = false;
+    for (unsigned i = 0; i < 32 && !g_no_room; i++) {
         const uint32_t v = __atomic_load_n(&g_pend[i], __ATOMIC_ACQUIRE);
         if (!v) {
             continue;
@@ -1424,6 +1668,25 @@ void nc_vm_grp_retry(NcVm *vm)
             __atomic_store_n(&g_pend[i], 0, __ATOMIC_RELEASE);
             __atomic_fetch_sub(&g_npend, 1, __ATOMIC_RELEASE);
         }
+    }
+    /* more of them than g_pend has places for, or its places all taken by
+     * ones that can't be: the others, found by their pages of RAM */
+    if (g_no_room || !__atomic_exchange_n(&g_pend_over, false, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    unsigned packed = 0;
+    for (uint32_t p = 0; p < ram_pages; p++) {
+        const uint32_t va = vm->rmap[p], hb = va >> g_hshift;
+        uint32_t base;
+        bool any;
+        if (!va || vm->pte[va / NC_PAGE] != ((p * NC_PAGE) | NC_PTE_VALID) || blk_base(vm, hb, &base, &any)) {
+            continue;
+        }
+        if (packed == 16 || g_no_room) {
+            __atomic_store_n(&g_pend_over, true, __ATOMIC_RELEASE);     /* the rest at the next */
+            break;
+        }
+        packed += grp_repack(vm, hb, false);
     }
 }
 
@@ -1669,8 +1932,8 @@ static bool grp_move_out(NcVm *vm, uint32_t w0, uint32_t n, bool high, bool know
             const uint32_t va = vm->rmap[p];
             if (!(known_too ? movable_known(vm, p) : movable(vm, p)) || ((va & (hsz - 1)) / NC_PAGE) != i ||
                 (hb != UINT32_MAX && va >> g_hshift != hb)) {
-                whole = false;
-                break;
+                whole = false;          /* (the rest still looked at: need) */
+                continue;
             }
             hb = va >> g_hshift;
         }
@@ -1888,6 +2151,7 @@ static uint32_t compact(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32
 #ifdef NC_VM_GROUPS
     if (grp_on()) {
         if (!grp_move_out(vm, best, pages, false, known_too, moved)) {
+            grp_repack_split(vm);
             return UINT32_MAX;
         }
     } else
@@ -1998,6 +2262,7 @@ uint32_t nc_vm_alloc_phys_top(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, 
 #ifdef NC_VM_GROUPS
     if (grp_on()) {
         if (used && !grp_move_out(vm, p, pages, true, false, moved)) {
+            grp_repack_split(vm);
             return UINT32_MAX;
         }
         used = 0;
@@ -2086,14 +2351,15 @@ uint32_t nc_vm_alloc_phys(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi)
     const uint32_t first = lo / NC_PAGE, last = (hi < vm->ram_size ? hi : vm->ram_size) / NC_PAGE;
     uint32_t run;
     uint32_t p = smallest_run(vm, first, last, pages, &run);
-    if (p == UINT32_MAX && !free_pages(vm) && nc_vm_short_hook && nc_vm_short_hook(vm, pages * NC_PAGE)) {
-        p = smallest_run(vm, first, last, pages, &run);
-    }
 #ifdef NC_VM_GROUPS
+    /* (free RAM, before what the hook takes back) */
     if (p == UINT32_MAX && grp_on() && grp_unslack(vm)) {
         p = smallest_run(vm, first, last, pages, &run);
     }
 #endif
+    if (p == UINT32_MAX && !free_pages(vm) && nc_vm_short_hook && nc_vm_short_hook(vm, pages * NC_PAGE)) {
+        p = smallest_run(vm, first, last, pages, &run);
+    }
     if (p == UINT32_MAX) {
         return UINT32_MAX;
     }
@@ -2460,6 +2726,11 @@ void nc_vm_end(NcVm *vm)
     if (vm->phys) {
         munmap(vm->phys, nc_vm_backing(vm));    /* (the hidden memory's mirror inside it too) */
     }
+#ifdef NC_VM_GROUPS
+    if (vm->own) {
+        munmap(vm->own, (size_t)vm->own_len * g_nc_grp);
+    }
+#endif
     if (g_resv && mmap(g_resv, g_resv_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) !=
                       (void *)g_resv) {
         nc_log("xbased-native", "vm: the guest's address space couldn't be emptied: %s", strerror(errno));
@@ -2495,7 +2766,8 @@ void nc_vm_end(NcVm *vm)
     free(g_bhot);
     free(g_slack);
     free(g_owner);
-    free(g_win);
+    free(g_own_at);
+    free(g_own_prot);
     g_hw = NULL;
     g_bpa = NULL;
     g_bprot = NULL;
@@ -2503,7 +2775,8 @@ void nc_vm_end(NcVm *vm)
     g_bhot = NULL;
     g_slack = NULL;
     g_owner = NULL;
-    g_win = NULL;
+    g_own_at = NULL;
+    g_own_prot = NULL;
     g_nc_grp = 1;
     g_hshift = 12;
     g_nslack = 0;
@@ -2511,6 +2784,7 @@ void nc_vm_end(NcVm *vm)
     g_moving = false;
     memset(g_pend, 0, sizeof(g_pend));
     g_npend = 0;
+    g_pend_over = false;
     memset(g_split, 0, sizeof(g_split));
     g_nsplit = 0;
     g_split_known = false;

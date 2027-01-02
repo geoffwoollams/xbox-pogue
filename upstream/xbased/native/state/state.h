@@ -176,6 +176,12 @@ const char *nc_state_read_section(const char *path, uint32_t tag, bool (*fn)(NcR
 /* The header only (the app's slot list). */
 bool nc_state_read_info(const char *path, NcStateInfo *info);
 
+/* How many bytes the open file fd has, which says it has `said`. A file
+ * another program has just put on an Android phone's shared storage may
+ * answer a length from before all of it was there, for as long as the system
+ * keeps it (compat/android/closed.c): what it has is read all the same. */
+uint64_t nc_state_file_len(int fd, uint64_t said);
+
 /* A section's load failing says why (shown to the user, after the
  * section's name); the first reason since the load began counts. */
 void nc_state_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

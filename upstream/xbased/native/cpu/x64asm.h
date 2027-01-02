@@ -84,12 +84,7 @@ struct Asm {
             failed = true;
         }
     }
-    void bytes(std::initializer_list<uint8_t> b)
-    {
-        for (uint8_t v : b) {
-            byte(v);
-        }
-    }
+    void bytes(std::initializer_list<uint8_t> b) { bytes(b.begin(), b.size()); }
     void u32(uint32_t v)
     {
         if (room(4)) {

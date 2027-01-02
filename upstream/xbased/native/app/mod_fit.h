@@ -49,6 +49,9 @@ bool fit_ips_code(int disc_fd, const uint8_t *ips, size_t len, char *why, size_t
 /* One of the database's patches (exe_dir/mods/patches.txt: "<title id>/<file>
  * <size> <FNV-1a 64>"), unchanged: rel is "<title id>/<file>" under mods/. */
 bool fit_db_patch(const char *exe_dir, const char *rel);
+/* One of the others that come with xbased, by its name in the same list: a
+ * .JMP file, or a mod ("<release>/<folder>/"). */
+bool fit_db_named(const char *exe_dir, const char *rel);
 
 /* FNV-1a 64 of a file (tools/db/build_db.py hashes the same way). */
 bool fit_file_hash(const char *path, uint64_t *hash, uint64_t *size);

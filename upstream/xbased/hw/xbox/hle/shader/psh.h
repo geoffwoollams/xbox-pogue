@@ -53,7 +53,8 @@ typedef struct HlePshKey {
     uint32_t compare;                   /* PSCompareMode */
     uint32_t ckey[4];                   /* the stages' colour keys (A8R8G8B8), where one is on
                                            (HLE_PSH_CKEY): its alpha 0 where the texture's
-                                           format has none */
+                                           format has none; or the border's colour
+                                           (HLE_PSH_BORDER) */
     uint8_t alpha_test;                 /* ALPHATESTENABLE */
     uint8_t alpha_func;                 /* D3DCMP_* - 0x200 (0..7) */
     uint8_t flat;
@@ -88,7 +89,8 @@ typedef struct HlePshKey {
                                            HLE_PSH_RECT4: each stage by its word of
                                            pc.scr (vertex programs); HLE_PSH_ZCUT:
                                            the depth cut to a D24 buffer's
-                                           steps; bit 7 free */
+                                           steps; HLE_PSH_CONV: a stage reads
+                                           through a convolution filter */
     uint8_t wbuf;                       /* W-buffering: depth = vW (HLE_WBUF_*_GLSL) */
     uint8_t fbfetch;                    /* stages (bits 0-3) whose texture is the colour
                                            target drawn into: its pixel, read as the
@@ -167,24 +169,88 @@ typedef struct HlePshKey {
  * cube under PROJECT2D. */
 #define HLE_PSH_TKIND(k, s) (((k)->compare >> (16 + (s))) & 1u)
 #define HLE_PSH_TKIND_BIT(s) (1u << (16 + (s)))
-/* HlePshKey.compare bits 20-24: SET_CONTROL0's colour-space conversion on
- * (bit 24): the stages work in YCbCr, the output turned to RGB (HLE_YUV_GLSL);
- * bits 20-23, the stages whose texture is YUY2 or UYVY, held as RGB (pbres.c
- * yuv_define): taken back to YCbCr as fetched. Y in red, Cb in green, Cr in
- * blue, where WWF Raw's fog colours have them (#761: the arena's, by the XDK's
+/* HlePshKey.compare bits 25-28: the stage's border has a colour the device's
+ * samplers can't give (vk/vkdev.h HleCaps.border_two), in ckey (no such stage
+ * has a colour key). It is read through two samplers alike but for the border,
+ * one black and transparent, one white and opaque HLE_PSH_WHITE_AT places on
+ * in the set: what the second read has more is the border's part of the read. */
+#define HLE_PSH_BORDER(k) (((k)->compare >> 25) & 0xFu)
+#define HLE_PSH_BORDER_BIT(s) (1u << (25 + (s)))
+#define HLE_PSH_WHITE_AT 256u
+/* HlePshKey.compare bits 29 and 30: two passes of a title over its own frame, drawn at the
+ * resolution scale (vk/draw.c post_rule), whose stage 0 is read otherwise.
+ * EVEN: it holds, as colours, where the dependent stages read. A channel has 256 steps for the
+ * whole width of the screen, and here it is the mean of the pixels round each one, a step wide:
+ * 8 pairs of opposite ones, a pair left out where either holds another place altogether (a
+ * dependent read takes two channels: each two apart). At the place x of the screen, 0 to 1, the
+ * title leaves the value 256 x + 0.5 (from two texels, 0 and 255, read at 0.502 x + 0.251), and
+ * x is taken back from it.
+ * What a read by (a, r) then brings of the things in front of the water (alpha in that image,
+ * their copy) is read at the pixel's own place, 0.4375 of a console's pixel on as the title
+ * copies it, or beside it: the water's.
+ * FINE: its colours are a copy of the target's at half the console's size: the target's own
+ * pixel, from the copy of it in slot pc.bump.x (fbfetch: from the attachment). */
+#define HLE_PSH_EVEN (1u << 29)
+#define HLE_PSH_FINE (1u << 30)
+/* HlePshKey.compare bit 31: a pass that mixes the target with itself a pixel to a side
+ * (HLE_DRAW_NEAR), at a resolution scale: stage 0 reads as many of the scaled target's pixels
+ * to that side as the console its own. */
+#define HLE_PSH_NEAR (1u << 31)
+#define HLE_NEAR_GLSL \
+    "vec2 nvnear(vec2 uv) {\n" \
+    "  uint ti = pc.tex[0] & 0xFFFFu;\n" \
+    "  float k = float(pc.flags >> 24);\n" \
+    "  vec2 o = gl_FragCoord.xy / ((pc.flags & 1u) != 0u ? vec2(k) :\n" \
+    "           vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)));\n" \
+    "  return o + (uv - o) / k;\n" \
+    "}\n"
+#define HLE_EVEN_GLSL \
+    "vec4 nveven() {\n" \
+    "  uint ti = pc.tex[0] & 0xFFFFu;\n" \
+    "  ivec2 p = ivec2(gl_FragCoord.xy), z = textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0);\n" \
+    "  vec4 c = texelFetch(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), p, 0), sum = c, n = vec4(1.0);\n" \
+    "  for (int i = 1; i <= 8; i++) {\n" \
+    "    ivec2 d = ivec2(round(vec2(i, (i * 5 + 8) % 17 - 8) * vec2(z) / (17.0 * 255.0)));\n" \
+    "    ivec2 lo = min(p - d, p + d), hi = max(p - d, p + d);\n" \
+    "    if (min(lo.x, lo.y) < 0 || hi.x >= z.x || hi.y >= z.y) continue;\n" \
+    "    vec4 a = texelFetch(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), p + d, 0);\n" \
+    "    vec4 b = texelFetch(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), p - d, 0);\n" \
+    "    vec4 e = step(max(abs(a - c), abs(b - c)), vec4(4.5 / 255.0));\n" \
+    "    vec4 w = vec2(e.a * e.r, e.g * e.b).xyyx;\n" \
+    "    sum += (a + b) * w;\n" \
+    "    n += 2.0 * w;\n" \
+    "  }\n" \
+    "  return (sum / n * 255.0 - 0.5) / 256.0;\n" \
+    "}\n" \
+    "vec4 nvclear(uint s, vec4 t) {\n" \
+    "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x0FFFu, t0 = pc.tex[0] & 0xFFFFu;\n" \
+    "  vec2 e = 1.5 / vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0));\n" \
+    "  vec2 o = (gl_FragCoord.xy + 0.4375 * float(pc.flags >> 24)) /\n" \
+    "           vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(t0)], uSmp[0]), 0));\n" \
+    "  if (t.a == 0.0) return t;\n" \
+    "  t = textureLod(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), o, 0.0);\n" \
+    "  for (int i = 0; i < 4; i++) {\n" \
+    "    vec2 d = (vec2(i & 1, i >> 1) * 2.0 - 1.0) * e;\n" \
+    "    vec4 q = textureLod(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), o + d, 0.0);\n" \
+    "    if (q.a < t.a) t = q;\n" \
+    "  }\n" \
+    "  return t;\n" \
+    "}\n"
+#define HLE_FINE_GLSL \
+    "texelFetch(sampler2D(uTex2D[nonuniformEXT(pc.bump.x)], uSmp[0]), ivec2(gl_FragCoord.xy), 0)"
+/* HlePshKey.compare bit 24: SET_CONTROL0's colour-space conversion on: the
+ * stages work in YCbCr, as a YUY2 or UYVY texture is held (pbres.c yuv_define),
+ * the output turned to RGB (HLE_YUV_GLSL). Y in red, Cb in green, Cr in blue,
+ * where WWF Raw's fog colours have them (#761: the arena's, by the XDK's
  * formulas); the XDK's text puts Cr in red and Y in green, which made that fog
  * green. From the render state HLE_RS_NV_YUV (pb/kelvin.c), not D3D's. */
 #define HLE_RS_NV_YUV 163
 /* The chip's logic operation between a draw's colour and the target's
  * (SET_LOGIC_OP, GL's 0x1500..0x150F), else 0 (pb/kelvin.c), not D3D's */
 #define HLE_RS_NV_LOGICOP 164
-#define HLE_PSH_YUV(k) (((k)->compare >> 20) & 0x1Fu)
+#define HLE_PSH_YUV(k) (((k)->compare >> 24) & 1u)
 #define HLE_YUV_GLSL \
     "const vec3 kYuvOff = vec3(16.0, 128.0, 128.0) / 255.0;\n" \
-    "vec3 nvycc(vec3 c) {\n" \
-    "  return kYuvOff + mat3(0.256633511, -0.148210826, 0.438932063, 0.504630318, -0.291433788,\n" \
-    "                        -0.367676858, 0.097796573, 0.439644615, -0.071255205) * c;\n" \
-    "}\n" \
     "vec3 nvrgb(vec3 v) {\n" \
     "  vec3 d = v - kYuvOff;\n" \
     "  float y = 1.1640625 * d.x;\n" \
@@ -197,6 +263,12 @@ typedef struct HlePshKey {
 #define HLE_PSH_ZCUT 0x40u              /* HlePshKey.vol: a D24 buffer held as a float image
                                            (no D24S8, vk/draw.c): the depth stored cut to its
                                            2^24 - 1 steps, as the integer buffer converts it */
+#define HLE_PSH_CONV 0x80u              /* HlePshKey.vol: a stage's texture word asks for a
+                                           convolution filter (ff.h HLE_TEX_CONV): the only
+                                           shaders with its code, seven reads a stage. In
+                                           every shader, never run, it was a third of the
+                                           GPU's time over Advent Rising's opening movie
+                                           with Qualcomm's own driver */
 
 /* Key from the render-state array (rs[0..56] = the pixel-shader block). */
 void hle_psh_key(const uint32_t *rs, HlePshKey *k);

@@ -51,6 +51,13 @@ void hle_barrier_set_stale(uint32_t pa, uint32_t len, void (*fill)(uint32_t pa, 
 enum { HLE_GUARD_NONE, HLE_GUARD_ARMED, HLE_GUARD_LANDING, HLE_GUARD_OPEN };
 void hle_barrier_set_guard_fill(uint64_t (*fill)(uint32_t pa, uint32_t len, bool read));
 void hle_barrier_guard(uint32_t pa, uint32_t len);
+/* ... a depth buffer's: the guest's first store has the memory at once (none
+ * of the image is for it); told: its first read too, the image landed
+ * there before (at the last flip), and is counted (hle_barrier_reads_told:
+ * whether the title still reads it). A colour target's guard over the same
+ * bytes stays that. */
+void hle_barrier_guard_reads(uint32_t pa, uint32_t len, bool told);
+uint32_t hle_barrier_reads_told(void);
 void hle_barrier_guard_landing(uint32_t pa, uint32_t len, uint64_t v);
 int hle_barrier_guard_state(uint32_t pa, uint32_t len, uint64_t *v);
 void hle_barrier_unguard(uint32_t pa, uint32_t len);
@@ -81,7 +88,23 @@ uint32_t hle_barrier_frees(uint32_t pa, uint32_t len);
  * no more. hle_mem_inner_page: any thread. */
 void hle_mem_inner(uint32_t pa, uint32_t len, bool on);
 bool hle_mem_inner_page(uint32_t pa);
-void hle_mem_stale_access_rw(uint32_t pa, bool write);
+/* An access of the guest's that may have to wait here, and whether its wait
+ * may be left: due(opaque), asked before and during it, says that an
+ * interrupt has come which the guest would take at this access. The wait is
+ * left for it then (false returned, the page still closed): the guest takes
+ * it, and the access, run again after it, waits for the rest. The console
+ * has none of these waits, and an interrupt there comes within microseconds;
+ * held back for as long as one lasted, the vertical blank's flipped its
+ * frame late (Far Cry Instincts, where the GPU is slow: 8 to 20 ms, a
+ * third of its frames). NULL: waited for to the end. */
+typedef struct HleGuestWait {
+    bool (*due)(void *opaque);
+    void *opaque;
+} HleGuestWait;
+bool hle_mem_stale_access_rw(uint32_t pa, bool write, const HleGuestWait *w);
+/* An interrupt line of the guest's rose (any thread): such a wait looks at
+ * due now */
+void hle_mem_guest_irq(void);
 /* Guest RAM the host wrote through the RAM view (device models, HLE copies:
  * host.h hle_host_mem_set_dirty): counted as its pages' writes. */
 void hle_mem_host_wrote(uint32_t pa, uint32_t len);
@@ -105,8 +128,10 @@ uint64_t hle_mem_wseq_sum(uint32_t pa, uint32_t len, uint32_t *first, uint32_t *
 uint64_t hle_mem_wseq_blocks(uint32_t pa, uint32_t len);
 /* A count of the writes reported anywhere: unchanged, no sum above moved. */
 uint32_t hle_mem_write_epoch(void);
-/* GPU progress source (the back end's timeline). */
-void hle_barrier_set_waiter(uint64_t (*completed)(void), void (*wait)(uint64_t));
+/* GPU progress source (the back end's timeline). wait_for: for ns at most,
+ * whether the value was reached. */
+void hle_barrier_set_waiter(uint64_t (*completed)(void), void (*wait)(uint64_t),
+                            bool (*wait_for)(uint64_t value, uint64_t ns));
 /* Before a first write waits for `value`: the producer that may still hold
  * it open closes it (push-buffer mode's decode thread), else the wait could
  * outlast it. NULL: none. */
@@ -141,8 +166,20 @@ void hle_barrier_set_report_scout(uint32_t (*scout)(void), bool (*held)(void));
  * 30 ms, and at once (the decoder held by the guest short of the report). */
 void hle_barrier_report_stats(uint64_t *waits, uint64_t *ns, uint64_t *timeouts, uint64_t *held);
 /* The host, at the guest's first store to a page tracking made clean
- * (host.h hle_host_mem_test_and_clear). */
-void hle_mem_first_write(uint64_t ram_addr, unsigned size);
+ * (host.h hle_host_mem_test_and_clear). False: left for an interrupt
+ * (HleGuestWait), the page still clean. */
+bool hle_mem_first_write(uint64_t ram_addr, unsigned size, const HleGuestWait *w);
+/* The guest's store to [lo, hi), on one page still closed to its stores,
+ * falls beside the bytes the GPU's work holds there (a small target's, a
+ * copy's source), none of which it touches: it needn't wait. The caller makes
+ * it through the host's view, the page left closed for one that does touch
+ * them: hle_mem_beside_storing before the store, hle_mem_beside_stored after
+ * it (the page's write counted; its dirty bit is the caller's). */
+bool hle_mem_store_beside(uint32_t lo, uint32_t hi);
+/* Whether there may be such bytes on pa's page (a quick look) */
+bool hle_mem_uses_part(uint32_t pa);
+void hle_mem_beside_storing(uint32_t pa, uint32_t len);
+void hle_mem_beside_stored(uint32_t pa, uint32_t len);
 /* A device write to [pa, pa + len) that another thread makes later (an
  * overlapped file read): the GPU value it must wait for, as a first write
  * would (0: none), the producer flushed meanwhile; hle_mem_wait_fence on
@@ -156,6 +193,7 @@ typedef struct HleBarrierStats {
     uint64_t traps, waits, wait_ns;
     uint64_t armed;                 /* traps on pages armed for GPU reads (else: dirty tracking) */
     uint64_t unarmed;               /* traps with nothing armed: always a bug */
+    uint64_t beside;                /* stores made beside the GPU's bytes on a page, no wait */
 } HleBarrierStats;
 HleBarrierStats hle_barrier_stats(void);
 /* debug: the guest RAM pages (PA >> 12) whose first write waited, the last

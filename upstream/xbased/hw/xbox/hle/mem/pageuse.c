@@ -50,6 +50,44 @@ uint64_t hle_pageuse_get(const HlePageUse *p, uint32_t pa, uint32_t len)
     return m;
 }
 
+bool hle_partuse_mark(HlePartUse *p, uint32_t pa, uint32_t len, uint64_t value, uint64_t done)
+{
+    unsigned n = 0;
+    bool there = false;
+    for (unsigned i = 0; i < p->n; i++) {
+        if (p->e[i].pa == pa && p->e[i].len == len) {
+            p->e[i].v = MAX(p->e[i].v, value);
+            there = true;
+        }
+        if (p->e[i].v > done) {
+            p->e[n++] = p->e[i];
+        }
+    }
+    p->n = n;
+    if (there || value <= done) {
+        return true;
+    }
+    if (n == HLE_PARTS) {
+        return false;
+    }
+    p->e[n].pa = pa;
+    p->e[n].len = len;
+    p->e[n].v = value;
+    p->n = n + 1;
+    return true;
+}
+
+uint64_t hle_partuse_get(const HlePartUse *p, uint32_t pa, uint32_t len)
+{
+    uint64_t m = 0;
+    for (unsigned i = 0; i < p->n; i++) {
+        if (p->e[i].v > m && hle_ranges_overlap(p->e[i].pa, p->e[i].len, pa, len)) {
+            m = p->e[i].v;
+        }
+    }
+    return m;
+}
+
 bool hle_pagefree_init(HlePageFree *p, uint64_t ram_bytes)
 {
     memset(p, 0, sizeof(*p));

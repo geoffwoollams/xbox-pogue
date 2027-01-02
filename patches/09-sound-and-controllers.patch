@@ -17,7 +17,7 @@ index 23a4bb6a46..f16f328bce 100644
          uint32_t block_addr = 0;
          int block_space = DSP_SPACE_X;
 diff --git a/native/dev/apu/dsp/gp_ep.c b/native/dev/apu/dsp/gp_ep.c
-index 3edf2dc28c..664fb39be9 100644
+index c66dff14a9..8bc55a6182 100644
 --- a/native/dev/apu/dsp/gp_ep.c
 +++ b/native/dev/apu/dsp/gp_ep.c
 @@ -272,6 +272,9 @@ static void ep_fifo_rw(void *opaque, uint8_t *ptr, unsigned int index,
@@ -58,10 +58,10 @@ index 31ce98390d..fb752706f9 100644
  
  /* The frame thread is held off (d->lock) while the device's state is read
 diff --git a/native/dev/ohci.c b/native/dev/ohci.c
-index 64ab092fac..1ab6f87929 100644
+index c70821d39d..3219b9fdc3 100644
 --- a/native/dev/ohci.c
 +++ b/native/dev/ohci.c
-@@ -983,6 +983,7 @@ void nc_dev_ohci_set_pads(unsigned mask)
+@@ -1092,6 +1092,7 @@ void nc_dev_ohci_set_pads(unsigned mask)
          } else {
              o->port[i] = (o->port[i] & PORT_PPS) | PORT_CSC;
              o->dev[i] = NULL;
@@ -70,10 +70,10 @@ index 64ab092fac..1ab6f87929 100644
          changed |= 1u << p;
      }
 diff --git a/native/dev/usb.h b/native/dev/usb.h
-index 37b5fe33b8..0643962d0f 100644
+index 11883b643d..a24fd4b3e2 100644
 --- a/native/dev/usb.h
 +++ b/native/dev/usb.h
-@@ -103,6 +103,7 @@ NcUsbDev *nc_xid_gamepad_new(unsigned player);
+@@ -126,6 +126,7 @@ NcUsbDev *nc_xid_gamepad_new(unsigned player);
  /* the run ended (nc_dev_ohci_end): its pads freed, what the title left in
   * them (rumble, lights, forces) as before the first run */
  void nc_xid_end(void);

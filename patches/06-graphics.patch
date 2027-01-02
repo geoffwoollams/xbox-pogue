@@ -1,8 +1,8 @@
 diff --git a/hw/xbox/hle/vk/back.c b/hw/xbox/hle/vk/back.c
-index d5bfbd3571..ac94d90291 100644
+index 6731cfaee6..cf30ef749f 100644
 --- a/hw/xbox/hle/vk/back.c
 +++ b/hw/xbox/hle/vk/back.c
-@@ -1792,7 +1792,8 @@ static void cmd_clear(const HleCmdClear *c)
+@@ -1845,7 +1845,8 @@ static void cmd_clear(const HleCmdClear *c)
          at[na].clearValue.depthStencil.stencil = c->stencil;
          na++;
      }
@@ -13,10 +13,10 @@ index d5bfbd3571..ac94d90291 100644
      VkClearRect rects[HLE_CMD_MAX_RECTS];
      uint32_t nr = 0;
 diff --git a/hw/xbox/hle/vk/draw.c b/hw/xbox/hle/vk/draw.c
-index 90fa07a156..586c340b74 100644
+index 6be77f0f88..9bb019b11e 100644
 --- a/hw/xbox/hle/vk/draw.c
 +++ b/hw/xbox/hle/vk/draw.c
-@@ -2006,7 +2006,9 @@ static struct {
+@@ -2165,7 +2165,9 @@ static struct {
      VkImageLayout layout;
      uint32_t slot;
      uint64_t gen;                       /* a depth buffer's: its wgen copied (hle_draw_zsnap) */
@@ -26,7 +26,7 @@ index 90fa07a156..586c340b74 100644
  static unsigned g_nsnap;
  static int g_snap_cur = -1;             /* the copy of target g_snap_rt the next draw samples */
  static uint32_t g_snap_rt;
-@@ -2062,15 +2064,37 @@ static int snap_get(const HleVkSurf *rt, uint32_t swz)
+@@ -2225,15 +2227,37 @@ static int snap_get(const HleVkSurf *rt, uint32_t swz)
  {
      for (unsigned i = 0; i < g_nsnap; i++) {
          if (g_snap[i].fmt == rt->fmt && g_snap[i].w == rt->w && g_snap[i].h == rt->h &&
@@ -67,7 +67,7 @@ index 90fa07a156..586c340b74 100644
      *s = (typeof(g_snap[0])){ .fmt = rt->fmt, .w = rt->w, .h = rt->h, .swz = swz,
                                .layout = VK_IMAGE_LAYOUT_UNDEFINED, .slot = slot };
      VkImageCreateInfo ici = {
-@@ -2099,12 +2123,15 @@ static int snap_get(const HleVkSurf *rt, uint32_t swz)
+@@ -2262,12 +2286,15 @@ static int snap_get(const HleVkSurf *rt, uint32_t swz)
              T.vkDestroyImage(g_hvk.dev, s->img, NULL);
          }
          g_free_slot[g_nfree_slot++] = slot;
@@ -85,7 +85,7 @@ index 90fa07a156..586c340b74 100644
  }
  
  void hle_draw_snap(VkCommandBuffer cb, HleVkSurf *rt, const HleCmdDraw *c)
-@@ -2168,6 +2195,9 @@ void hle_draw_zsnap(VkCommandBuffer cb, HleVkSurf *ds)
+@@ -2331,6 +2358,9 @@ void hle_draw_zsnap(VkCommandBuffer cb, HleVkSurf *ds)
      g_zsnap_cur = i;
      g_zsnap_ds = i >= 0 ? ds->id : 0;
      if (i < 0 || !cb) {
@@ -95,7 +95,7 @@ index 90fa07a156..586c340b74 100644
          return;
      }
      typeof(g_snap[0]) *s = &g_snap[i];
-@@ -3344,10 +3374,12 @@ static bool ahead_take(uint64_t h, VkPipeline *p)
+@@ -3675,10 +3705,12 @@ static bool ahead_take(uint64_t h, VkPipeline *p)
          for (unsigned i = 0; i < AHEAD_THREADS && !got; i++) {
              busy |= g_ah.busy[i] == h;
          }
@@ -110,7 +110,7 @@ index 90fa07a156..586c340b74 100644
      }
      if (!got) {
          for (unsigned i = 0; i < g_ah.qn; i++) {
-@@ -4828,6 +4860,10 @@ static VkPipeline pipeline_new(const PipeKey *k, uint64_t h, const HleVkSurf *ta
+@@ -5476,6 +5508,10 @@ static VkPipeline pipeline_new(const PipeKey *k, uint64_t h, const HleVkSurf *ta
          }
      }
      if (r == HLE_PB_COMPILE) {
@@ -121,7 +121,7 @@ index 90fa07a156..586c340b74 100644
          /* the interpreters draw it while the look-ahead's threads build it */
          const int u = uber_standin(k, h, tok, nslots, false);
          if (u >= 0) {
-@@ -4847,6 +4883,8 @@ static VkPipeline pipeline_new(const PipeKey *k, uint64_t h, const HleVkSurf *ta
+@@ -5495,6 +5531,8 @@ static VkPipeline pipeline_new(const PipeKey *k, uint64_t h, const HleVkSurf *ta
          __atomic_fetch_add(&g_rt_build, 1, __ATOMIC_RELAXED);
          if (ahead_take(h, &p)) {
              r = p ? HLE_PB_OK : HLE_PB_FAILED;  /* (the look-ahead's, whole) */
@@ -131,7 +131,7 @@ index 90fa07a156..586c340b74 100644
              r = pipeline_build(k, tok, nslots, false, &p);
          }
 diff --git a/hw/xbox/hle/vk/drvcrash.c b/hw/xbox/hle/vk/drvcrash.c
-index a7a2999721..629f8360ed 100644
+index b0424d8fff..56d2f102d8 100644
 --- a/hw/xbox/hle/vk/drvcrash.c
 +++ b/hw/xbox/hle/vk/drvcrash.c
 @@ -6,6 +6,7 @@
@@ -158,7 +158,7 @@ index a7a2999721..629f8360ed 100644
  
  void hle_drvcrash_link_enter(void)
 diff --git a/hw/xbox/hle/vk/gpl.c b/hw/xbox/hle/vk/gpl.c
-index d62f3541e1..f8c56ab664 100644
+index c65ed1f31c..afff9cf5f2 100644
 --- a/hw/xbox/hle/vk/gpl.c
 +++ b/hw/xbox/hle/vk/gpl.c
 @@ -20,6 +20,7 @@
@@ -187,10 +187,10 @@ index d62f3541e1..f8c56ab664 100644
          }
          if (p && p != PART_FAILED) {
 diff --git a/hw/xbox/hle/vk/pipeasync.c b/hw/xbox/hle/vk/pipeasync.c
-index 629f697d32..48267611fe 100644
+index 0c56b571d6..3d102bcedb 100644
 --- a/hw/xbox/hle/vk/pipeasync.c
 +++ b/hw/xbox/hle/vk/pipeasync.c
-@@ -229,6 +229,63 @@ void hle_pipe_mark_worker(void)
+@@ -232,6 +232,63 @@ void hle_pipe_mark_worker(void)
      t_worker = true;
  }
  
@@ -254,7 +254,7 @@ index 629f697d32..48267611fe 100644
  static bool (*g_yield)(void);
  
  void hle_pipe_set_yield(bool (*fn)(void))
-@@ -411,7 +468,7 @@ bool hle_pipe_wait(uint64_t hash, int64_t until)
+@@ -469,7 +526,7 @@ bool hle_pipe_wait(uint64_t hash, int64_t until)
                  return true;
              }
          }
@@ -263,21 +263,26 @@ index 629f697d32..48267611fe 100644
              return false;
          }
  #if defined(__x86_64__) || defined(__i386__)
-@@ -777,11 +834,11 @@ void hle_pipe_title_end(void)
- 
+@@ -837,14 +894,15 @@ void hle_pipe_title_end(void)
  static void *prebuild_worker(void *opaque)
  {
+     const unsigned me = (unsigned)(uintptr_t)opaque;
 -    t_worker = true;
 +    t_worker = t_prebuild = true;
      uint32_t n = hle_atomic_read(&g_pa.pb_total);
      for (;;) {
+-        while (me && g_pa.pb_beside && me + g_pa.pb_beside() >= g_pa.pb_nth && hle_atomic_read(&g_pa.pb_next) < n) {
++        while (me && g_pa.pb_beside && me + g_pa.pb_beside() >= g_pa.pb_nth && hle_atomic_read(&g_pa.pb_next) < n &&
++               !hle_pipe_stopping()) {
+             g_usleep(2000);             /* (the processors are the others' meanwhile) */
+         }
          uint32_t i = __atomic_fetch_add(&g_pa.pb_next, 1, __ATOMIC_SEQ_CST);
 -        if (i >= n) {
 +        if (i >= n || hle_pipe_stopping()) {
              break;
          }
          RecPipe *r = &g_pa.list[i];
-@@ -789,7 +846,7 @@ static void *prebuild_worker(void *opaque)
+@@ -852,7 +910,7 @@ static void *prebuild_worker(void *opaque)
          /* from the caches when they hold it, else compiled (only those make
           * the pipeline cache worth writing again, vk/pcache.c) */
          r->r = g_pa.build(r->key, p ? p->tok : NULL, p ? p->nslots : 0, true, &r->pipe);
@@ -287,7 +292,7 @@ index 629f697d32..48267611fe 100644
          }
          hle_atomic_inc(&g_pa.pb_done);
 diff --git a/hw/xbox/hle/vk/pipeasync.h b/hw/xbox/hle/vk/pipeasync.h
-index 5b4430e0e7..1bcc840215 100644
+index 9b8dec5526..eb6cb75912 100644
 --- a/hw/xbox/hle/vk/pipeasync.h
 +++ b/hw/xbox/hle/vk/pipeasync.h
 @@ -68,6 +68,22 @@ void hle_pipe_abandon(void);
@@ -314,7 +319,7 @@ index 5b4430e0e7..1bcc840215 100644
   * neither read nor written (a first boot without deleting them). */
  bool hle_pipe_nocache(void);
 diff --git a/hw/xbox/hle/vk/surf.c b/hw/xbox/hle/vk/surf.c
-index fc2e98bc27..87097d795f 100644
+index 512f390fb4..06cf9cb585 100644
 --- a/hw/xbox/hle/vk/surf.c
 +++ b/hw/xbox/hle/vk/surf.c
 @@ -45,6 +45,9 @@ static struct {

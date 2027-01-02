@@ -70,7 +70,30 @@ bool hle_present_done(uint64_t picture, uint64_t timeout_ns);
 void hle_present_at(uint64_t ns);
 void hle_present_held(uint64_t now);
 uint64_t hle_present_held_next(void);
+#ifdef XBASED_UWP
+/* Those that wait, so much later */
+void hle_present_held_later(uint64_t ns);
+#endif
 uint64_t hle_present_sent(void);
+#ifdef __ANDROID__
+/* Android, where the system has it (false: it doesn't): the presents told of
+ * from now on, and each with the instant before which it isn't to go on
+ * (hle_present_for, for the next one; 0: as soon as it can). Then
+ * hle_present_told gives those that went on since, one a call, in their
+ * order: when, and for how long the GPU had been done with it as the
+ * compositor took it (under 0: it wasn't yet). */
+typedef struct HlePresentTold {
+    uint64_t id, on;
+    int64_t spare;
+} HlePresentTold;
+bool hle_present_tell(bool on);
+void hle_present_for(uint64_t ns);
+bool hle_present_told(HlePresentTold *t);
+#endif
+/* The presents handed over so far, and one of the last 16 by its number, from
+ * 0: when the driver's call for it ended (CLOCK_MONOTONIC ns) and how long
+ * it took. */
+uint64_t hle_present_calls(uint64_t n, uint64_t *end, uint64_t *took);
 /* When the subframes start again without a new frame (CLOCK_MONOTONIC ns),
  * for the loop to look then: 0 while none wait for it. */
 int64_t hle_present_subframes_at(void);
@@ -157,7 +180,13 @@ void hle_present_set_bfi(uint32_t n);
  * picture that missed its refresh shown at once, torn; on while the beam
  * simulator runs): applied at the next frame */
 void hle_present_set_vsync(int mode);
-/* The frame rate shown in the window's corner, 0 none (any thread). */
+/* The frame rate shown in the window's corner, 0 none (any thread): digits
+ * HLE_OSD_H of the window's height tall, HLE_OSD_IN of its shorter side in
+ * from the top and from the side. That clears a phone's rounded corners up
+ * to a radius of 17% of that side (#942): along the diagonal the curve is
+ * 0.29 of its radius in. */
+#define HLE_OSD_H  0.045f
+#define HLE_OSD_IN 0.05f
 void hle_present_set_osd(float fps);
 /* The picture's calibration (#692, hw/xbox/hle/calib.h): RGB range,
  * brightness, contrast, saturation and gamma after the game's own ramp;

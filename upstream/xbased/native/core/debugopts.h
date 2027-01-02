@@ -17,6 +17,8 @@
  *   visible=1        every visibility test passes
  *   dsprec=0         the audio DSP on its interpreter
  *   audiostats=1     the audio's stats in the log
+ *   hrtf=0           the 3D voices without the console's HRTF filters (a
+ *                    setting till 1.4.10, #374)
  */
 #ifndef NATIVE_CORE_DEBUGOPTS_H
 #define NATIVE_CORE_DEBUGOPTS_H

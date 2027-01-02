@@ -1,8 +1,8 @@
 diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
-index 70d0dc4cfc..d471952593 100644
+index 427492fc1b..d1eb26a238 100644
 --- a/hw/xbox/hle/pb/pbdraw.c
 +++ b/hw/xbox/hle/pb/pbdraw.c
-@@ -314,6 +314,7 @@ static struct {
+@@ -346,6 +346,7 @@ static struct {
      uint64_t clears, swaps;             /* swaps: FLIP_INCREMENT_WRITE's */
      int64_t swap_ns;                    /* ... the last one's time (atomic: hle_pbd_scan_due) */
      int64_t start_ns;                   /* the decoder's start (a run's, a savestate's) */
@@ -10,15 +10,15 @@ index 70d0dc4cfc..d471952593 100644
      uint64_t swap_value;                /* the last frame shown's submission (frame_behind) */
      uint32_t swap_ids;                  /* every swap's id (those and PCRTC_START's) */
      uint64_t swaps_seen;                /* swaps at the last PCRTC_START */
-@@ -2873,6 +2874,7 @@ static void swap(void)
-     c->swap_id = ++g_pd.swap_ids;
+@@ -3071,6 +3072,7 @@ static void swap(void)
      shown_part(fo, ax, ay, &c->src_w, &c->src_h);
+     shape_frame();
      g_pd.swaps++;
 +    g_pd.cpu_drawn = false;
      g_pd.epoch++;
      g_pd.kick_ns = hle_now_ns();
      __atomic_store_n(&g_pd.swap_ns, g_pd.kick_ns, __ATOMIC_RELAXED);
-@@ -3261,6 +3263,7 @@ void hle_pbd_cpu_display(uint32_t pa)
+@@ -3459,6 +3461,7 @@ void hle_pbd_cpu_display(uint32_t pa)
       * coherence instead, the frame buffer's memory was never newer than its
       * image to the scanout (rt_cpu_upload), and Insignia's Setup Assistant
       * showed its first frame for good */
@@ -26,7 +26,7 @@ index 70d0dc4cfc..d471952593 100644
      coh_shown(o);
      uint32_t len;
      if (coh_managed(o, &len)) {
-@@ -3273,6 +3276,11 @@ void hle_pbd_cpu_display(uint32_t pa)
+@@ -3471,6 +3474,11 @@ void hle_pbd_cpu_display(uint32_t pa)
              "shown as written", pa, w, h, xfmt);
  }
  
@@ -38,22 +38,22 @@ index 70d0dc4cfc..d471952593 100644
  void hle_pbd_gamma(const uint8_t rgb[3][256])
  {
      if (!g_pd.on) {
-@@ -7587,8 +7595,8 @@ static void draw_arrays(void)
-     uint32_t lo = UINT32_MAX, hi = 0;
+@@ -8133,8 +8141,8 @@ static void draw_arrays(void)
      bool joined = false;                    /* strips joined, JOIN_SEP between them (one that waited in vain: none) */
+     uint32_t seps = 0;
      for (uint32_t i = 0; i < n; i++) {
 -        if (g_pd.idx[i] == JOIN_SEP) {
 -            joined = g_pd.join_n > 0;
 +        if (g_pd.join_n > 0 && g_pd.idx[i] == JOIN_SEP) {     /* (a title's own -1 is no separator) */
 +            joined = true;
+             seps++;
          } else {
              lo = MIN(lo, g_pd.idx[i]);
-             hi = MAX(hi, g_pd.idx[i]);
 diff --git a/hw/xbox/hle/pb/pbdraw.h b/hw/xbox/hle/pb/pbdraw.h
-index e6ded1c719..8339c40aac 100644
+index 146f89864e..752ae90872 100644
 --- a/hw/xbox/hle/pb/pbdraw.h
 +++ b/hw/xbox/hle/pb/pbdraw.h
-@@ -170,6 +170,7 @@ void hle_pbd_scanout(void);
+@@ -178,6 +178,7 @@ void hle_pbd_scanout(void);
   * shows it again as the CPU writes it. A title with a device keeps its own
   * flips. */
  void hle_pbd_cpu_display(uint32_t pa);
@@ -62,10 +62,10 @@ index e6ded1c719..8339c40aac 100644
   * AV_OPTION_BLANK_SCREEN): the frame on screen presented again, black while
   * blanked, as every frame presented meanwhile. */
 diff --git a/hw/xbox/hle/pb/pbmode.c b/hw/xbox/hle/pb/pbmode.c
-index b5f376ab34..7abb2a58aa 100644
+index 538a6824d9..6f8ae9516f 100644
 --- a/hw/xbox/hle/pb/pbmode.c
 +++ b/hw/xbox/hle/pb/pbmode.c
-@@ -201,6 +201,11 @@ void hle_pb_display_fb(uint32_t pa)
+@@ -217,6 +217,11 @@ void hle_pb_display_fb(uint32_t pa)
      hle_pb_kick();
  }
  
@@ -78,10 +78,10 @@ index b5f376ab34..7abb2a58aa 100644
  {
      if (!g_pb.on) {
 diff --git a/hw/xbox/hle/pb/pbmode.h b/hw/xbox/hle/pb/pbmode.h
-index 7348281ea3..a7408c0e44 100644
+index 8800c9338a..adee8a2d16 100644
 --- a/hw/xbox/hle/pb/pbmode.h
 +++ b/hw/xbox/hle/pb/pbmode.h
-@@ -74,6 +74,7 @@ uint32_t hle_pb_display_mode_get(uint32_t *pitch, uint32_t *xfmt, unsigned *hz,
+@@ -71,6 +71,7 @@ uint32_t hle_pb_display_mode_get(uint32_t *pitch, uint32_t *xfmt, unsigned *hz,
   * the display scans out; one a title draws with the CPU, having no GPU
   * device, is shown (hle_pbd_cpu_display). */
  void hle_pb_display_fb(uint32_t pa);
@@ -141,10 +141,10 @@ index 5514d3939f..a08785517f 100644
 +    return true;
 +}
 diff --git a/native/state/save.c b/native/state/save.c
-index 27cf24f867..ecc6f690fc 100644
+index f5901740f6..3d93798df4 100644
 --- a/native/state/save.c
 +++ b/native/state/save.c
-@@ -36,7 +36,7 @@
+@@ -38,7 +38,7 @@
  
  static NcCore *g_core;
  static char g_core_version[32] = "dev";
@@ -153,7 +153,7 @@ index 27cf24f867..ecc6f690fc 100644
  
  const char *nc_state_path(void)
  {
-@@ -83,6 +83,9 @@ static const NcStateSection k_sections[] = {
+@@ -85,6 +85,9 @@ static const NcStateSection k_sections[] = {
      {NC_TAG('N', 'V', '2', 'A'), "NV2A", NC_STATE_V_NV2A, NC_STATE_MIN_NV2A, nc_nv2a_state_save, nc_nv2a_state_load},
      {NC_TAG('M', 'I', 'S', 'C'), "MISC", NC_STATE_V_MISC, NC_STATE_MIN_MISC, nc_misc_state_save, nc_misc_state_load},
      {NC_TAG('P', 'B', 'D', ' '), "PBD", NC_STATE_V_PBD, NC_STATE_MIN_PBD, nc_pbd_state_save, nc_pbd_state_load},
@@ -163,7 +163,7 @@ index 27cf24f867..ecc6f690fc 100644
      {NC_TAG('A', 'P', 'U', ' '), "APU", NC_STATE_V_APU, NC_STATE_MIN_APU, nc_apu_state_save, nc_apu_state_load},
      {NC_TAG('A', 'C', 'I', ' '), "ACI", NC_STATE_V_ACI, NC_STATE_MIN_ACI, nc_aci_state_save, nc_aci_state_load},
      {NC_TAG('U', 'S', 'B', ' '), "USB", NC_STATE_V_USB, NC_STATE_MIN_USB, nc_usb_state_save, nc_usb_state_load},
-@@ -199,7 +202,7 @@ static void init_req(void)
+@@ -201,7 +204,7 @@ static void init_req(void)
  /* the state taken (capture), its file written after the game goes on
   * (nc_state_save_finish) */
  static NcStateImage *g_img;
@@ -172,7 +172,7 @@ index 27cf24f867..ecc6f690fc 100644
  
  static const char *capture(NcKernel *k, const NcFrame *f, bool idle)
  {
-@@ -235,6 +238,9 @@ static const char *capture(NcKernel *k, const NcFrame *f, bool idle)
+@@ -237,6 +240,9 @@ static const char *capture(NcKernel *k, const NcFrame *f, bool idle)
      return err;
  }
  
@@ -182,7 +182,7 @@ index 27cf24f867..ecc6f690fc 100644
  void nc_state_cpu_work(NcKernel *k, const NcFrame *f, bool idle)
  {
      pthread_mutex_lock(&g_req.mu);
-@@ -245,7 +251,11 @@ void nc_state_cpu_work(NcKernel *k, const NcFrame *f, bool idle)
+@@ -247,7 +253,11 @@ void nc_state_cpu_work(NcKernel *k, const NcFrame *f, bool idle)
      if (!take) {
          return;
      }
@@ -194,7 +194,7 @@ index 27cf24f867..ecc6f690fc 100644
      pthread_mutex_lock(&g_req.mu);
      g_req.result = r;
      g_req.taking = false;
-@@ -254,9 +264,15 @@ void nc_state_cpu_work(NcKernel *k, const NcFrame *f, bool idle)
+@@ -256,9 +266,15 @@ void nc_state_cpu_work(NcKernel *k, const NcFrame *f, bool idle)
      pthread_mutex_unlock(&g_req.mu);
  }
  
@@ -210,7 +210,7 @@ index 27cf24f867..ecc6f690fc 100644
          return "no state taken";
      }
      const uint64_t t0 = mono_ns();
-@@ -266,6 +282,7 @@ const char *nc_state_save_finish(void)
+@@ -268,6 +284,7 @@ const char *nc_state_save_finish(void)
      if (!err) {
          nc_cache_gc(g_img_path);            /* the copies only replaced states used */
      }

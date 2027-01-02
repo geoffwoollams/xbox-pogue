@@ -117,8 +117,6 @@ typedef struct Access {
     unsigned rt, rt2, rn;
     int wb;        /* 0 none, 1 post-index, 2 pre-index */
     int64_t imm;   /* writeback amount; for pairs also the offset of the first element */
-    bool multi;       /* LD1/ST1: count registers from rt on, post-index by Rm (31: imm) */
-    unsigned rm;
 } Access;
 
 static int64_t sext(uint64_t v, unsigned bits)
@@ -491,34 +489,6 @@ static bool grp_copy(NcVm *vm, uint32_t va, uint8_t *buf, uint32_t n, bool store
     return true;
 }
 
-/* LD1/ST1 of one to four whole registers (multiple structures, no offset or
- * post-indexed): the registers' bytes one after the other */
-static bool decode_multi(uint32_t insn, Access *a)
-{
-    const bool noff = (insn & 0xBFBF0000u) == 0x0C000000u, post = (insn & 0xBFA00000u) == 0x0C800000u;
-    if (!noff && !post) {
-        return false;
-    }
-    static const signed char regs[16] = {[7] = 1, [10] = 2, [6] = 3, [2] = 4};
-    const unsigned n = (unsigned)regs[(insn >> 12) & 15];
-    if (!n) {
-        return false;                   /* LD2..LD4 (interleaved) */
-    }
-    memset(a, 0, sizeof(*a));
-    a->multi = a->fp = true;
-    a->count = n;
-    a->bytes = (insn >> 30) & 1 ? 16 : 8;
-    a->store = !((insn >> 22) & 1);
-    a->rt = insn & 31;
-    a->rn = (insn >> 5) & 31;
-    if (post) {
-        a->wb = 1;
-        a->rm = (insn >> 16) & 31;
-        a->imm = (int64_t)(n * a->bytes);   /* Rm 31: the bytes moved */
-    }
-    return true;
-}
-
 static uint64_t grp_ld(const uint8_t *m, unsigned bytes)
 {
     switch (bytes) {
@@ -687,6 +657,109 @@ static int grp_atomic(NcVm *vm, uint32_t insn, NcA64Mc *mc, void (*stored)(uint3
     return 1;
 }
 
+/* A load or store of structures of vector registers (LD1..LD4, ST1..ST4,
+ * LD1R..LD4R: whole registers, or a lane of each), its elements one after the
+ * other in memory: 1 made (*first where, *store which), 2 a page's own fault
+ * (*real), 0 can't, -1 not such an access. Compilers make them of a loop over
+ * bytes: seven games of 52 closed as a state from a 4 KiB host came back, at
+ * the LD1R of the translator's look at their code (cpu/spin.c jump_back). */
+static int grp_struct(NcVm *vm, uint32_t insn, ucontext_t *uc, void (*stored)(uint32_t pa, uint32_t n),
+                      uint32_t *real, uint32_t *first, bool *store)
+{
+    const bool q = insn >> 30 & 1, lane = insn >> 24 & 1, post = insn >> 23 & 1, load = insn >> 22 & 1;
+    const unsigned r = insn >> 21 & 1, rm = insn >> 16 & 31, size = insn >> 10 & 3, rn = insn >> 5 & 31, rt = insn & 31;
+    if ((insn & 0xBE000000u) != 0x0C000000u || (!post && rm)) {
+        return -1;
+    }
+    unsigned times = 1, regs, es = size, idx = 0;   /* structures of regs registers, from times registers on */
+    bool all = false;                               /* (a load's one element in every lane) */
+    if (!lane) {
+        static const uint8_t k_times[16] = {[0] = 1, [2] = 4, [4] = 1, [6] = 3, [7] = 1, [8] = 1, [10] = 2};
+        static const uint8_t k_regs[16] = {[0] = 4, [2] = 1, [4] = 3, [6] = 1, [7] = 1, [8] = 2, [10] = 1};
+        times = k_times[insn >> 12 & 15];
+        regs = k_regs[insn >> 12 & 15];
+        if (!times || r || (size == 3 && !q && regs > 1)) {
+            return -1;
+        }
+    } else {
+        const unsigned s = insn >> 12 & 1;
+        regs = ((insn >> 13 & 1) << 1 | r) + 1;
+        switch (insn >> 14 & 3) {
+        case 0:
+            es = 0;
+            idx = (unsigned)q << 3 | s << 2 | size;
+            break;
+        case 1:
+            es = 1;
+            idx = (unsigned)q << 2 | s << 1 | size >> 1;
+            if (size & 1) {
+                return -1;
+            }
+            break;
+        case 2:
+            es = size & 1 ? 3 : 2;
+            idx = size & 1 ? (unsigned)q : (unsigned)q << 1 | s;
+            if (size & 2 || (size & 1 && s)) {
+                return -1;
+            }
+            break;
+        default:
+            all = true;
+            if (!load || s) {
+                return -1;
+            }
+            break;
+        }
+    }
+    const unsigned eb = 1u << es, lanes = lane ? 1 : (q ? 16u : 8u) >> es, n = times * lanes * regs * eb;
+    NcA64Mc *mc = nc_a64_mc(uc);
+    uint64_t *base = rn == 31 ? (uint64_t *)&mc->sp : (uint64_t *)&mc->regs[rn];
+    const uint64_t at = nc_vm_guest_of(vm, (void *)(uintptr_t)*base);
+    if (at == UINT64_MAX || at + n > (1ull << 32)) {
+        return 0;
+    }
+    for (uint64_t v = at; v < at + n; v = (v | (NC_PAGE - 1)) + 1) {
+        if (!nc_vm_grp_allows(vm, (uint32_t)v, !load)) {
+            *real = (uint32_t)v;
+            return 2;
+        }
+    }
+    __uint128_t *fp = nc_a64_vregs(uc);
+    uint8_t buf[64], *m = buf;
+    if (!fp || (load && !grp_copy(vm, (uint32_t)at, buf, n, false, false, NULL))) {
+        return 0;
+    }
+    for (unsigned k = 0; k < times; k++) {
+        for (unsigned e = 0; e < lanes; e++) {
+            for (unsigned s = 0; s < regs; s++, m += eb) {
+                uint8_t *v = (uint8_t *)&fp[(rt + k + s) & 31];
+                if (!load) {
+                    memcpy(m, v + (lane ? idx : e) * eb, eb);
+                } else if (!all) {
+                    memcpy(v + (lane ? idx : e) * eb, m, eb);
+                } else {
+                    for (unsigned b = 0; b < 16; b += eb) {
+                        memcpy(v + b, m, eb);
+                    }
+                }
+            }
+        }
+    }
+    for (unsigned k = 0; load && !q && (!lane || all) && k < times * regs; k++) {
+        fp[(rt + k) & 31] = (uint64_t)fp[(rt + k) & 31];    /* (a 64-bit register's: the rest cleared) */
+    }
+    if (!load && !grp_copy(vm, (uint32_t)at, buf, n, true, false, stored)) {
+        return 0;
+    }
+    if (post) {
+        *base += rm == 31 ? n : mc->regs[rm];
+    }
+    mc->pc += 4;
+    *first = (uint32_t)at;
+    *store = !load;
+    return 1;
+}
+
 uint64_t g_nc_grp_faults;
 static unsigned g_unreachable;  /* accesses the host can't make, logged (the first 16) */
 
@@ -713,13 +786,19 @@ static void grp_counted(NcVm *vm, uint32_t va, bool store, uint64_t pc)
  * each page it reaches open to it on its own. 1 made; 2 it reaches a page
  * whose own protection stops it, or the host can't make it and a neighbour
  * that can open is that page, *real the address (its fault taken as this
- * one's: the tracking counts the store, or the image is read back); 0 not
- * such a fault, or none of that possible. */
+ * one's: the tracking counts the store, or the image is read back); 3 the
+ * access runs again (a page's own view, open now); 0 not such a fault, or
+ * none of that possible. */
 int nc_vm_grp_fault(NcVm *vm, const siginfo_t *info, void *ucontext, void (*stored)(uint32_t pa, uint32_t n),
                     void (*beside)(uint32_t pa, uint32_t n), uint32_t *real)
 {
     if (g_nc_grp <= 1 || info->si_signo != SIGSEGV) {
         return 0;
+    }
+    /* (in its own view a page has no neighbours) */
+    const int own = nc_vm_own_fault(vm, info->si_addr);
+    if (own) {
+        return own == 1 ? 3 : 0;
     }
     const uint64_t g = nc_vm_guest_of(vm, info->si_addr);
     ucontext_t *uc = ucontext;
@@ -729,16 +808,27 @@ int nc_vm_grp_fault(NcVm *vm, const siginfo_t *info, void *ucontext, void (*stor
         return 0;                       /* the page's own fault */
     }
     const uint32_t insn = *(const uint32_t *)(uintptr_t)mc->pc;
-    const int at = grp_atomic(vm, insn, mc, stored, real);
+    int at = grp_atomic(vm, insn, mc, stored, real);
     if (at == 1) {
         grp_counted(vm, (uint32_t)g, true, mc->pc);
+    }
+    if (at < 0) {
+        uint32_t to = 0;
+        bool st = false;
+        at = grp_struct(vm, insn, uc, stored, real, &to, &st);
+        if (at == 1 && st) {
+            nc_vm_grp_stored(vm, to, beside);
+        }
+        if (at == 1) {
+            grp_counted(vm, to, st, mc->pc - 4);
+        }
     }
     if (at > 0) {
         return at;
     }
     Access a;
     uint64_t ea = 0;
-    bool zva = false, ok = at < 0;      /* (0: an atomic one the host can't make) */
+    bool zva = false, ok = at < 0;      /* (0: one of those the host can't make) */
     if (ok && (insn & ~31u) == 0xD50B7420u) {     /* DC ZVA, Xt: a block of zeros (memset) */
         uint64_t dczid;
         __asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
@@ -747,8 +837,6 @@ int nc_vm_grp_fault(NcVm *vm, const siginfo_t *info, void *ucontext, void (*stor
         a.bytes = 4u << (dczid & 15);
         a.store = zva = true;
         ea = ((insn & 31) == 31 ? 0 : mc->regs[insn & 31]) & ~(uint64_t)(a.bytes - 1);
-    } else if (ok && decode_multi(insn, &a)) {
-        ea = a.rn == 31 ? mc->sp : mc->regs[a.rn];
     } else if (ok) {
         ok = decode(insn, &a) && access_ea(insn, &a, mc, &ea);
     }
@@ -776,10 +864,10 @@ int nc_vm_grp_fault(NcVm *vm, const siginfo_t *info, void *ucontext, void (*stor
     if (a.fp && !fp) {
         return 0;
     }
-    uint8_t buf[64];
+    uint8_t buf[32];
     if (a.store) {
         for (unsigned e = 0; !zva && e < a.count; e++) {
-            const unsigned rt = a.multi ? (a.rt + e) & 31 : e ? a.rt2 : a.rt;
+            const unsigned rt = e ? a.rt2 : a.rt;
             if (a.bytes == 16) {
                 memcpy(buf + 16 * e, &fp[rt], 16);
             } else {
@@ -795,7 +883,7 @@ int nc_vm_grp_fault(NcVm *vm, const siginfo_t *info, void *ucontext, void (*stor
             return 0;
         }
         for (unsigned e = 0; e < a.count; e++) {
-            const unsigned rt = a.multi ? (a.rt + e) & 31 : e ? a.rt2 : a.rt;
+            const unsigned rt = e ? a.rt2 : a.rt;
             const uint8_t *m = buf + e * a.bytes;
             if (a.bytes == 16) {
                 memcpy(&fp[rt], m, 16);
@@ -804,7 +892,7 @@ int nc_vm_grp_fault(NcVm *vm, const siginfo_t *info, void *ucontext, void (*stor
             uint64_t v = 0;
             memcpy(&v, m, a.bytes);
             if (a.fp) {
-                fp[rt] = (__uint128_t)v; /* a scalar or 64-bit vector load clears the rest */
+                fp[rt] = (__uint128_t)v; /* a scalar load clears the rest */
             } else if (rt != 31) {
                 uint64_t r = v;
                 if (a.sign) {
@@ -817,7 +905,7 @@ int nc_vm_grp_fault(NcVm *vm, const siginfo_t *info, void *ucontext, void (*stor
     }
     if (a.wb) {
         uint64_t *rn = a.rn == 31 ? (uint64_t *)&mc->sp : (uint64_t *)&mc->regs[a.rn];
-        *rn += a.multi && a.rm != 31 ? mc->regs[a.rm] : (uint64_t)a.imm;
+        *rn += (uint64_t)a.imm;
     }
     mc->pc += 4;
     if (a.store) {

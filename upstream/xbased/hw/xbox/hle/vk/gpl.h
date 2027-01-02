@@ -26,6 +26,7 @@
  * between the two). HLE_PB_COMPILE: no SPIR-V in the caches (cache_only). */
 typedef struct HleGplDesc {
     uint64_t vi_key, pre_key, fs_key, out_key;
+    uint64_t vs_text;                   /* the vertex stage's text alone (drvcrash.h; the pixel stage's: fs_key) */
     const VkPipelineShaderStageCreateInfo *pre_stages;
     uint32_t npre_stages;
     const VkPipelineShaderStageCreateInfo *fs_stage;

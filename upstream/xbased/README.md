@@ -75,13 +75,13 @@ feel like a console. You don't need a BIOS, an MCPX ROM or a hard disk image.
 
 | Platform | File | |
 |---|---|---|
-| **Windows** 10/11 (x64) | `xbased-1.4.9-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
-| **Windows** 11 (ARM64), experimental | `xbased-1.4.9-windows-arm64.zip` | The same as on x64, for computers with an ARM processor. |
-| **Linux** (x86-64) | `xbased-1.4.9-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
-| **Linux** (ARM64), experimental | `xbased-1.4.9-aarch64.AppImage` | The same as on x86-64, for ARM computers. |
-| **Mac** (Apple Silicon), experimental | `xbased-1.4.9-macos-arm64.zip` | Unzip it and move `xbased.app` to Applications. It needs macOS 13 or newer, and the [Mac guide](docs/MAC.md) shows how to open it the first time. |
-| **Android** (ARM64), experimental | `xbased-1.4.9-android-arm64.apk` | Open it on the phone or tablet to install it. It needs Android 10 or newer, and the [Android guide](docs/ANDROID.md) has the steps. On Snapdragon phones the Turnip driver is highly recommended, since with Qualcomm's own many games draw wrong. |
-| **Xbox** Series X\|S (Developer Mode) | `xbased-1.4.9-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
+| **Windows** 10/11 (x64) | `xbased-1.4.16-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
+| **Windows** 11 (ARM64), experimental | `xbased-1.4.16-windows-arm64.zip` | The same as on x64, for computers with an ARM processor. |
+| **Linux** (x86-64) | `xbased-1.4.16-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
+| **Linux** (ARM64), experimental | `xbased-1.4.16-aarch64.AppImage` | The same as on x86-64, for ARM computers. |
+| **Mac** (Apple Silicon), experimental | `xbased-1.4.16-macos-arm64.zip` | Unzip it and move `xbased.app` to Applications. It needs macOS 13 or newer, and the [Mac guide](docs/MAC.md) shows how to open it the first time. |
+| **Android** (ARM64), experimental | `xbased-1.4.16-android-arm64.apk` | Open it on the phone or tablet to install it. It needs Android 10 or newer, and the [Android guide](docs/ANDROID.md) has the steps. On Snapdragon phones the Turnip driver is highly recommended, since with Qualcomm's own many games draw wrong. |
+| **Xbox** Series X\|S (Developer Mode) | `xbased-1.4.16-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
 
 You can get them all from **[Releases](https://github.com/crazyriddler/xbased/releases/latest)**.
 
@@ -128,7 +128,8 @@ console in Developer Mode and a USB drive for your games.
 - You can search and filter by name, publisher, year and region, typing on the
   keyboard or on an on-screen keyboard with the gamepad. The list can be
   sorted by name (numbers first, then A to Z), publisher or year, and the
-  triggers jump between letters (Z and C on the keyboard).
+  triggers jump between letters (Z and C on the keyboard), and between the
+  headings in the settings.
 - There are three views, with large covers, small covers or icons with names.
   The View button or V switches between them.
 - Favorites and the games you played last come first, and you can turn off
@@ -223,12 +224,11 @@ console in Developer Mode and a USB drive for your games.
   settings and controls, restart the game or go back to the dashboard.
   A game started from a shortcut or a front end goes back to the dashboard
   as well.
-- F5 saves a quick state and F8 loads it. Tab is fast forward (four times the
-  speed, or from 2x to 10x if you change it in Settings › Shortcuts, in videos
-  and loading screens too), F2 pauses, F12 takes a screenshot and F11 switches
-  full screen. You can change all of them, with Ctrl, Alt or Shift too, and
-  set them on the controller as Guide or Back plus a button, the touchpad or
-  Share.
+- F5 saves a quick state and F8 loads it. Tab is fast forward (as fast as your
+  device can go, in videos and loading screens too), F2 pauses, F12 takes a
+  screenshot and F11 switches full screen. You can change all of them, with
+  Ctrl, Alt or Shift too, and set them on the controller as Guide or Back plus
+  a button, the touchpad or Share.
 
 </td>
 <td valign="top">
@@ -243,7 +243,10 @@ console in Developer Mode and a USB drive for your games.
   its buttons can be assigned like keys.
 - The Xbox Communicator puts a voice headset in player 1's controller, using
   your PC's microphone and speakers, for games with voice chat or voice
-  commands.
+  commands. You choose the microphone, where the voices are heard and how
+  loud they are.
+- Your keyboard can be plugged into the console as a USB one, for the games
+  that take one, like Phantasy Star Online.
 - The sticks keep their round range with a 5% dead zone, and either one can
   be made square. A screen shows both sticks live, the full range and the
   range yours reaches. Each stick gets its own range, shape and dead zones
@@ -252,8 +255,13 @@ console in Developer Mode and a USB drive for your games.
   the full press.
 - PAL games run at 60 Hz, like a console with its PAL-60 setting on. You can
   pick 50 Hz instead, for all games or for one.
-- Sound can be stereo or 5.1 surround. In 5.1 you get the games' Dolby
-  Digital mix on six channels (Settings › Audio, stereo by default).
+- Sound can be stereo, mono, Dolby Surround or 5.1, as on the console. Dolby
+  Surround is for a Pro Logic receiver on a stereo connection, and in 5.1 you
+  get the games' Dolby Digital mix on six channels (Settings › Audio, stereo
+  by default).
+- You can choose the sound device, and the screen xbased opens on if you have
+  more than one. While yours isn't connected it uses the system's default, and
+  it goes back to yours when it returns.
 - You can play online through Insignia, the community's Xbox Live
   replacement, or XLink Kai, and over System Link on your network.
 - The interface comes in 11 languages and starts in your system's. Games
@@ -285,7 +293,7 @@ console in Developer Mode and a USB drive for your games.
   for the buttons, the pedals and how far it turns. Pedals on a cable of
   their own can go on it too. The Chihiro racers
   drive a force feedback wheel.
-- **Light guns.** They work with the mouse or with a controller. The
+- **Light guns.** They work with the mouse, a controller or a touch screen. The
   House of the Dead III and the Chihiro gun games pick the light gun on
   their own.
 - **Steel Battalion's controller.** Its big panel shows up on screen with
@@ -392,6 +400,9 @@ controller doesn't have those buttons, so no game uses them. Controllers
 without a Guide button can use Back plus a button instead. The game sees Back
 pressed, but not the button that goes with it.
 
+L3 or R3 can go with any other button too, or the two of them together. Many
+games have a use of their own for them, so choose a pair the game leaves free.
+
 ### Playing on Insignia
 
 [Insignia](https://insignia.live) is the community's free replacement for Xbox
@@ -484,8 +495,18 @@ here thanks to them.
   Mac and Linux ARM64 versions.
 - **[donwayo](https://github.com/donwayo)**, who made the original Xbox's
   controllers work on the Mac and found what slowed some games to a crawl there
-  (pull requests [#909](https://github.com/crazyriddler/xbased/pull/909) and
-  [#914](https://github.com/crazyriddler/xbased/pull/914)).
+  and what made them close or freeze (pull requests
+  [#909](https://github.com/crazyriddler/xbased/pull/909),
+  [#914](https://github.com/crazyriddler/xbased/pull/914) and
+  [#941](https://github.com/crazyriddler/xbased/pull/941)).
+- **[Spook50](https://github.com/Spook50)**, who made the cutscenes of Halo:
+  Combat Evolved smooth at 60 frames a second and wrote its nine cheats, guided
+  by Crazy Nation's trainer of 2003 (issues
+  [#972](https://github.com/crazyriddler/xbased/issues/972) and
+  [#970](https://github.com/crazyriddler/xbased/issues/970)).
+- **[bhdeveloper1](https://github.com/bhdeveloper1)**, who made the patch that
+  takes X-Men Legends from 49 to 60 frames a second (issue
+  [#966](https://github.com/crazyriddler/xbased/issues/966)).
 - **[P1Login](https://github.com/P1Login)**, for testing on AMD hardware, for
   the logs and workarounds shared with other users, and for the help across
   many issues.
@@ -505,7 +526,7 @@ here thanks to them.
 
 ## Code signing policy
 
-The Windows versions up to 1.4.9 aren't signed. I've applied to get the next
+The Windows versions up to 1.4.16 aren't signed. I've applied to get the next
 ones signed. Free code signing provided by [SignPath.io](https://about.signpath.io),
 certificate by [SignPath Foundation](https://signpath.org).
 

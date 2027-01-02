@@ -293,6 +293,17 @@ unsigned long long uwp_mem_limit(void)
     return s_lim;
 }
 
+unsigned long long uwp_mem_usage(void)
+{
+    UINT64 used = 0;
+    Insp *m = mem_manager();
+    if (m) {
+        ((HRESULT(STDMETHODCALLTYPE *)(Insp *, UINT64 *))m->v->m[0])(m, &used);
+        m->v->Release(m);
+    }
+    return used;
+}
+
 /* LocalState without the Windows Runtime: an app container's LOCALAPPDATA
  * is its package's data folder's AC. Before SDL runs the app nothing may
  * touch the runtime: an apartment made and torn down there left

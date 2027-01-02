@@ -17,9 +17,7 @@ typedef enum HleShaderStage {
     HLE_SHADER_VERTEX = 0,
     HLE_SHADER_FRAGMENT = 1,
     HLE_SHADER_COMPUTE = 2,
-#ifdef XBASED_DOZEN
     HLE_SHADER_GEOMETRY = 3,
-#endif
 } HleShaderStage;
 
 void hle_glsl_init(void);

@@ -61,7 +61,9 @@ typedef struct HleCaps {
     bool legacy_vattr;          /* VK_EXT_legacy_vertex_attributes: an attribute may lie at an
                                    address its component size does not divide */
     bool push;                  /* the push block (HleFfPush) fits the push constants,
-                                   else it is a storage buffer (vk/draw.c, set 3) */
+                                   else it is in a buffer (vk/draw.c, set 3), */
+    bool push_ubo;              /* ... a uniform one, laid out as the push constants
+                                   (uniformBufferStandardLayout), else a storage one */
     bool push_desc;             /* VK_KHR_push_descriptor for fbfetch's set 2, else sets
                                    from a pool per command buffer */
     bool cbc;                   /* VK_EXT_custom_border_color, else cbc_any is off too */
@@ -89,8 +91,9 @@ typedef struct HleCaps {
     bool d24s8;                 /* D24_UNORM_S8_UINT a sampled, filtered depth attachment,
                                    else D32_SFLOAT_S8_UINT (vk/surf.c) */
     bool vfmt3;                 /* the 3-component 8- and 16-bit vertex formats as the driver
-                                   reports them; off (debug), taken as missing, as on AMD's:
-                                   their 4-component forms then (vk/draw.c vfmt) */
+                                   reports them; off (Intel's for Windows, debug), taken as
+                                   missing, as on AMD's: their 4-component forms then
+                                   (vk/draw.c vfmt) */
     /* Below Vulkan 1.3 (older drivers, Mesa's hasvk): 1.3's parts from their
      * extensions where the driver has them, else emulated (vk/compat.c); each
      * true on a 1.3 device */
@@ -102,7 +105,8 @@ typedef struct HleCaps {
                                    depth and stencil state and vertex strides are in their
                                    pipelines (vk/draw.c PipeKey.ds) */
     bool eds2;                  /* extended dynamic state 2, else depth bias and primitive
-                                   restart enables are too, and strips aren't batched */
+                                   restart enables are too, and strips are sewn into one
+                                   (pb/strips.h) */
     /* enabled where present */
     bool gpl, eds3, descriptor_buffer, maint5, sscaled, local_read;
     bool eds3_ub;               /* eds3 with the depth clamp and polygon mode: the
@@ -113,6 +117,9 @@ typedef struct HleCaps {
     bool unused_att;            /* (with it) a pipeline drawn with a target or a depth buffer
                                    it has and the pass has not
                                    (VK_EXT_dynamic_rendering_unused_attachments) */
+    bool coarse;                /* VK_KHR_fragment_shading_rate: a draw's pixels shaded two by
+                                   two (vk/draw.c, the interpreters') */
+    bool reg_arrays;            /* HLE_QUIRK_REG_ARRAYS, and 16-bit floats in the shaders */
     bool fbfetch;               /* local read (+ push descriptors or pooled sets):
                                    combiner stages that sample the bound colour target
                                    read it as an input attachment (vk/draw.c
@@ -129,11 +136,14 @@ typedef struct HleCaps {
                                  * one pixel) */
     bool point_quads;           /* no large points, a geometry stage: wider points drawn as
                                    squares it makes (vk/draw.c point_quads) */
-    bool line_quads;            /* no wide lines, a geometry stage: lines wider than a pixel
-                                   drawn as rectangles it makes (vk/draw.c line_quads) */
 #endif
+    bool border_two;            /* no border colours but Vulkan's three (cbc_any off): a stage
+                                   with another is read through two samplers (shader/psh.h
+                                   HLE_PSH_BORDER) */
     bool wide_lines;            /* enabled when present: lines as wide as the NV2A's
                                    SET_LINE_WIDTH */
+    bool line_quads;            /* no wide lines, a geometry stage: lines wider than a pixel
+                                   drawn as rectangles it makes (vk/draw.c line_quads) */
     bool logic_op;              /* the chip's logic operations by the GPU's own */
     bool fill_lines;            /* fillModeNonSolid: SET_FRONT / BACK_POLYGON_MODE's
                                    lines and points */
@@ -144,6 +154,9 @@ typedef struct HleCaps {
     int present_wait;           /* which pictures have been on the display, asked of the
                                    driver (vk/swapchain.c): 1 by VK_KHR_present_id and _wait,
                                    2 by _id2 and _wait2, 0 it doesn't tell */
+    bool display_timing;        /* Android: a present can have the instant it goes on the display,
+                                   and the system tells when each did (VK_GOOGLE_display_timing;
+                                   vk/swapchain.c hle_present_for) */
     bool lod_bias;              /* samplers take a LOD bias, else the shaders add it
                                    (shader/ff.h hle_glsl_lod_bias; bindless off with it) */
     float max_lod_bias;         /* maxSamplerLodBias */
@@ -160,7 +173,10 @@ typedef struct HleVk {
     VkPhysicalDevice phys;
     VkDevice dev;
     VkQueue queue;
-    uint32_t qfam;
+    VkQueue present;            /* the window's presents': one of its own (vkdev.c own_present), else queue */
+    VkQueue compute;            /* ... or this one, of family cfam, where the window takes them from it
+                                   (HLE_QUIRK_PRESENT_COMPUTE; else NULL: swapchain.c present_queue) */
+    uint32_t qfam, cfam;
     struct VolkDeviceTable t;   /* device-level entry points of `dev` (volk.h declares
                                  * only the struct tag, no typedef) */
     VkPhysicalDeviceProperties props;
@@ -193,7 +209,8 @@ const char *hle_vk_result_text(VkResult r);
 void hle_vk_set_ready(void);
 /* g_hvk.queue's external synchronization: the render thread, the window's
  * presenter and a capture submit to it. Not held over a wait for a pass of
- * the presenter's (hle_vk_idle). */
+ * the presenter's (hle_vk_idle). g_hvk.present, where it is another, and
+ * g_hvk.compute are the presenter's alone and need none. */
 void hle_vk_queue_lock(void);
 void hle_vk_queue_unlock(void);
 /* Waits for all that went to the queue before the call, the presenter's

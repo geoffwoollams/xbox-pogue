@@ -116,6 +116,16 @@ uint32_t hle_host_frame_holds_timed_out(void)
     return nc_ke_frame_holds_timed_out();
 }
 
+int64_t hle_host_cpu_idle_ns(void)
+{
+    return (int64_t)nc_irq_idle_ns();
+}
+
+bool hle_host_cpu_idling(void)
+{
+    return nc_irq_idling();
+}
+
 void hle_host_code_changed(void)
 {
     g_flush = true;

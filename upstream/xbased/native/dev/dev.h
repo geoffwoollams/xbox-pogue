@@ -36,6 +36,11 @@ void nc_dev_nv2a_av_title_set(uint32_t shape);
 uint32_t nc_dev_nv2a_av_title(void);
 /* ... as the title (its id) last had it, in this or an earlier run (0: never seen) */
 uint32_t nc_dev_nv2a_av_title_remembered(void);
+/* Whether a title that says 4:3 draws for 16:9 (pb/pbdraw.h
+ * hle_pbd_shape_drawn), with the console set to widescreen or without: as
+ * last seen, in this or an earlier run */
+bool nc_dev_nv2a_av_drawn(bool wide_tv);
+void nc_dev_nv2a_av_drawn_set(bool wide_tv, bool wide);
 /* The titles that run at their own frame rate whatever the options say
  * (uncapped, their threads race): 1 for one of them. _pace sets it for the
  * title that boots, the vblank then never comes early for it. */
@@ -49,23 +54,26 @@ void nc_dev_nv2a_display_vsync(uint64_t ns);
 /* The display's own refresh period (its mode's, ns; 0: unknown): the vblank
  * locks to the vsyncs seen only while they keep to it. */
 void nc_dev_nv2a_display_nominal(uint64_t period_ns);
-#ifdef XBASED_UWP
-/* The display's refresh period as its vsyncs have it (ns; 0: not yet: the
- * Xbox's vsync.c) */
+/* The display's refresh period as its vsyncs have it (ns; 0: not yet) */
 uint64_t nc_dev_nv2a_display_period(void);
-#else
 /* The display mode's refresh period (ns; 0: not known) */
 uint64_t nc_dev_nv2a_mode_period(void);
 /* The presenter gives the display a picture for each refresh, and the vsyncs
  * it sees them go on at (hle_host_display_sync) */
 void nc_dev_nv2a_display_filled(bool on);
-#endif
+/* The display refreshes as pictures come (G-Sync, FreeSync), as its vsyncs
+ * had it when it was last not given one for each */
+bool nc_dev_nv2a_display_variable(void);
 /* When the last vblank came (host monotonic ns), and one's period */
 uint64_t nc_dev_nv2a_last_vblank(void);
 uint64_t nc_dev_nv2a_vblank_period(void);
+/* How near whole refreshes a pace must be for its vblanks to keep to them */
+uint64_t nc_dev_nv2a_lock_near(uint64_t every);
 /* The frame rate lifted: the vblanks come by the game's flips, or by its
  * limit, not by that period */
 bool nc_dev_nv2a_uncapped(void);
+/* The limit's refreshes of the display (0: none, or no whole number of them) */
+unsigned nc_dev_nv2a_limit_refreshes(void);
 /* Where the title's movie player counts its reads of the vblanks' count
  * (kernel/fixups.c): while they go on, a movie plays by it and the vblanks
  * come by that period, the frame rate lifted or not. */
@@ -87,6 +95,12 @@ bool nc_dev_nv2a_vblank_timed(void);
 void nc_dev_nv2a_display_pickup(uint64_t ns);
 /* ... and it picked up one that came then */
 void nc_dev_nv2a_display_came(uint64_t ns);
+#ifdef __ANDROID__
+/* The compositor takes what there is so long after each vsync */
+void nc_dev_nv2a_display_takes(int64_t after_ns);
+/* (0: the system didn't say) */
+int64_t nc_dev_nv2a_display_look(void);
+#endif
 /* The panel's next vsync after `after` (host monotonic ns); 0 if not known. */
 uint64_t nc_dev_nv2a_next_vsync(uint64_t after);
 /* Register files for the remaining windows (0xFE000000-0xFFFFFFFF). */
@@ -131,7 +145,7 @@ void nc_port_end(void);
  * run allocated freed and every device's statics as before the first run
  * (the MMIO and interrupt registries too), so the next nc_core_boot's
  * device inits run as in a new process. The next run's options (core/
- * options.c: audio=, hrtf=, net=...) are applied after it. */
+ * options.c: audio=, net=...) are applied after it. */
 void nc_dev_stop(void);
 void nc_dev_end(void);
 /* each device's part of them (nc_dev_stop / nc_dev_end call these) */

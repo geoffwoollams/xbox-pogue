@@ -7,12 +7,14 @@
 #include "hw/xbox/hle/hitch.h"
 #include "hw/xbox/hle/mem/barrier.h"
 #include "hw/xbox/hle/mem/guestmem.h"
+#include "hw/xbox/hle/pb/framehold.h"
 #include "hw/xbox/hle/pb/kelvin.h"
 #include "hw/xbox/hle/pb/pbdraw.h"
 #include "hw/xbox/hle/pb/pbmode.h"
 #include "hw/xbox/hle/pb/pbstate.h"
 #include "hw/xbox/hle/pb/pusher.h"
 #include "hw/xbox/hle/prop.h"
+#include "hw/xbox/hle/util/thread.h"
 #include "hw/xbox/hle/vk/back.h"
 #include "hw/xbox/hle/vk/display.h"
 
@@ -56,6 +58,12 @@
 #define SURF_MODULO 0x70000000u
 
 #define NV_NO_OPERATION 0x0100u               /* any class */
+/* ... its argument in D3D's software traps: what the handler does, and in a
+ * flip's (D3D's Swap) its presentation interval, 0: at once (0x100 beside it:
+ * at once when late; the frame buffer's address above) */
+#define TRAP_KIND   0x1Fu
+#define TRAP_FLIP   1u
+#define TRAP_INTERVAL(v) ((v) >> 5 & 7)
 
 /* Kelvin (class 0x97) methods with an effect here. */
 #define NV097_SET_FLIP_READ                    0x0120u
@@ -106,18 +114,26 @@ static struct {
     bool trap_wait;                     /* a software trap until the ISR clears it */
     uint32_t trap_flips;                /* ... the flips counted as it came (pace_flip) */
     uint32_t trap_starts;               /* ... the display's starts so far (g_starts) */
+    uint32_t flip_word;                 /* the last flip trap's word (flips_by_vblanks), 0: none yet */
+    uint8_t flip_twice;                 /* ... the last flips in a trap: no vblank since the one before */
+    bool flip_free;                     /* ... so more than now and then: the word means something else */
     int64_t pace_until;                 /* a flip in a trap's handler: no further till then */
-    int64_t pace_slot;                  /* ... the last one's slot on the limit's grid */
+    int64_t pace_slot;                  /* ... the last one's slot on the limit's grid (atomic) */
     uint32_t pace_flips;                /* ... the flips counted by then (g_fl_flips) */
     uint32_t sub_r[8][0x400 / 4];       /* the 2D objects' methods, by subchannel */
     uint32_t s2d[0x400 / 4];            /* the 2D surfaces' (one at a time in D3D) */
     uint64_t blits, m2mfs, copies_skipped;
-    volatile bool in_run;               /* debug: the decode thread is in the pusher */
+    volatile bool in_run;               /* the decode thread is in the pusher */
     uint32_t disp_pa;                   /* hle_pb_display_start's, for the decode thread */
     bool disp_req;
     bool disp_flip;                     /* ... it was D3D's flip (hle_pbd_flip_due) */
-    bool overlay_req;                   /* hle_pb_overlay_changed's */
-    bool overlay_show;
+    bool overlay_req;                   /* overlay_take's, for the decode thread */
+    bool overlay_wait;                  /* ... a picture not shown yet: at the next vblank, */
+    bool overlay_now;                   /* and that one came (for the decode thread) */
+    bool overlay_due;                   /* a vblank since the last picture taken */
+    bool overlay_more;                  /* its buffer written again since then, */
+    unsigned overlay_quiet;             /* and the vblanks since */
+    uint32_t overlay_pa;                /* the buffer of the last one */
     bool scan_req;                      /* hle_pb_vblank's */
     uint32_t fb_pa;                     /* hle_pb_display_fb's, for the decode thread */
     bool fb_req;
@@ -211,11 +227,52 @@ void hle_pb_display_blank(bool on)
     hle_pb_kick();
 }
 
+/* The overlay as its registers have it now, for the decode thread (show: to
+ * be seen from the next vblank on) */
+static void overlay_take(bool show)
+{
+    __atomic_store_n(&g_pb.overlay_more, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pb.overlay_req, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_pb.overlay_wait, show, __ATOMIC_RELEASE);
+    hle_pb_kick();
+}
+
+/* Whether it shows a buffer: PVIDEO's own word for it */
+static bool overlay_shown(void)
+{
+    return hle_host_gpu_reg(0x008700) & 1;
+}
+
+/* The vblanks with nothing written after which a buffer written again since
+ * it was taken is taken once more: the title is through with it. */
+#define OVERLAY_QUIET 6u
+
+/* Whether the overlay's last picture is to be shown now */
+static bool overlay_vblank(void)
+{
+    if (__atomic_load_n(&g_pb.overlay_more, __ATOMIC_RELAXED) &&
+        __atomic_add_fetch(&g_pb.overlay_quiet, 1, __ATOMIC_RELAXED) > OVERLAY_QUIET) {
+        overlay_take(true);
+    }
+    __atomic_store_n(&g_pb.overlay_due, true, __ATOMIC_RELAXED);
+    return __atomic_exchange_n(&g_pb.overlay_wait, false, __ATOMIC_ACQ_REL);
+}
+
 void hle_pb_vblank(void)
 {
+    if (!g_pb.on) {
+        return;
+    }
+    const bool overlay = overlay_vblank();
     /* flipping titles present well within the idle time: no kick for them */
-    if (g_pb.on && hle_pbd_scan_due()) {
+    const bool scan = hle_pbd_scan_due();
+    if (overlay) {
+        __atomic_store_n(&g_pb.overlay_now, true, __ATOMIC_RELEASE);
+    }
+    if (scan) {
         __atomic_store_n(&g_pb.scan_req, true, __ATOMIC_RELEASE);
+    }
+    if (overlay || scan) {
         hle_pb_kick();
     }
 }
@@ -236,9 +293,18 @@ void hle_pb_overlay_changed(bool show)
     if (!g_pb.on) {
         return;
     }
-    __atomic_store_n(&g_pb.overlay_show, show, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_pb.overlay_req, true, __ATOMIC_RELEASE);
-    hle_pb_kick();
+    if (show) {
+        const uint32_t pa = hle_host_gpu_reg(0x008900) + hle_host_gpu_reg(0x008920);
+        if (!__atomic_exchange_n(&g_pb.overlay_due, false, __ATOMIC_RELAXED) && pa == g_pb.overlay_pa) {
+            __atomic_store_n(&g_pb.overlay_quiet, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_pb.overlay_more, true, __ATOMIC_RELAXED);
+            return;
+        }
+        g_pb.overlay_pa = pa;
+    } else {
+        g_pb.overlay_pa = 0;                /* the next one is taken, whatever its buffer */
+    }
+    overlay_take(show);
 }
 
 static bool flip_done(void);
@@ -376,8 +442,8 @@ static int kelvin(uint32_t m, uint32_t v)
         if (!flip_done()) {
             hle_host_gpu_trace(HLE_GTR_FLIP_STALL, surf_get(SURF_READ) << 4 | surf_get(SURF_WRITE));
             __atomic_add_fetch(&g_flip_stalls, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_pb.flip_wait_ns, hle_now_ns(), __ATOMIC_RELAXED);
             __atomic_store_n(&g_pb.flip_wait, true, __ATOMIC_RELEASE);
-            g_pb.flip_wait_ns = hle_now_ns();
             g_pb.flip_mark = hle_host_gpu_trace_mark();
             if (g_flip_wait_cb) {
                 g_flip_wait_cb();
@@ -1122,7 +1188,7 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
     if (__builtin_expect(g_pbd_join_on, 0) && g_pb.p.get >= g_pbd_join_to) {
         hle_pbd_join_check(m, v, g_pb.obj_class[subch] == 0x97);   /* draws joined: drawn first? */
     }
-    if (m == NV_NO_OPERATION && g_pb.runs_ok && ((v & 0x1F) == 3 || (v & 0x1F) == 4) && run_record(v)) {
+    if (m == NV_NO_OPERATION && g_pb.runs_ok && ((v & TRAP_KIND) == 3 || (v & TRAP_KIND) == 4) && run_record(v)) {
         g_pb.runs++;
         trap_past(g_pb.p.dma_base + g_pb.p.get);
         return HLE_PB_GO;
@@ -1140,6 +1206,9 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
                     surf_get(SURF_WRITE));
         }
         hle_host_gpu_trace(HLE_GTR_TRAP, v);
+        if ((v & TRAP_KIND) == TRAP_FLIP) {
+            g_pb.flip_word = v;
+        }
         hle_pbd_trap();                         /* before its handler, which may flip */
         hle_host_gpu_reg_set(NV_PGRAPH_TRAPPED_ADDR, subch << 16 | m);
         hle_host_gpu_reg_set(NV_PGRAPH_TRAPPED_DATA_LOW, v);
@@ -1277,7 +1346,26 @@ static bool dma_object(uint32_t *base, uint32_t *limit, uint32_t *inst)
  * frames, over in a third of a second instead of six. With one front buffer
  * (each frame copied into it, D3DSWAPEFFECT_COPY) it is the same one every
  * time: F1 2002 (Japan) raced at up to 79 a second, faster than it should
- * (#857). */
+ * (#857).
+ *
+ * Not the titles that flip at once only when late (D3D's ONE_ and
+ * TWO_OR_IMMEDIATE, the interval in the trap's word): their handler counts
+ * the vblanks since the last flip and leaves the frame to the vblank's with
+ * fewer than the interval, so they never outrun it, unless the limit asks
+ * for less. Held here, one that had been late once stayed late: its picture
+ * went to the display only once the decoder went on, the next frame came
+ * right after its slot, late again, and its handler flipped that at once too,
+ * for as long as the scene lasted. Burnout 3, Ninja Gaiden Black, Forza or
+ * Far Cry then answered the pad a frame later than when they had never been
+ * late (Ninja Gaiden Black 61 ms from the stick to the screen, 41 so), and
+ * whether they did was down to a hitch. */
+static bool flips_by_vblanks(int64_t every)
+{
+    const int64_t n = TRAP_INTERVAL(g_pb.flip_word);
+    return n && !__atomic_load_n(&g_pb.flip_free, __ATOMIC_RELAXED) &&
+           n * hle_host_vblank_period_ns() >= every - every / 16;
+}
+
 /* A flip later than its slot keeps the grid: it is on the slot it came in
  * (its picture due there, the presenter's lead covering the rest) when that
  * is less than half the pace behind it, else on the next. From where it came
@@ -1297,8 +1385,11 @@ static void pace_flip(void)
 {
     const int64_t every = hle_host_flip_min_ns(), now = hle_now_ns();
     g_pb.pace_flips = __atomic_load_n(&g_fl_flips, __ATOMIC_ACQUIRE);
-    if (every <= 0) {
-        g_pb.pace_slot = 0;
+    if (every <= 0 || flips_by_vblanks(every)) {
+        if (g_pb.pace_slot) {
+            __atomic_store_n(&g_pb.pace_slot, 0, __ATOMIC_RELAXED);
+            hle_host_flip_slot(0, 0);           /* none: the flips due at their vblanks */
+        }
         return;
     }
     const int64_t next = g_pb.pace_slot + every;
@@ -1311,13 +1402,13 @@ static void pace_flip(void)
             want += every;
         }
     }
-    g_pb.pace_slot = hle_host_flip_slot(want, every);
+    __atomic_store_n(&g_pb.pace_slot, hle_host_flip_slot(want, every), __ATOMIC_RELAXED);
     /* (a flip less than an eighth of that early holds nothing: one on a
      * vblank of its own, a little before the grid's, loses no time) */
     if (g_pb.pace_slot - now > every / 8) {
         g_pb.pace_until = g_pb.pace_slot;
         HLE_RUN_STATIC(int64_t, s_logged, 0)
-        if (s_logged != every) {
+        if (llabs(every - s_logged) > every / 16) {
             s_logged = every;
             hle_log("xbased-hle-pb", "flips in a trap's handler (IMMEDIATE presents): at most %.1f a second",
                     1e9 / (double)every);
@@ -1345,8 +1436,13 @@ static void consume_pass(void)
     if (__atomic_exchange_n(&g_pb.scan_req, false, __ATOMIC_ACQ_REL)) {
         hle_pbd_scanout();
     }
+    /* looked at first: the picture it shows is asked for before it */
+    const bool overlay = __atomic_exchange_n(&g_pb.overlay_now, false, __ATOMIC_ACQ_REL);
     if (__atomic_exchange_n(&g_pb.overlay_req, false, __ATOMIC_ACQ_REL)) {
-        hle_pbd_overlay(__atomic_load_n(&g_pb.overlay_show, __ATOMIC_RELAXED));
+        hle_pbd_overlay(overlay_shown());
+    }
+    if (overlay) {
+        hle_pbd_overlay_frame();
     }
     if (__atomic_exchange_n(&g_pb.gamma_req, false, __ATOMIC_ACQ_REL)) {
         hle_pbd_gamma(g_pb.gamma);
@@ -1841,258 +1937,90 @@ static bool decoder_held(void)
  * frame then begins at a flip. Its vCPU goes on meanwhile (the vblank's
  * ISR and DPC, and D3D's traps, which the flip comes by: holding the vCPU
  * itself delayed them, and the flips, a frame or more). At most one hold a
- * frame, of at most 50 ms. Counts that don't add up (a title that swaps
- * another way, or a run started mid-stream) start over, and hold nothing. */
+ * frame, and none much longer than its flip should take. Which titles, and
+ * when: framehold.h. Counts that don't add up (a title that swaps another
+ * way, or a run started mid-stream) start over, and hold nothing. */
 
 static struct {
     bool synced;
     uint32_t pos;                       /* where the scan of the pushed words goes on (DMA offset) */
     uint32_t ends;                      /* frames finished in what was pushed */
     bool hold;                          /* the push holds its CPU (hle_pb_put) */
-    bool quick;                         /* the CPU quick enough to be held (hle_pb_pushed) */
+    bool held;                          /* ... the last frame's end did: how that hold ended not looked at yet */
+    uint32_t timeouts;                  /* ... the kernel's holds ended at their longest by then */
 } g_fl;
 
-/* flips: the last one's time and the time between the last two (any
- * thread); the CPU's own time to make a frame (smoothed), from its frame's
- * start (the last frame end or a flip since, whichever came later) */
-static int64_t g_fl_flip_ns, g_fl_every_ns, g_fl_end_ns, g_fl_work_ns;
+/* Told of the frames' ends by the guest's thread, of the flips by the one
+ * that shows them (the guest's, the decoder's now and then). */
+static HleFrameHold g_fh;
+static HleMutex g_fh_lock = {PTHREAD_MUTEX_INITIALIZER};
 
-/* The titles held with the GPU a swap short of the frame before too (the
- * test is otherwise the GPU through every frame but this one). Tony Hawk's
- * Pro Skater 3 moves its world by the vblanks counted between its frames
- * (its vblank callback's count, the last 4 averaged) and fills its push
- * buffer until D3D waits for room, freed by the GPU's trap a little after
- * each flip: its CPU then ends the frame some 0.05 ms before the GPU swaps
- * the one before, and the hold went in one frame and not the next. Held, a
- * frame began at the flip; unheld, the next began 1 ms later in the same
- * vblank: steps of 2 and 0 vblanks, a judder at an even 60 fps (#645, its
- * Foundry: 99 such pairs in 30 s; held this way too, 1). Every edition: the
- * id and the certificate's title. */
-static uint32_t g_fl_lag;
-
-void hle_pb_title(uint32_t title_id, const char *name)
+static void fl_say(int said, int64_t ns, int own, int64_t step)
 {
-    static const struct {
-        uint32_t id;
-        const char *name;   /* in the certificate's title, any case (NULL: the id only) */
-    } k_lag[] = {
-        {0x41560004, "pro skater 3"},
+    static const char *const k_said[] = {
+        [HLE_FHOLD_IN] = "begin",
+        [HLE_FHOLD_LATE] = "stop for now, a held frame took too long",
+        [HLE_FHOLD_WAITS] = "stop for now, the title waits by itself",
+        [HLE_FHOLD_STUCKS] = "stop for now, two ended with no flip",
+        [HLE_FHOLD_TIGHT] = "need a frame more ready for now, the last ones hardly made it",
+        [HLE_FHOLD_BUSY] = "stop for now, the GPU is at its limit",
+        [HLE_FHOLD_PACE] = "go on, the title's pace is another now",
+        [HLE_FHOLD_SLOWS] = "stop till another stream, the title slows down with them",
+        [HLE_FHOLD_STOPS] = "stop till another stream, the flips come only after them",
     };
-    char low[64] = "";
-    for (unsigned i = 0; name && name[i] && i < sizeof(low) - 1; i++) {
-        low[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
-    }
-    g_fl_lag = 0;
-    for (unsigned i = 0; i < ARRAY_SIZE(k_lag); i++) {
-        if (k_lag[i].id == title_id || (k_lag[i].name && strstr(low, k_lag[i].name))) {
-            g_fl_lag = 1;
-        }
-    }
-}
-
-/*
- * What a hold costs the display. The hold is for a CPU much quicker than
- * the display (the quick test, hle_pb_pushed), and costs nothing there: the
- * frame begun at the flip is ready in time for its own. The quick test,
- * though, is against the time between flips, which a hold that costs the
- * display stretches itself, and it then keeps holding. Each frame begun
- * after a hold is judged as it is shown (hle_pb_frame_shown), in steps of the
- * game's pace (a vblank, or the limit's), against the game's own time
- * between flips: the steps a frame that waited ready for its flip took (a
- * presentation interval of 2: two), else one. Holds begin only once
- * FL_OWN_ROW frames in a row waited the same steps (held from a savestate's
- * first frames, Vice City at Original read as one step, its two as slowing
- * down, and lost the hold).
- *
- * Held, each frame begins at a flip, so the time the game reads between its
- * frames is the time between its flips: one step apart, a console's own
- * rhythm, the least there is. Further apart it is the time the game chose,
- * never less, and a title that sets its presentation interval by that time
- * never sees room to go back, only to go up. Crazy Taxi 3 went in on a
- * loading screen (frames of 0.3 ms, flips 2 steps apart) and played held,
- * its frames ready and waiting 3 and 4 steps: 20 and 15 fps until the game
- * was closed (#407). (Unheld it picks 30 at times by itself, its CPU idle
- * and 3 frames queued, D3D's most: the game's own choice, not the hold's.)
- * The steps alone can't tell it from a title that needs the hold there:
- * Vice City at Original, 2 steps apart too, is the one the hold was made for
- * (5326e7103a). What the game does once held can, three ways a hold costs:
- *
- * The game slows down held: three of the last 8 held frames that waited
- * ready for more steps than the game's own when the hold went in, and there
- * are no more holds until the push buffer's count syncs again (another
- * stream, after a load). Crazy Taxi 3 so: off within its first holds into
- * play (waited 3 steps, its own 2), and it goes on as unheld.
- *
- * Or held, a CPU and a GPU that worked side by side take turns: the GPU
- * finishes the frame it has while the CPU waits, then waits itself for the
- * CPU's next, and when the two no longer fit in the game's time, frames
- * begun after a hold come a step or more late: suspect when one came later
- * than the game's own time, the moment it was ready (not waiting ready), and
- * late by no more than the hold lasted (later, the frame took that long by
- * itself: a hitch, a load, not the hold). Three suspects in the last 8 held
- * frames and the hold is left off for FL_PROBE frames, timed too: when they
- * come half a step sooner than the suspects or more, the hold costs the
- * display and stays off until a resync; else their time is the game's own,
- * and the hold goes on.
- *
- * Or the flip waited for comes only once the hold ends (the game's thread,
- * held right after its push, would do its own part of the flip after it):
- * each hold runs to its longest, 50 ms. FL_TIMEOUTS holds in a row that end
- * so, and no more holds until a resync. On time a hold ends at the game's
- * next flip, never its longest.
- */
-#define FL_RING 32
-#define FL_PROBE 12
-#define FL_PROBE_SKIP 3                 /* shown first in a probe: begun before it */
-#define FL_HOLD_MAX 50000000ll          /* a hold's longest (the kernel's FRAME_HOLD_MAX_NS) */
-#define FL_TIMEOUTS 2
-#define FL_HOLDS_APART 1000000000ll     /* holds this far apart: they go in anew */
-#define FL_OWN_ROW 4                    /* frames in a row that waited the same steps: the game's own */
-#define FL_GAP_MAX 250000000ll          /* flips further apart: a pause or a load, not judged */
-static struct {
-    int64_t req_ns;                     /* a hold asked for, its flip not yet come (fl_hold) */
-    uint32_t req_frame;                 /* ... the frame begun after it */
-    int64_t held_ns[FL_RING];           /* frames begun after a hold: how long it held */
-    uint32_t held_frame[FL_RING];
-    int64_t last_ns, step_ns;           /* the last frame shown; the pace's step */
-    int own;                            /* the game's own steps between flips (0: one) */
-    int own_row;                        /* ... the last frames that waited it, in a row */
-    bool own_known;                     /* FL_OWN_ROW so: holds may begin */
-    int own_in;                         /* ... as the holds went in (fl_hold) */
-    int64_t hold_ns;                    /* the last hold asked for */
-    uint8_t slow;                       /* the last 8 held frames shown: waited past own_in */
-    uint8_t hist;                       /* ... suspect (bit 0 the last) */
-    int susp_steps, susp_n;             /* the suspects' steps */
-    int probe;                          /* frames to show yet in a probe (no holds) */
-    int probe_steps, probe_n;
-    bool off;                           /* the hold costs the display: none till a resync */
-    uint32_t timeouts;                  /* the kernel's holds ended at their longest, as last seen */
-    int timeouts_row;                   /* ... the last holds' in a row */
-    unsigned logged;
-} g_flc;
-
-static void fl_cost_reset(void)
-{
-    const unsigned logged = g_flc.logged;
-    memset(&g_flc, 0, sizeof(g_flc));
-    g_flc.logged = logged;
-    g_flc.timeouts = hle_host_frame_holds_timed_out();
-}
-
-static int fl_own(void)
-{
-    return g_flc.own > 0 ? g_flc.own : 1;
-}
-
-void hle_pb_frame_shown(uint32_t frame, int64_t swap_ns)
-{
-    const int64_t now = hle_now_ns(), step = hle_host_flip_min_ns();
-    if (g_flc.req_ns) {
-        /* the flip that ends the hold asked for (or after its longest) */
-        const int64_t h = now - g_flc.req_ns;
-        g_flc.held_ns[g_flc.req_frame % FL_RING] = h < FL_HOLD_MAX ? h : FL_HOLD_MAX;
-        g_flc.held_frame[g_flc.req_frame % FL_RING] = g_flc.req_frame;
-        g_flc.req_ns = 0;
-    }
-    const uint32_t slot = frame % FL_RING;
-    const int64_t held = g_flc.held_frame[slot] == frame ? g_flc.held_ns[slot] : 0;
-    g_flc.held_frame[slot] = 0;
-    const int64_t last = g_flc.last_ns;
-    g_flc.last_ns = now;
-    if (step != g_flc.step_ns) {
-        /* another pace (the frame rate setting, fast forward): judged afresh */
-        const int64_t req = g_flc.req_ns;
-        const uint32_t req_frame = g_flc.req_frame;
-        fl_cost_reset();
-        g_flc.step_ns = step;
-        g_flc.last_ns = now;
-        g_flc.req_ns = req;
-        g_flc.req_frame = req_frame;
-        return;
-    }
-    if (step <= 0) {
-        g_flc.own_known = true;             /* no pace (Unlocked): no steps to judge by */
-        return;
-    }
-    if (!last || now - last > FL_GAP_MAX) {
-        return;                             /* a pause, a load */
-    }
-    const int64_t d = now - last;
-    const int steps = (int)((d + step / 2) / step);
-    const bool waited = swap_ns && now - swap_ns >= step * 3 / 4;
-    if (waited && steps >= 1 && steps <= 4) {
-        g_flc.own_row = steps == g_flc.own ? g_flc.own_row + 1 : 1;
-        g_flc.own = steps;                  /* ready, it waited for the game's own time */
-        g_flc.own_known |= g_flc.own_row >= FL_OWN_ROW;
-    } else if (steps >= 1 && steps < fl_own()) {
-        g_flc.own = steps;
-    }
-    if (g_flc.probe) {
-        if (g_flc.probe <= FL_PROBE - FL_PROBE_SKIP) {
-            g_flc.probe_steps += steps;
-            g_flc.probe_n++;
-        }
-        if (--g_flc.probe) {
-            return;
-        }
-        /* unheld half a step sooner or more: the hold cost the display */
-        const int sn = g_flc.susp_n, ss = g_flc.susp_steps, pn = g_flc.probe_n, ps = g_flc.probe_steps;
-        const bool cost = sn && pn && 2 * ps * sn <= (2 * ss - sn) * pn;
-        if (cost) {
-            g_flc.off = true;
-        } else if (sn) {
-            g_flc.own = (2 * ss + sn) / (2 * sn);       /* the game's own time, held or not */
-        }
-        if (g_flc.logged++ < 16) {
-            hle_log("xbased-hle-pb", "frame latency hold: frames %.1f steps apart held, %.1f without it: %s "
-                    "(steps of %.1f ms)", sn ? (double)ss / sn : 0.0, pn ? (double)ps / pn : 0.0,
-                    cost ? "no more holds till the push buffer syncs again" : "the game's own, holds go on",
-                    step / 1e6);
-        }
-        g_flc.hist = 0;
-        g_flc.susp_steps = g_flc.susp_n = g_flc.probe_steps = g_flc.probe_n = 0;
-        return;
-    }
-    if (!held || g_flc.off) {
-        return;
-    }
-    /* waited ready for more steps than the game's own as the holds went in:
-     * the hold slows the game down */
-    g_flc.slow = (uint8_t)(g_flc.slow << 1 | (waited && g_flc.own_in && steps > g_flc.own_in));
-    if (__builtin_popcount(g_flc.slow) >= 3) {
-        g_flc.off = true;
-        if (g_flc.logged++ < 16) {
-            hle_log("xbased-hle-pb", "frame latency hold: held frames waited %d steps for their flips, the game's "
-                    "own %d as the hold went in: the game slows down held, no more holds till the push buffer "
-                    "syncs again (steps of %.1f ms)", steps, g_flc.own_in, step / 1e6);
-        }
-        return;
-    }
-    const bool suspect = !waited && steps > fl_own() && d - (int64_t)fl_own() * step <= held + step / 2;
-    g_flc.hist = (uint8_t)(g_flc.hist << 1 | suspect);
-    if (suspect) {
-        g_flc.susp_steps += steps;
-        g_flc.susp_n++;
-    }
-    if (__builtin_popcount(g_flc.hist) >= 3) {
-        g_flc.probe = FL_PROBE;             /* the next frames unheld, to compare */
-        g_flc.probe_steps = g_flc.probe_n = 0;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
+    if (said && s_logged++ < 16) {
+        hle_log("xbased-hle-pb", "frame latency: holds %s (%.1f ms; frames %d steps of %.1f ms apart)",
+                k_said[said], (double)ns / 1e6, own, (double)step / 1e6);
     }
 }
 
 void hle_pb_flip_read(void)
 {
+    /* (in a trap's handler: how often sooner than the vblank after the flip
+     * before, which a title that counts them never is; flips_by_vblanks) */
+    HLE_RUN_STATIC(uint64_t, s_vblanks, 0)
+    const uint64_t vblanks = hle_host_vblank_count();
+    if (__atomic_load_n(&g_pb.trap_wait, __ATOMIC_ACQUIRE)) {
+        g_pb.flip_twice = (uint8_t)(g_pb.flip_twice << 1 | (vblanks == s_vblanks));
+        if (__builtin_popcount(g_pb.flip_twice) >= 4) {
+            __atomic_store_n(&g_pb.flip_free, true, __ATOMIC_RELAXED);
+        }
+    }
+    s_vblanks = vblanks;
     __atomic_add_fetch(&g_fl_flips, 1, __ATOMIC_RELEASE);
 }
 
-void hle_pb_frame_flipped(void)
+void hle_pb_frame_flipped(uint32_t frame, bool before, int64_t swap_ns)
 {
-    const int64_t now = hle_now_ns(), last = __atomic_load_n(&g_fl_flip_ns, __ATOMIC_RELAXED);
-    if (last && now - last > 1000000 && now - last < 200000000) {
-        __atomic_store_n(&g_fl_every_ns, now - last, __ATOMIC_RELAXED);
-    }
-    __atomic_store_n(&g_fl_flip_ns, now, __ATOMIC_RELEASE);
+    const int64_t now = hle_now_ns(), step = hle_host_frame_pace_ns(), idle = hle_host_cpu_idle_ns();
+    const HleFrameShown shown = {
+        .frame = frame,
+        .before = before,
+        .buffers = surf_get(SURF_MODULO) > 2,
+        .from = __atomic_load_n(&g_pb.pace_slot, __ATOMIC_RELAXED),     /* (the decoder stood still till then) */
+        .drawn = swap_ns ? swap_ns : now,
+        .now = now,
+        .step = step,
+    };
+    const bool idling = hle_host_cpu_idling();
+    hle_mutex_lock(&g_fh_lock);
+    hle_framehold_shown(&g_fh, &shown);
+    hle_framehold_flipped(&g_fh, now, idle, idling);
+    const int said = g_fh.said, own = g_fh.own;
+    const int64_t ns = g_fh.said_ns;
+    g_fh.said = 0;
+    hle_mutex_unlock(&g_fh_lock);
     hle_host_frame_flipped();
+    fl_say(said, ns, own, step);
+}
+
+bool hle_pb_frame_coming(int64_t ns)
+{
+    if (__atomic_load_n(&g_pb.flip_wait, __ATOMIC_ACQUIRE)) {
+        return hle_now_ns() - __atomic_load_n(&g_pb.flip_wait_ns, __ATOMIC_RELAXED) < ns;
+    }
+    return g_pb.on && (__atomic_load_n(&g_pb.in_run, __ATOMIC_ACQUIRE) || g_pb.trap_wait || g_pb.pace_until);
 }
 
 /* The frame ends in the words from pos to put; pos where the next scan goes
@@ -2174,7 +2102,10 @@ static void fl_scan(uint32_t put)
         g_fl.pos = pos;
         g_fl.ends = ends;
         g_fl.synced = true;
-        fl_cost_reset();                        /* another stream: the hold judged afresh */
+        g_fl.held = false;
+        hle_mutex_lock(&g_fh_lock);
+        hle_framehold_reset(&g_fh);             /* another stream: the title judged afresh */
+        hle_mutex_unlock(&g_fh_lock);
         return;
     }
     if (!fl_count(base, limit, &g_fl.pos, put, &g_fl.ends)) {
@@ -2194,68 +2125,33 @@ void hle_pb_pushed(uint32_t put)
     const uint32_t ends0 = g_fl.ends;
     fl_scan(put);
     const bool ended = g_fl.synced && g_fl.ends != ends0;   /* a frame's end in this push */
-    const uint32_t taken = hle_pbd_frames_taken();
-    const int32_t waiting = (int32_t)(g_fl.ends - taken);
+    const int32_t waiting = (int32_t)(g_fl.ends - hle_pbd_frames_taken());
     if (g_fl.synced && (waiting < 0 || waiting > 6)) {
         g_fl.synced = false;                    /* counts that don't add up: again at a stall */
     }
-    /* only with the GPU through every frame but this one (its swaps): held
-     * while the GPU still drew the one before, the CPU's next frame waited
-     * on it and the two no longer ran side by side (GTA San Andreas, its GPU
-     * the busier: 30 fps down to 20; a swap short for the titles in g_fl_lag) */
-    const bool gpu_caught_up = (int32_t)(hle_pbd_frames_swapped() - (g_fl.ends - 1u - g_fl_lag)) >= 0;
-    /* ... and only a CPU that makes a frame in under a quarter of the time between
-     * flips: one nearer it (San Andreas' ~25 ms of 33), held to the flip,
-     * finished its next frame past the flip after (20 fps). Once held, it
-     * stays held until its frame takes half that time: Vice City at 60 fps
-     * makes its frames in 4 to 4.5 ms of 16.7, about the quarter, and was
-     * held one frame and not the next, its clock read at the flip or right
-     * after the frame before (4 then 29 ms: driving fast, the city moved
-     * 4 ms in one picture and 29 in the next, 235 times in 31 s); held or
-     * not throughout, every read is 16 to 17 ms after the last. (What the
-     * hold costs the display, whatever these say: hle_pb_frame_shown.) */
-    bool quick = false;
-    if (ended) {
-        const int64_t now = hle_now_ns(), flip = __atomic_load_n(&g_fl_flip_ns, __ATOMIC_ACQUIRE);
-        const int64_t start = flip > g_fl_end_ns ? flip : g_fl_end_ns;
-        if (g_fl_end_ns && now - start < 200000000) {
-            const int64_t w = now - start;
-            g_fl_work_ns = g_fl_work_ns ? g_fl_work_ns + (w - g_fl_work_ns) / 8 : w;
-        }
-        g_fl_end_ns = now;
-        const int64_t every = __atomic_load_n(&g_fl_every_ns, __ATOMIC_RELAXED);
-        g_fl.quick = every && g_fl_work_ns * (g_fl.quick ? 2 : 4) < every;
-        quick = g_fl.quick;
+    if (!ended || !g_fl.synced) {
+        return;
     }
-    g_fl.hold = ended && g_fl.synced && waiting >= 2 && waiting <= 6 && gpu_caught_up && quick &&
-                g_flc.own_known && !g_flc.off && !g_flc.probe;
+    const int64_t now = hle_now_ns(), idle = hle_host_cpu_idle_ns();
+    hle_mutex_lock(&g_fh_lock);
+    if (g_fl.held) {
+        g_fl.held = false;                      /* the last hold is over: its thread runs again, this one */
+        hle_framehold_over(&g_fh, now, hle_host_frame_holds_timed_out() == g_fl.timeouts);
+    }
+    g_fl.hold = hle_framehold_ended(&g_fh, g_fl.ends, waiting, now, idle);
+    const int said = g_fh.said, own = g_fh.own;
+    const int64_t ns = g_fh.said_ns, step = g_fh.step;
+    g_fh.said = 0;
+    hle_mutex_unlock(&g_fh_lock);
+    fl_say(said, ns, own, step);
 }
 
 static void fl_hold(void)
 {
     if (g_fl.hold) {
         g_fl.hold = false;
-        /* the last hold (its thread runs again: this one): ended at its
-         * longest, no flip come */
-        const uint32_t to = hle_host_frame_holds_timed_out();
-        g_flc.timeouts_row = to != g_flc.timeouts ? g_flc.timeouts_row + 1 : 0;
-        g_flc.timeouts = to;
-        if (g_flc.timeouts_row >= FL_TIMEOUTS) {
-            g_flc.off = true;
-            if (g_flc.logged++ < 16) {
-                hle_log("xbased-hle-pb", "frame latency hold: %d holds in a row ended at %d ms, the flip not "
-                        "come (the title's thread does its part): no more holds till the push buffer syncs "
-                        "again", g_flc.timeouts_row, (int)(FL_HOLD_MAX / 1000000));
-            }
-            return;
-        }
-        const int64_t now = hle_now_ns();
-        if (!g_flc.hold_ns || now - g_flc.hold_ns > FL_HOLDS_APART) {
-            g_flc.own_in = fl_own();             /* the holds go in: the game's own time then */
-        }
-        g_flc.hold_ns = now;
-        g_flc.req_ns = now;
-        g_flc.req_frame = g_fl.ends + 1u;     /* the frame begun once it ends */
+        g_fl.held = true;
+        g_fl.timeouts = hle_host_frame_holds_timed_out();
         hle_host_frame_wait();
     }
 }
@@ -2358,7 +2254,7 @@ void hle_pb_state_get(HlePbState *s)
     s->disp_req = g_pb.disp_req;
     s->disp_flip = g_pb.disp_flip;
     s->overlay_req = g_pb.overlay_req;
-    s->overlay_show = g_pb.overlay_show;
+    s->overlay_show = overlay_shown();
     memcpy(s->gamma, g_pb.gamma, sizeof(s->gamma));
     s->gamma_req = g_pb.gamma_req;
     s->gamma_set = g_pb.gamma_set;
@@ -2405,7 +2301,9 @@ void hle_pb_state_set(const HlePbState *s)
     g_pb.disp_req = s->disp_req;
     g_pb.disp_flip = s->disp_flip;
     g_pb.overlay_req = s->overlay_req || s->overlay_show;  /* shown again */
-    g_pb.overlay_show = s->overlay_show;
+    g_pb.overlay_wait = s->overlay_show;
+    g_pb.overlay_now = g_pb.overlay_more = false;
+    g_pb.overlay_pa = 0;
     memcpy(g_pb.gamma, s->gamma, sizeof(s->gamma));
     g_pb.gamma_set = s->gamma_set;
     g_pb.gamma_req = s->gamma_req || s->gamma_set;      /* the ramp applied again */
@@ -2741,7 +2639,7 @@ void hle_pb_diag(void)
             "m2mf %llu copies "
             "skipped %llu vis %llu (kicks %llu) overlays %llu repeats %llu const reuses %llu "
             "vb copied %llu (barrier kicks %llu) unindexed %llu first writes %llu (armed %llu, waits %llu, "
-            "%.0f ms, pages%s) writebacks %llu "
+            "%.0f ms, pages%s; beside the GPU's bytes %llu) writebacks %llu "
             "display written %llu presented %llu dropped %llu waits %llu%s | top%s", kicks - prev_kicks,
             (unsigned long long)(words - prev_words), (unsigned long long)(heads - prev_heads),
             (unsigned long long)total, g_pb.faults, g_pb.last_get,
@@ -2761,7 +2659,7 @@ void hle_pb_diag(void)
             (unsigned long long)vb_copied, (unsigned long long)bnd_kicks, (unsigned long long)unindexed,
             (unsigned long long)hle_barrier_stats().traps, (unsigned long long)hle_barrier_stats().armed,
             (unsigned long long)hle_barrier_stats().waits, hle_barrier_stats().wait_ns / 1e6, wp,
-            (unsigned long long)hle_pbd_writebacks(), (unsigned long long)ds.written,
+            (unsigned long long)hle_barrier_stats().beside, (unsigned long long)hle_pbd_writebacks(), (unsigned long long)ds.written,
             (unsigned long long)ds.presented, (unsigned long long)ds.dropped,
             (unsigned long long)ds.write_waits, state, buf);
     prev_kicks = kicks;
@@ -2804,8 +2702,7 @@ void hle_pb_diag(void)
 }
 
 /* The run's end (nc_hle_end, the decoder joined by hle_pb_stop): the mode's
- * state as a fresh process had it; the title's pacing (hle_pb_title) is
- * told again by the next run's boot. */
+ * state as a fresh process had it. */
 void hle_pb_end(void)
 {
     memset(&g_pb, 0, sizeof(g_pb));     /* (its semaphores destroyed by hle_pb_stop) */
@@ -2825,8 +2722,6 @@ void hle_pb_end(void)
     g_nb_hint = -1;
     memset(&g_sc, 0, sizeof(g_sc));
     memset(&g_fl, 0, sizeof(g_fl));
-    g_fl_flip_ns = g_fl_every_ns = g_fl_end_ns = g_fl_work_ns = 0;
-    g_fl_lag = 0;
-    memset(&g_flc, 0, sizeof(g_flc));
+    hle_framehold_reset(&g_fh);
     memset(&g_park, 0, sizeof(g_park));
 }

@@ -39,6 +39,10 @@ typedef struct NcVm {
      * is opened) */
     uint32_t shadow_base, shadow_size;
     uint32_t phys_end;
+    /* Hosts whose pages are larger than the guest's: RAM seen one guest page
+     * a host page (vm.c own_at), g_nc_grp views of own_len bytes; or NULL */
+    uint8_t *own;
+    uint32_t own_len;
 } NcVm;
 
 /* The hidden memory's size past retail RAM: a contiguous block the console
@@ -99,15 +103,17 @@ static inline uint32_t nc_vm_backing(const NcVm *vm)
 #endif
 
 #ifdef NC_VM_GROUPS
-/* Host pages over 4 KiB: per guest page, the address of its view in the
- * contiguous window (where its RAM page is in a whole host page) while its
- * own host page isn't one block of RAM and it is open to loads and stores; 0
- * for the rest. NULL with 4 KiB host pages. Read by translated code
- * (cpu/a64 checked blocks). */
-const uint32_t *nc_vm_grp_win(void);
+/* Host pages over 4 KiB: per guest page of RAM, where its own view is (vm.c
+ * own_at) from the guest's base, in 4 KiB pages: the low 52 bits, wrapping;
+ * NC_OWN_STORE: for stores too (not the title's read-only pages). 0 for the
+ * rest. NULL with 4 KiB host pages. Read by translated code (cpu/a64 checked
+ * blocks). */
+const uint64_t *nc_vm_grp_own(void);
 /* that entry for guest address va (above 4 GiB: 0) */
-uint32_t nc_vm_grp_win_at(uint64_t va);
+uint64_t nc_vm_grp_own_at(uint64_t va);
 #endif
+/* (its bit) */
+#define NC_OWN_STORE 62
 
 #define NC_PTE_VALID 1u
 
@@ -308,6 +314,12 @@ uint32_t nc_vm_alloc_phys_va(NcVm *vm, uint32_t va, uint32_t len, uint32_t *piec
 bool nc_vm_grp_allows(const NcVm *vm, uint32_t va, bool write);
 bool nc_vm_grp_neighbour(const NcVm *vm, uint32_t va, bool write, uint32_t *at);
 void nc_vm_grp_open(NcVm *vm, uint32_t va);
+/* An access at host that faulted, if it is in a page's own view: 1 the view
+ * has now what the page's state asks (its first access there): it runs
+ * again; 2 the page's own fault. 0 elsewhere. nc_vm_own_open: that page open
+ * to stores there, as nc_vm_grp_open; false elsewhere. */
+int nc_vm_own_fault(NcVm *vm, const void *host);
+bool nc_vm_own_open(NcVm *vm, const void *host);
 void nc_vm_grp_stored(NcVm *vm, uint32_t va, void (*beside)(uint32_t pa, uint32_t n));
 void nc_vm_grp_why(NcVm *vm, uint32_t va, char *out);
 void nc_vm_grp_loaded(NcVm *vm);
@@ -333,11 +345,30 @@ static inline void nc_vm_wr32(NcVm *vm, uint32_t va, uint32_t v)
     nc_wr32(vm->base + va, v);
 }
 
-/* Guest VA of a host pointer inside the reservation, or UINT64_MAX. */
+#ifdef NC_VM_GROUPS
+/* The RAM address a host pointer into the pages' own views is at, or UINT64_MAX. */
+static inline uint64_t nc_vm_own_pa(const NcVm *vm, const void *host)
+{
+    const uint64_t at = (uintptr_t)host - (uintptr_t)vm->own;
+    return vm->own && at < (uint64_t)vm->own_len * g_nc_grp ? at % vm->own_len : UINT64_MAX;
+}
+#endif
+
+/* Guest VA of a host pointer inside the reservation (into a page's own view:
+ * the page's in the contiguous window), or UINT64_MAX. */
 static inline uint64_t nc_vm_guest_of(const NcVm *vm, const void *host)
 {
     uintptr_t h = (uintptr_t)host, b = (uintptr_t)vm->base;
-    return h >= b && h - b < (1ull << 32) ? (uint64_t)(h - b) : UINT64_MAX;
+    if (h >= b && h - b < (1ull << 32)) {
+        return (uint64_t)(h - b);
+    }
+#ifdef NC_VM_GROUPS
+    const uint64_t pa = nc_vm_own_pa(vm, host);
+    if (pa != UINT64_MAX) {
+        return NC_CONTIG_WINDOW + pa;
+    }
+#endif
+    return UINT64_MAX;
 }
 
 /* Guest VA of a host pointer in a guard around the window, or UINT64_MAX:

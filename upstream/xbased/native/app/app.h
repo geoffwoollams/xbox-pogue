@@ -90,9 +90,5 @@ void nc_vsync_start(void *hwnd);
 /* The window may be on another display, or the display in another mode */
 void nc_vsync_look(void);
 #endif
-#ifdef XBASED_UWP
-/* A frame presented then (the Xbox: how long after its vblank, for the lead) */
-void nc_vsync_presented(uint64_t ns);
-#endif
 
 #endif

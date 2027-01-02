@@ -191,7 +191,7 @@ uint64_t nc_cpu_guest_tsc(NcCpu *cpu, uint64_t at)
     return at - cpu->cycle_offset;
 }
 
-void nc_cpu_tsc_rate(NcCpu *cpu, unsigned n)
+void nc_cpu_tsc_rate(NcCpu *cpu, uint64_t rate)
 {
 }
 
@@ -251,6 +251,16 @@ NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext)
 
 void nc_cpu_fault_resume(NcCpu *cpu, void *ucontext)
 {
+}
+
+bool nc_cpu_fault_restarts(NcCpu *cpu, const void *ucontext, uint32_t *eip)
+{
+    return false;
+}
+
+bool nc_cpu_if(NcCpu *cpu)
+{
+    return false;
 }
 
 void nc_cpu_prof_start(unsigned secs)

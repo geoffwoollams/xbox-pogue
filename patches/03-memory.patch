@@ -1,8 +1,8 @@
 diff --git a/native/core/vm.c b/native/core/vm.c
-index bb9c4a9f3a..6f8a876ae0 100644
+index 722a61cc50..4d17408105 100644
 --- a/native/core/vm.c
 +++ b/native/core/vm.c
-@@ -582,12 +582,6 @@ static void guest_protect(NcVm *vm, uint32_t va, size_t len, int prot)
+@@ -724,12 +724,6 @@ static void guest_protect(NcVm *vm, uint32_t va, size_t len, int prot)
  
  const char *nc_vm_why;
  
@@ -15,7 +15,7 @@ index bb9c4a9f3a..6f8a876ae0 100644
  
  #ifndef _WIN32
  #ifndef MAP_FIXED_NOREPLACE
-@@ -691,6 +685,20 @@ static bool reserve_guest(NcVm *vm)
+@@ -833,6 +827,20 @@ static bool reserve_guest(NcVm *vm)
  }
  #endif
  

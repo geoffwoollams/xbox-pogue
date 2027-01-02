@@ -35,7 +35,9 @@ extern "C" {
  * write is written before it is read in each pass, so a pass changes
  * nothing that the next one could see. readable(va, n): the guest bytes
  * can be read, base + va on the host (NULL where the guest's addresses are
- * the host's). The loop's loads are kept for nc_spin_reads. */
+ * the host's), of which it looks at NC_SPIN_LOOK from eip on. The loop's
+ * loads are kept for nc_spin_reads. */
+#define NC_SPIN_LOOK (64 + ZYDIS_MAX_INSTRUCTION_LENGTH + 4)
 bool nc_spin_analyze(const ZydisDecoder *dec, const uint8_t *base, uint32_t eip, bool (*readable)(uint32_t va, uint32_t n),
                      uint32_t *end);
 

@@ -35,7 +35,7 @@
 #define ISR_STACK     0x4000u
 #define ISR_PRIORITY  2000
 
-static uint8_t *irql(NcKernel *k)
+static uint8_t *irql(const NcKernel *k)
 {
     return (uint8_t *)nc_vm_host(k->vm, k->kpcr_va + PCR_IRQL);
 }
@@ -191,6 +191,22 @@ static void hold_report(unsigned l)
     memset(&g_hold[l], 0, sizeof(g_hold[l]));
 }
 
+bool nc_intr_due(const NcKernel *k)
+{
+    const uint32_t lines = nc_irq_lines();
+    if (!lines || k->in_isr) {
+        return false;
+    }
+    const uint8_t now = *irql(k);
+    for (unsigned level = 0; level < NC_IRQ_LINES; level++) {
+        if (lines & (1u << level) && k->irq_obj[level] &&
+            (uint8_t)nc_vm_rd32(k->vm, k->irq_obj[level] + KI_IRQL) > now) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool nc_intr_dispatch(NcKernel *k, bool cpu_enabled)
 {
     const uint32_t lines = nc_irq_lines();
@@ -256,11 +272,22 @@ bool nc_intr_dispatch(NcKernel *k, bool cpu_enabled)
  * SEED's cabinet cancelled a USB transfer already finished, and its stack
  * went off the endpoint's queue into unmapped memory. A device that asks
  * again as soon as it is served doesn't stop the time: at most so many of
- * them between two looks at it. */
+ * them between two looks at it.
+ *
+ * And nothing runs out while the title itself is at DISPATCH_LEVEL or above:
+ * on a console the clock's interrupt only queues the DPC that ends the timers
+ * and the waits, and that one runs as the IRQL drops. A title raises it to
+ * cancel a timer whose DPC sets it again. Looked at in the call that cancels
+ * it, a timer just due queued its DPC there, which then ran as the IRQL
+ * dropped, set the timer again, and found its data gone the next time: Halo
+ * 2 ends its voice chat so as it loads a level, and closed now and then. */
 #define RUNS_FIRST 64
 
 bool nc_intr_first(const NcKernel *k, uint32_t seen)
 {
+    if (!k->in_isr && !k->in_dpc && *irql(k) >= 2) {
+        return true;
+    }
     return k->runs - seen < RUNS_FIRST && (k->in_isr || k->in_dpc || nc_dpc_pending() || nc_irq_lines());
 }
 

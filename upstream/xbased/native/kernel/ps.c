@@ -580,6 +580,8 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
                 cur->wait_irql = k->isr_saved_irql;
                 k->isr_saved_irql = 0;
             }
+        } else if (cur->state == NC_T_TERMINATED && !k->in_isr && !k->in_dpc && *irql >= DISPATCH_LEVEL) {
+            *irql = 0;                  /* one that ended at it leaves it to nobody */
         }
     }
 

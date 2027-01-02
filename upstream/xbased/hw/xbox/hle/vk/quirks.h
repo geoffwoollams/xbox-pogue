@@ -116,19 +116,13 @@ enum {
      * when the back end starts. */
     HLE_QUIRK_NO_PUSH_DESC = 1u << 12,
     /* A packed depth/stencil attachment whose depth and stencil load ops
-     * differ corrupts (Mali): such a pass loads both and clears the other
-     * aspect in it (back.c open_pass). */
+     * differ corrupts (Mali, Qualcomm's driver): such a pass loads both and
+     * clears the other aspect in it (back.c open_pass). */
     HLE_QUIRK_DS_SAME_LOAD = 1u << 13,
     /* A clip-space z equal to w corrupts the depth buffer (Mali): the vertex
      * shaders move such a vertex a hair inside (shader/ff.h). Read when the
      * back end starts: it changes the shaders. */
     HLE_QUIRK_Z_EQ_W = 1u << 14,
-    /* A colour target's first pass loads its undefined contents (no clear
-     * pending): zeros on Adreno, anything on GPUs that compress their
-     * attachments (Mali's AFBC, Xclipse's DCC): it clears to zero there
-     * (back.c open_pass). On for every driver but Adreno's (Qualcomm's and
-     * Turnip). */
-    HLE_QUIRK_FRESH_CLEAR = 1u << 15,
     /* Older PowerVR drivers corrupt the output unless the swapchain is a
      * multiple of 32 pixels wide: its width is rounded down to one. */
     HLE_QUIRK_SWAP_W32 = 1u << 16,
@@ -160,6 +154,55 @@ enum {
      * an interpreter's two stages are 180 KB of SPIR-V, and the dozen of
      * them held up the game's own shaders. */
     HLE_QUIRK_NO_INTERP = 1u << 21,
+    /* The vertex programs' product by the smaller factor (shader/ff.h
+     * hle_mulz_glsl). Mesa's own instruction for the usual text, joined to a
+     * sum with one factor negated, reached the last step of a Turnip's
+     * compiler, which knows no such thing and crashed. */
+    HLE_QUIRK_MULZ_MIN = 1u << 22,
+    /* The depth and stencil tests set before a pass began don't reach the
+     * low-resolution depth the GPU leaves blocks of 8x8 pixels out by: a
+     * pass whose first draws go on with the tests of the one before (so the
+     * back end does not record them again) is held against older depths, and
+     * loses blocks. They are recorded again in each pass (back.c open_pass). */
+    HLE_QUIRK_DEPTH_AFTER_PASS = 1u << 23,
+    /* A barrier's "any write" and "any read" don't make a draw see what the
+     * pass before rendered into the texture it samples: it reads what the
+     * texture held before that. The barriers between any two uses name each
+     * kind of access as well (hle_any_write, hle_any_read below). */
+    HLE_QUIRK_NAME_ACCESSES = 1u << 24,
+    /* What a queue is given waits for whatever the GPU is at from another
+     * queue of its family, a present too. The window's go by a compute
+     * family's queue, which the game's work never keeps waiting (vk/vkdev.c).
+     * Read as the device is made. */
+    HLE_QUIRK_PRESENT_COMPUTE = 1u << 25,
+    /* The interpreters' pixel stage with its registers in an array and its
+     * colours in 16-bit floats (shader/ff.h g_hle_glsl_regs). Read as the
+     * device is made. */
+    HLE_QUIRK_REG_ARRAYS = 1u << 26,
+    /* The low-resolution depth goes on in a pass that loads its depth buffer
+     * as if whatever the passes before did to that buffer were in it, and it
+     * is not after a clear of a part of it or a draw that put depths farther
+     * away: blocks of what comes next are left out against older pictures. A
+     * draw that writes whatever depth has the driver do without for the rest
+     * of the pass, so one of no pixels begins it (back.c lrz_off_draw), as long as
+     * the buffer hasn't been cleared whole since (HleVkSurf.lrz_old). */
+    HLE_QUIRK_LRZ_OLD = 1u << 27,
+    /* A pass drawn in tiles comes out black but for the last ones. The driver
+     * picks for each pass of five draws or more between tiles and straight
+     * into memory, by what the passes like it drew before: the menus' are kept
+     * to four draws (vk/swapchain.c pass_draw), and the game's each begin with
+     * a pipeline that has the driver go straight (vk/back.c straight_pass). */
+    HLE_QUIRK_NO_TILES = 1u << 28,
+    /* A pass is drawn in tiles, on a memory of the GPU's own: one cut in two
+     * has its targets written out and read back. What is recorded goes to the
+     * GPU before the frame's end only if it would stand still (pb/pbdraw.c). */
+    HLE_QUIRK_FEW_SUBMITS = 1u << 29,
+    /* A vector whose components are chosen under conditions in a loop loses some:
+     * the interpreters' texture stages, one after another in a loop, read at
+     * (x, 0) for (x, y). Their full form, where the coordinates come from other
+     * stages, has the loop written out (shader/uber.c). Read as the device is
+     * made. */
+    HLE_QUIRK_STAGE_LOOP = 1u << 30,
 };
 
 extern uint32_t g_hle_quirks;
@@ -169,7 +212,25 @@ static inline bool hle_quirk(uint32_t q)
     return (g_hle_quirks & q) != 0;
 }
 
-/* The driver's quirks (the device is created; legacy_vattr: it has
+/* The accesses of a barrier between any two uses, as this driver takes them */
+static inline VkAccessFlags2 hle_any_write(void)
+{
+    const VkAccessFlags2 named = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    return VK_ACCESS_2_MEMORY_WRITE_BIT | (hle_quirk(HLE_QUIRK_NAME_ACCESSES) ? named : 0);
+}
+
+static inline VkAccessFlags2 hle_any_read(void)
+{
+    const VkAccessFlags2 named = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+                                 VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
+                                 VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
+                                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+    return VK_ACCESS_2_MEMORY_READ_BIT | (hle_quirk(HLE_QUIRK_NAME_ACCESSES) ? named : 0);
+}
+
+/* The driver's quirks (legacy_vattr: the device is to have
  * VK_EXT_legacy_vertex_attributes on), and XBASED_HLE_QUIRKS. */
 void hle_quirks_init(VkPhysicalDevice phys, bool legacy_vattr);
 /* A run's start: XBASED_HLE_QUIRKS / the ini's debug.quirks applied again */
